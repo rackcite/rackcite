@@ -4,7 +4,11 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from rackcite_client import RackCiteClient, RackCiteError
+from rackcite_client import (
+    RackCiteClient,
+    RackCiteError,
+    _OriginAwareRedirectHandler,
+)
 
 
 class FakeResponse:
@@ -97,6 +101,52 @@ class RackCiteClientTests(unittest.TestCase):
         with self.assertRaises(RackCiteError) as ctx:
             client.quote_challenge(gpu="H100")
         self.assertEqual(ctx.exception.status, 401)
+
+    def test_redirect_handler_preserves_same_origin_credentials(self):
+        handler = _OriginAwareRedirectHandler()
+        req = urllib.request.Request(
+            "https://example.test/api/catalog",
+            headers={"X-API-Key": "rc_live_demo", "Authorization": "Bearer secret"},
+        )
+        redirected = handler.redirect_request(
+            req, None, 302, "Found", {}, "https://example.test/api/fixing"
+        )
+        self.assertEqual(redirected.full_url, "https://example.test/api/fixing")
+        self.assertEqual(redirected.get_header("X-api-key"), "rc_live_demo")
+        self.assertEqual(redirected.get_header("Authorization"), "Bearer secret")
+
+    def test_redirect_handler_strips_credentials_on_cross_origin(self):
+        handler = _OriginAwareRedirectHandler()
+        for target in (
+            "https://other.test/api/catalog",
+            "https://example.test:8443/api/catalog",
+            "http://example.test/api/catalog",
+        ):
+            req = urllib.request.Request(
+                "https://example.test/api/catalog",
+                headers={
+                    "X-API-Key": "rc_live_demo",
+                    "Authorization": "Bearer secret",
+                    "Accept": "application/json",
+                },
+            )
+            if target.startswith("http://"):
+                with self.assertRaises(urllib.error.HTTPError):
+                    handler.redirect_request(req, None, 302, "Found", {}, target)
+                continue
+            redirected = handler.redirect_request(req, None, 302, "Found", {}, target)
+            self.assertEqual(redirected.full_url, target)
+            self.assertIsNone(redirected.get_header("X-api-key"))
+            self.assertIsNone(redirected.get_header("Authorization"))
+            self.assertEqual(redirected.get_header("Accept"), "application/json")
+
+    def test_redirect_handler_rejects_https_to_http(self):
+        handler = _OriginAwareRedirectHandler()
+        req = urllib.request.Request("https://example.test/api/catalog")
+        with self.assertRaises(urllib.error.HTTPError):
+            handler.redirect_request(
+                req, None, 302, "Found", {}, "http://example.test/api/catalog"
+            )
 
     def test_mcp_posts_jsonrpc(self):
         seen = {}

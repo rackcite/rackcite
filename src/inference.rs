@@ -101,10 +101,10 @@ fn fortytwo_model() -> String {
 }
 
 #[derive(Debug, Clone)]
-struct InferenceConfig {
-    provider: String,
-    base_url: String,
-    model: String,
+pub struct InferenceConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
 }
 
 impl InferenceConfig {
@@ -516,13 +516,24 @@ pub async fn run_inference_with_inference_key(
     inference_key: Option<String>,
 ) -> Value {
     let config = InferenceConfig::from_env();
+    run_inference_with_config(source_text, fortytwo_key, zai_key, inference_key, &config).await
+}
+
+/// Injection seam for the inference provider config (provider, base URL, model).
+pub async fn run_inference_with_config(
+    source_text: &str,
+    fortytwo_key: Option<String>,
+    zai_key: Option<String>,
+    inference_key: Option<String>,
+    config: &InferenceConfig,
+) -> Value {
     let (fortytwo, zai, (extractor, exception_transcriber)) = tokio::join!(
         run_fortytwo_pass(source_text, fortytwo_key),
         run_zai_pass(source_text, zai_key),
         async {
             let (extractor, exception_transcriber) = tokio::join!(
-                run_inference_extractor_pass(source_text, inference_key.clone(), &config),
-                run_inference_exception_pass(source_text, inference_key, &config),
+                run_inference_extractor_pass(source_text, inference_key.clone(), config),
+                run_inference_exception_pass(source_text, inference_key, config),
             );
             (extractor, exception_transcriber)
         },
@@ -1077,8 +1088,14 @@ mod tests {
 
     #[tokio::test]
     async fn run_inference_without_keys_returns_pending_approval() {
-        // Explicit None keys via injection seam: never touches env or network.
-        let result = run_inference_with_keys(VAST_SOURCE, None, None).await;
+        // Explicit None keys + default config via injection seam: never touches env or network.
+        let config = InferenceConfig {
+            provider: DEFAULT_INFERENCE_PROVIDER.to_string(),
+            base_url: DEFAULT_INFERENCE_BASE_URL.to_string(),
+            model: DEFAULT_INFERENCE_MODEL.to_string(),
+        };
+        let result =
+            run_inference_with_config(VAST_SOURCE, None, None, None, &config).await;
         assert_eq!(result["fortytwo"]["status"], "pending-approval");
         assert_eq!(result["zai"]["status"], "pending-approval");
         assert!(result["fortytwo"]["output"].is_null());
@@ -1110,8 +1127,13 @@ mod tests {
 
     #[tokio::test]
     async fn run_inference_with_inference_key_pending_when_key_none() {
+        let config = InferenceConfig {
+            provider: DEFAULT_INFERENCE_PROVIDER.to_string(),
+            base_url: DEFAULT_INFERENCE_BASE_URL.to_string(),
+            model: DEFAULT_INFERENCE_MODEL.to_string(),
+        };
         let result =
-            run_inference_with_inference_key(VAST_SOURCE, None, None, None).await;
+            run_inference_with_config(VAST_SOURCE, None, None, None, &config).await;
         assert_eq!(
             result["inference"]["extractor"]["status"],
             "pending-approval"

@@ -292,15 +292,11 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `FORTYTWO_API_KEY` | unset | No | Fortytwo API key for pass 1 (structured pricing extractor); independent of `ZAI_API_KEY` |
 | `ZAI_API_KEY` | unset | No | Z.ai API key for pass 2 (verbatim exception/caveat transcriber); independent of `FORTYTWO_API_KEY` |
 | `FORTYTWO_MODEL` | `meta-llama/Llama-3.1-8B-Instruct` | No | Fortytwo model ID override |
-<<<<<<< HEAD
-| `POSTHOG_API_KEY` | unset (analytics no-op, `pending-key`) | No | PostHog server-side analytics key placeholder; current deployment has no PostHog key, so no analytics events are sent |
-=======
 | `INFERENCE_API_KEY` | unset | No | OpenAI-compatible inference provider key; runs both passes independently (no key → `pending-approval`, no network) |
 | `INFERENCE_BASE_URL` | `https://api.hub.sybil.com/v1` | No | Inference provider base URL |
 | `INFERENCE_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | No | Inference provider model ID |
 | `INFERENCE_PROVIDER` | `sybil` | No | Inference provider label reported in status/results |
-| `POSTHOG_API_KEY` | unset (analytics no-op, `pending-key`) | No | PostHog server-side analytics key |
->>>>>>> 16a616c (feat: publish-ready SDKs, env-gated inference provider, store backup/restore)
+| `POSTHOG_API_KEY` | unset (analytics no-op, `pending-key`) | No | PostHog server-side analytics key placeholder; current deployment has no PostHog key, so no analytics events are sent |
 | `POSTHOG_HOST` | `https://us.i.posthog.com` | No | PostHog host override |
 | `RESEARCH_GATEWAY_URL` / `RESEARCH_GATEWAY_KEY` / `RESEARCH_GATEWAY_KEY_FILE` | see Snapshot refresh | No | Research-gateway snapshot refresh |
 | `SNAPSHOT_REFRESH_INTERVAL_SECS` / `SNAPSHOT_FILE` / `SNAPSHOT_ADMIN_TOKEN` | see Snapshot refresh | No | Snapshot persistence and admin trigger |

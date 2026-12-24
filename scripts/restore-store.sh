@@ -52,7 +52,7 @@ trap cleanup EXIT
 tar -xzf "$archive" -C "$tmp"
 
 restored=()
-for name in accounts.json fixing.json snapshot.json; do
+for name in accounts.json fixing.json snapshot.json receipts.json; do
   path="$tmp/$name"
   if [[ -f "$path" ]]; then
     if ! python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$path"; then
@@ -64,7 +64,7 @@ for name in accounts.json fixing.json snapshot.json; do
 done
 
 if (( ${#restored[@]} == 0 )); then
-  echo "error: archive contains none of accounts.json, fixing.json, snapshot.json" >&2
+  echo "error: archive contains none of accounts.json, fixing.json, snapshot.json, receipts.json" >&2
   exit 1
 fi
 
@@ -83,6 +83,23 @@ fi
 mkdir -p "$target"
 chmod 700 "$target" 2>/dev/null || true
 
+removed=()
+if (( force == 1 )); then
+  for name in accounts.json fixing.json snapshot.json receipts.json; do
+    present=0
+    for restored_name in "${restored[@]}"; do
+      if [[ "$restored_name" == "$name" ]]; then
+        present=1
+        break
+      fi
+    done
+    if (( present == 0 )) && [[ -e "$target/$name" ]]; then
+      rm -f -- "$target/$name"
+      removed+=("$name")
+    fi
+  done
+fi
+
 for name in "${restored[@]}"; do
   cp -- "$tmp/$name" "$target/$name"
   chmod 600 "$target/$name"
@@ -92,3 +109,9 @@ echo "restored ${#restored[@]} file(s) to $target:"
 for name in "${restored[@]}"; do
   echo "  $name"
 done
+if (( ${#removed[@]} > 0 )); then
+  echo "removed ${#removed[@]} managed file(s) absent from backup:"
+  for name in "${removed[@]}"; do
+    echo "  $name"
+  done
+fi

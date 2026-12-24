@@ -15,6 +15,7 @@ Requires Node.js 18+ (global `fetch`).
 
 ```bash
 cd clients/typescript
+npm install --save-dev typescript
 npm run typecheck   # tsc -p tsconfig.json --noEmit
 npm run build       # emit dist/
 ```
