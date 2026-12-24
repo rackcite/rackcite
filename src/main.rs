@@ -1686,8 +1686,18 @@ async fn refresh_snapshot_admin(
 }
 
 
+pub(crate) const CONTACT_EMAIL: &str = "hello@sieralabs.com";
+pub(crate) const CONTACT_URL: &str = "https://rackcite.sieralabs.com";
+
 async fn llms_txt() -> impl IntoResponse {
-    ([(CONTENT_TYPE, "text/plain; charset=utf-8")], "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries)\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history: page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n")
+    (
+        [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+        format!(
+            "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries). Settled output is the comparison JSON (quotes[], rejectedQuotes[], cheapestProvider, savingsVsMostExpensiveUsd, freshness, freshLiveRowCount, notes) plus a receipt; full schema in /openapi.json (QuoteResponse).\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history: page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n- Contact: {email} · {url}\n",
+            email = CONTACT_EMAIL,
+            url = CONTACT_URL
+        ),
+    )
 }
 /// Public 402 Index domain-claim verification hash (hash only; the raw
 /// verification token is never committed, logged, or served).
@@ -1745,6 +1755,12 @@ async fn well_known_x402(State(state): State<Arc<AppState>>) -> impl IntoRespons
         "accepts": [monad, base],
         "primaryNetwork": NETWORK,
         "secondaryNetwork": BASE_NETWORK,
+        "contact": {
+            "name": "RackCite",
+            "email": CONTACT_EMAIL,
+            "url": CONTACT_URL
+        },
+        "contactEmail": CONTACT_EMAIL,
         "free": ["/api/preview", "/api/replay", "/api/catalog", "/llms.txt", "/openapi.json"],
         "mcp": "https://rackcite.sieralabs.com/mcp"
     }))
@@ -2798,6 +2814,11 @@ fn build_openapi_base() -> Value {
             "title": "RackCite API",
             "version": "1.0.0",
             "description": "Sourced, comparable GPU rental quotes across a multi-model catalog (H100, H200, B200, A100, RTX 4090 and more) paid via x402 (0.02 USDC on Monad mainnet eip155:143 primary; Base mainnet eip155:8453 second rail, same payTo and price), plus server-rendered HTML UI routes.",
+            "contact": {
+                "name": "RackCite",
+                "email": CONTACT_EMAIL,
+                "url": CONTACT_URL,
+            },
         },
         "paths": {
             "/": {
@@ -2865,10 +2886,11 @@ fn build_openapi_base() -> Value {
                     "responses": {
                         "200": {
                             "description": "Paid comparison with sourcePassage, snapshotHash, freshness and settlement receipt",
-                            "headers": { "PAYMENT-RESPONSE": { "description": "Base64-encoded x402 settle result", "schema": { "type": "string" } } },
+                            "headers": { "PAYMENT-RESPONSE": { "description": "Base64-encoded x402 settle result JSON (success, transaction, network, payer)", "schema": { "type": "string" } } },
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteResponse" } } },
                         },
                         "400": { "description": "Invalid query parameters (invalid_parameters), malformed PAYMENT-SIGNATURE (invalid_payment_signature), unsupported_network, or payment_requirements_mismatch (wrong network/asset/amount/payTo); no verify/settle is attempted on mismatch", "content": error_content },
-                        "409": { "description": "payment_replay_detected: the same payment payload was already used on this network; no settlement was attempted", "content": error_content },
+                        "409": { "description": "payment_replay_detected: the same payment payload was already used (or is currently being settled) on this network; no second settlement is attempted. Body reports settlementAttempted and charged from the recorded state", "content": error_content },
                         "402": {
                             "description": "x402 payment required (or payment failed verification/settlement; fails closed)",
                             "headers": { "PAYMENT-REQUIRED": { "description": "Base64-encoded payment requirements", "schema": { "type": "string" } } },
@@ -2971,7 +2993,27 @@ fn build_openapi_base() -> Value {
                         "requestId": { "type": ["string", "null"], "description": "Research-gateway request id when refreshed via gateway" },
                         "freshness": { "$ref": "#/components/schemas/Freshness" }
                     },
-                    "required": ["provider", "gpu", "variant", "billing", "pricePerHourUsd", "totalUsd", "sourceUrl", "checkedAt", "sourceType", "sourcePassage", "sourcePassageKind", "snapshotHash", "snapshotHashAlgorithm", "freshness"]
+                    "required": ["provider", "gpu", "variant", "billing", "pricePerHourUsd", "totalUsd", "sourceUrl", "checkedAt", "sourceType", "sourcePassage", "sourcePassageKind", "snapshotHash", "snapshotHashAlgorithm", "comparable", "freshness"]
+                },
+                "QuoteResponse": {
+                    "type": "object",
+                    "description": "Paid GET /api/quote 200 response body: the full sourced comparison plus the persisted settlement receipt. Field-for-field match with compare::compare_quotes() plus the inserted receipt key.",
+                    "properties": {
+                        "gpu": { "type": "string", "example": "H100" },
+                        "hours": { "type": "integer", "minimum": 1, "maximum": 8760, "example": 168 },
+                        "variant": { "type": "string", "example": "SXM" },
+                        "billing": { "type": "string", "example": "on-demand" },
+                        "generatedAt": { "type": "string", "format": "date-time" },
+                        "quotes": { "type": "array", "items": { "$ref": "#/components/schemas/Quote" }, "description": "Comparable rows ranked cheapest first; each carries sourceUrl, sourcePassage, snapshotHash, and freshness." },
+                        "rejectedQuotes": { "type": "array", "items": { "$ref": "#/components/schemas/Quote" }, "description": "Non-comparable rows with comparable:false and rejectionReasons; never ranked." },
+                        "cheapestProvider": { "type": ["string", "null"] },
+                        "savingsVsMostExpensiveUsd": { "type": "number", "example": 480.48 },
+                        "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }], "description": "Freshness metadata for the cheapest comparable row" },
+                        "freshLiveRowCount": { "type": "integer", "minimum": 0, "description": "Number of fresh live-api comparable rows (at least 1 for a paid 200 response)" },
+                        "notes": { "type": "array", "items": { "type": "string" } },
+                        "receipt": { "$ref": "#/components/schemas/Receipt" }
+                    },
+                    "required": ["gpu", "hours", "variant", "billing", "generatedAt", "quotes", "rejectedQuotes", "cheapestProvider", "savingsVsMostExpensiveUsd", "freshness", "freshLiveRowCount", "notes", "receipt"]
                 },
                 "Freshness": {
                     "type": "object",
@@ -3251,6 +3293,7 @@ mod tests {
                 "checkedAt": "2026-12-24T11:59:00Z",
                 "checkedDate": "2026-12-24"
             },
+            "freshLiveRowCount": 1,
             "notes": ["ZuluExpensiveFixture at 5.17/h vs RejectedCheapFixture at 1.19/h"]
         })
     }
@@ -3463,6 +3506,156 @@ mod tests {
         assert_eq!(info["accepts"][0]["network"], "eip155:143");
         assert_eq!(info["accepts"][1]["network"], "eip155:8453");
         assert_eq!(info["priceUsdc"], "0.02");
+    }
+
+    #[test]
+    fn openapi_contact_and_quote_output_schema_match_real_payload() {
+        let spec = build_openapi();
+        assert_eq!(spec["info"]["contact"]["name"], "RackCite");
+        assert_eq!(spec["info"]["contact"]["email"], CONTACT_EMAIL);
+        assert_eq!(spec["info"]["contact"]["url"], CONTACT_URL);
+
+        let resp200 = &spec["paths"]["/api/quote"]["get"]["responses"]["200"];
+        assert!(resp200["headers"]["PAYMENT-RESPONSE"].is_object());
+        assert_eq!(
+            resp200["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/QuoteResponse"
+        );
+        let schema = &spec["components"]["schemas"]["QuoteResponse"];
+        let props = schema["properties"].as_object().expect("QuoteResponse properties");
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let expected = [
+            "gpu",
+            "hours",
+            "variant",
+            "billing",
+            "generatedAt",
+            "quotes",
+            "rejectedQuotes",
+            "cheapestProvider",
+            "savingsVsMostExpensiveUsd",
+            "freshness",
+            "freshLiveRowCount",
+            "notes",
+            "receipt",
+        ];
+        for key in expected {
+            assert!(props.contains_key(key), "QuoteResponse missing property {key}");
+            assert!(required.contains(&key), "QuoteResponse missing required {key}");
+        }
+        assert_eq!(props.len(), expected.len(), "QuoteResponse must match real fields exactly");
+
+        // Field-for-field against the real comparison serializer plus inserted receipt.
+        let fixture = fixture_comparison();
+        let mut actual: Vec<&str> = fixture
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        actual.push("receipt");
+        actual.sort_unstable();
+        let mut schema_keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        schema_keys.sort_unstable();
+        assert_eq!(actual, schema_keys);
+
+        assert_eq!(
+            schema["properties"]["quotes"]["items"]["$ref"],
+            "#/components/schemas/Quote"
+        );
+        assert_eq!(
+            schema["properties"]["rejectedQuotes"]["items"]["$ref"],
+            "#/components/schemas/Quote"
+        );
+        assert_eq!(
+            schema["properties"]["receipt"]["$ref"],
+            "#/components/schemas/Receipt"
+        );
+        assert!(spec["components"]["schemas"]["Quote"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "comparable"));
+    }
+
+    #[tokio::test]
+    async fn contact_and_quote_output_schema_surfaces_consistent() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+
+        let openapi: Value = client
+            .get(format!("{}/openapi.json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(openapi["info"]["contact"]["email"], CONTACT_EMAIL);
+        assert_eq!(openapi["info"]["contact"]["url"], CONTACT_URL);
+        assert_eq!(
+            openapi["paths"]["/api/quote"]["get"]["responses"]["200"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/QuoteResponse"
+        );
+
+        let llms = client
+            .get(format!("{}/llms.txt", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(llms.contains(CONTACT_EMAIL));
+        assert!(llms.contains("QuoteResponse"));
+        assert!(llms.contains("eip155:143 primary"));
+        assert!(llms.contains("eip155:8453 second"));
+
+        let wk: Value = client
+            .get(format!("{}/.well-known/x402", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wk["contact"]["email"], CONTACT_EMAIL);
+        assert_eq!(wk["contactEmail"], CONTACT_EMAIL);
+        assert_eq!(wk["accepts"].as_array().unwrap().len(), 2);
+        assert_eq!(wk["resources"][0]["method"], "GET");
+        assert_eq!(wk["resources"][1]["method"], "GET");
+        assert_eq!(wk["accepts"][0]["amount"], "20000");
+        assert_eq!(wk["accepts"][1]["amount"], "20000");
+
+        let docs = client
+            .get(format!("{}/docs", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(docs.contains(CONTACT_EMAIL));
+        assert!(docs.contains(CONTACT_URL));
+        assert!(docs.contains("eip155:8453"));
+
+        // Unpaid challenge stays unchanged: two accepts, Monad first, Base second.
+        let unpaid = client
+            .get(format!("{}/api/quote?gpu=H100&variant=SXM&hours=168", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpaid.status(), 402);
+        let challenge: Value = unpaid.json().await.unwrap();
+        assert_eq!(challenge["accepts"].as_array().unwrap().len(), 2);
+        assert_eq!(challenge["accepts"][0]["network"], "eip155:143");
+        assert_eq!(challenge["accepts"][1]["network"], "eip155:8453");
     }
 
     #[test]

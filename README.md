@@ -11,7 +11,7 @@
 [![Monad](https://img.shields.io/badge/Monad-Mainnet%20%C2%B7%20Chain%20143-836EF9)](https://monad.xyz/)
 [![x402](https://img.shields.io/badge/x402-v2%20exact%20%C2%B7%200.02%20USDC-blue)](https://x402.org/)
 
-**Before an agent rents a GPU, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad.**
+**Before an agent rents a GPU, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad mainnet (eip155:143, primary rail) or Base mainnet (eip155:8453, second rail).**
 
 The catalog covers **39 GPU models and 50 variants** (H100, H200, B200, B300, A100, MI300X, MI350X, GH200, RTX 4090/5090, RTX PRO Blackwell, L40S, and more; browse [`GET /api/catalog`](https://rackcite.sieralabs.com/api/catalog)). "Right now" means the latest available sourced rows: live RunPod GraphQL and live Vast.ai verified bundles are attempted per paid request where mapped, and other rows come from gateway evidence or curated Lambda snapshots — always check each row's `checkedAt` before renting.
 
@@ -22,7 +22,8 @@ Live: **[rackcite.sieralabs.com](https://rackcite.sieralabs.com)** ·
 [Free replay](https://rackcite.sieralabs.com/api/replay) · [llms.txt](https://rackcite.sieralabs.com/llms.txt) · [x402 discovery](https://rackcite.sieralabs.com/.well-known/x402) · MCP `POST /mcp` ·
 [Docs](https://rackcite.sieralabs.com/docs) ·
 [OpenAPI](https://rackcite.sieralabs.com/openapi.json) ·
-[Receipts](https://rackcite.sieralabs.com/receipts)
+[Receipts](https://rackcite.sieralabs.com/receipts) ·
+Contact: [hello@sieralabs.com](mailto:hello@sieralabs.com)
 
 RackCite is a paid GPU rental quote comparison API (39 catalog GPU models, 50 variants — H100/H200/B200/A100/RTX 4090 and more) plus a premium web UI, built in Rust with [axum](https://github.com/tokio-rs/axum) as a single binary (server-rendered HTML, embedded assets, no frontend build step), settled via [x402](https://x402.org/) on **Monad mainnet** (`eip155:143`).
 
@@ -75,7 +76,7 @@ Each row in `quotes` (and in `rejectedQuotes`) from paid `GET /api/quote` and fr
 provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage
 ```
 
-Fields are joined with `|` in the exact order above, and `priceCents` is the rounded integer cents of the hourly price (`round(pricePerHourUsd * 100)`). Free `GET /api/preview` returns `limited: true` with the real cheapest comparable verdict and at most one `quotes` row carrying only `provider`, `pricePerHourUsd`, `totalUsd`, `checkedAt`, `sourceType`, and `comparable` — `sourceUrl`, `sourcePassage`, and `snapshotHash` keys are omitted (locked) rather than faked, and no other provider's price is exposed. Paid `GET /api/quote` (0.02 USDC via x402 on `eip155:143`) unlocks every sourced row with its full passage and recomputable hash.
+Fields are joined with `|` in the exact order above, and `priceCents` is the rounded integer cents of the hourly price (`round(pricePerHourUsd * 100)`). Free `GET /api/preview` returns `limited: true` with the real cheapest comparable verdict and at most one `quotes` row carrying only `provider`, `pricePerHourUsd`, `totalUsd`, `checkedAt`, `sourceType`, and `comparable` — `sourceUrl`, `sourcePassage`, and `snapshotHash` keys are omitted (locked) rather than faked, and no other provider's price is exposed. Paid `GET /api/quote` (0.02 USDC via x402 on `eip155:143` primary or `eip155:8453` second rail) unlocks every sourced row with its full passage and recomputable hash.
 
 Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Rows refreshed through the research gateway carry `sourceType: "gateway-evidence"` and include `evidenceId` and `requestId` when the gateway supplied them (in both `quotes` and `rejectedQuotes`). Rows rejected for variant mismatch, billing mismatch, or invalid price (and matching the requested GPU) appear in `rejectedQuotes` with `comparable: false` and a `rejectionReasons` array of strings. Rejected rows are never ranked or mixed into `quotes`, and the human-readable `notes` array still explains rejections.
 
@@ -83,15 +84,15 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 
 | Constant | Value |
 | --- | --- |
-| Network | `eip155:143` (Monad mainnet) |
-| Asset | USDC `0x754704Bc059F8C67012fEd69BC8A327a5aafb603` (6 decimals) |
-| EIP-712 domain | `name: "USDC"`, `version: "2"` |
+| Networks | `eip155:143` (Monad mainnet, primary) and `eip155:8453` (Base mainnet, second rail) |
+| Assets | Monad USDC `0x754704Bc059F8C67012fEd69BC8A327a5aafb603`; Base USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (both 6 decimals) |
+| EIP-712 domains | Monad `name: "USDC"`, `version: "2"`; Base `name: "USD Coin"`, `version: "2"` |
 | Default price | `20000` atomic units = `0.02 USDC` |
 | Default `payTo` | `0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D` |
-| Default facilitator | `https://x402-facilitator.molandak.org` |
+| Default facilitators | Monad `https://x402-facilitator.molandak.org`; Base keyless `https://facilitator.payai.network` |
 
-1. Unpaid `GET /api/quote` returns HTTP `402` with a `PAYMENT-REQUIRED` header containing base64-encoded JSON (the body carries the same JSON). Each entry in `accepts` specifies `scheme: "exact"`, `network: "eip155:143"`, `amount`, `asset`, `payTo`, `maxTimeoutSeconds: 300`, and `extra: { "name": "USDC", "version": "2" }`.
-2. The client pays and retries with `PAYMENT-SIGNATURE: <base64(paymentPayload)>`.
+1. Unpaid `GET /api/quote` returns HTTP `402` with a `PAYMENT-REQUIRED` header containing base64-encoded JSON (the body carries the same JSON). Each entry in `accepts` specifies `scheme: "exact"`, `network` (`eip155:143` first, `eip155:8453` second), `amount`, `asset`, `payTo`, `maxTimeoutSeconds: 300`, and `extra` (`{ "name": "USDC", "version": "2" }` on Monad; `{ "name": "USD Coin", "version": "2" }` on Base).
+2. The client pays and retries with `PAYMENT-SIGNATURE: <base64(paymentPayload)>` (legacy `X-PAYMENT` is accepted as a fallback).
 3. The server posts `{ x402Version: 2, paymentPayload, paymentRequirements }` to the facilitator's `/verify` and `/settle` endpoints.
 4. On successful settlement, RackCite stores a receipt (`id`, `txHash`, `payer`, `amount`, `network`, `asset`, `resource`, `settledAt`), returns the comparison plus receipt, and sets `PAYMENT-RESPONSE` to base64-encoded settlement JSON.
 5. On any facilitator failure or verification failure, the server fails closed with HTTP `402` and no paid quote data.
@@ -155,7 +156,7 @@ Quote parameters:
 - `notes` are honest preview notes (never the full comparison's `notes`, which can mention other providers and prices).
 - When no comparable quote is found, the verdict price/provider/timestamp fields are `null`, `quoteCount` is `0`, `quotes` is empty, and the note states honestly that nothing was invented.
 
-Full ranking, other provider prices, source URLs, passages, and snapshot hashes are unlocked by paid `GET /api/quote` for **0.02 USDC** (`20000` atomic units) on `eip155:143` via x402 v2. Free `GET /api/replay` remains a fixed example with exact passages and hashes.
+Full ranking, other provider prices, source URLs, passages, and snapshot hashes are unlocked by paid `GET /api/quote` for **0.02 USDC** (`20000` atomic units) via x402 v2 on Monad `eip155:143` (primary) or Base `eip155:8453` (second rail). Free `GET /api/replay` remains a fixed example with exact passages and hashes.
 
 ### Free replay example (`GET /api/replay`)
 
@@ -166,7 +167,7 @@ Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than R
 Proof links (also returned in the response's `proof` field):
 
 - Live replay (free, no payment): https://rackcite.sieralabs.com/api/replay
-- Mainnet quote challenge: https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand — unpaid GET returns the live HTTP 402 x402 challenge on Monad mainnet (`eip155:143`, 0.02 USDC). No mainnet payment or settlement is claimed.
+- Mainnet quote challenge: https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand — unpaid GET returns the live HTTP 402 x402 challenge on Monad mainnet (`eip155:143`, primary) or Base mainnet (`eip155:8453`, second rail) for 0.02 USDC. No mainnet payment or settlement is claimed.
 - Receipts: https://rackcite.sieralabs.com/receipts
 - Testnet settlement — **Testnet only** (Monad testnet `eip155:10143`): one x402 exact settle of 0.02 USDC proved the paid flow end to end. This is not a mainnet payment.
   - Tx hash: `0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c`
@@ -466,7 +467,7 @@ MIT — see [LICENSE](LICENSE).
 ## Agent surface
 
 - `GET /llms.txt` — agent-readable summary with free and paid entry points.
-- `GET /.well-known/x402` — x402 discovery: paid resource, scheme `exact`, network `eip155:143`, 0.02 USDC.
+- `GET /.well-known/x402` — x402 discovery: paid resource, scheme `exact`, networks `eip155:143` (Monad primary) and `eip155:8453` (Base second), 0.02 USDC, contact `hello@sieralabs.com`.
 - `POST /mcp` — MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`): `gpu_catalog`, `preview_verdict`, `replay_example`, `quote_challenge`, `rackcite_fixing`, `rackcite_live`. Payment itself happens over HTTP `GET /api/quote` (unpaid → HTTP 402).
 - OpenAPI `/api/quote` carries `x-payment-info` so agents read the price before calling.
 
