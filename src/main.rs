@@ -32,7 +32,7 @@ use axum::{Json, Router};
 use std::net::{IpAddr, SocketAddr};
 use serde_json::{json, Value};
 
-use receipts::{new_receipt_id, Receipt, ReceiptStore};
+use receipts::{new_receipt_id, Receipt, ReceiptStore, SettlementClaim};
 use x402::{
     encode_base64_json, rfc3339_now, Facilitator, X402Config, BASE_NETWORK, BASE_USDC_ASSET,
     DEFAULT_PRICE_ATOMIC, NETWORK, USDC_ASSET,
@@ -2141,7 +2141,63 @@ fn payment_required_response(challenge: Value) -> Response {
         resp.headers_mut()
             .insert(HeaderName::from_static("payment-required"), val);
     }
+    // 402 challenges/payment failures must never be cached or replayed by a proxy.
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+enum ExistingPaymentState {
+    Settled(Receipt),
+    Pending,
+    InFlight(Receipt),
+}
+
+fn existing_payment_state(existing: &[Receipt], key: &str) -> Option<ExistingPaymentState> {
+    let matching: Vec<&Receipt> = existing
+        .iter()
+        .filter(|r| r.idempotency_key.as_deref() == Some(key))
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    if let Some(settled) = matching.iter().find(|r| r.status == "settled") {
+        return Some(ExistingPaymentState::Settled((*settled).clone()));
+    }
+    if matching.iter().any(|r| {
+        r.status.starts_with("settlement_pending") || r.status.starts_with("settlement_unknown")
+    }) {
+        return Some(ExistingPaymentState::Pending);
+    }
+    Some(ExistingPaymentState::InFlight((*matching[0]).clone()))
+}
+
+fn replay_conflict_response(network: &str, receipt: &Receipt) -> Response {
+    let charged = receipt.status == "settled";
+    let message = if charged {
+        "This payment payload was already settled on this network. No second settlement was attempted; check /receipts."
+    } else {
+        "This payment payload is already recorded or in progress on this network. No second settlement was attempted; check /receipts."
+    };
+    let tx_hash = if receipt.tx_hash.is_empty() {
+        Value::Null
+    } else {
+        Value::String(receipt.tx_hash.clone())
+    };
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "payment_replay_detected",
+            "message": message,
+            "network": network,
+            "status": receipt.status,
+            "settlementAttempted": true,
+            "charged": charged,
+            "receiptId": receipt.id,
+            "txHash": tx_hash
+        })),
+    )
+        .into_response()
 }
 
 async fn quote(
@@ -2186,7 +2242,14 @@ async fn quote(
 
     let signature_header = headers
         .get("payment-signature")
-        .and_then(|v| v.to_str().ok());
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-payment")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+        });
     let Some(signature_header) = signature_header else {
         analytics::capture("quote_challenge_402", json!({"gpu": params.gpu, "variant": params.variant, "billing": params.billing, "hours": params.hours}));
         if let Some(uid) = &uid {
@@ -2252,31 +2315,28 @@ async fn quote(
         .facilitator_url_for(&payment_network)
         .unwrap_or(state.cfg.facilitator_url.as_str())
         .to_string();
-    let facilitator = Facilitator::new(state.http_client.clone(), &facilitator_url);
+    let facilitator = Facilitator::new(
+        state.http_client.clone(),
+        &facilitator_url,
+        Duration::from_secs(state.cfg.facilitator_timeout_secs),
+    );
 
-    // Network-scoped replay/idempotency guard: reject a payload that already
-    // produced a receipt (settled or attempted) on this network before any
-    // verify or settle call.
+    // Network-scoped replay/idempotency guard: settled/in-flight payloads are
+    // rejected before verify. Pending/unknown attempts are allowed through so
+    // the identical body can be re-submitted to reconcile (PayAI idempotency).
     let idempotency_key = x402::payment_idempotency_key(&payment_network, &payment_payload);
+    let mut had_pending_attempt = false;
     match state.store.list().await {
-        Ok(existing) => {
-            if existing
-                .iter()
-                .any(|r| r.idempotency_key.as_deref() == Some(idempotency_key.as_str()))
-            {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "error": "payment_replay_detected",
-                        "message": "This payment payload was already used on this network. No settlement was attempted; check /receipts.",
-                        "network": payment_network,
-                        "charged": false,
-                        "settlementAttempted": false
-                    })),
-                )
-                    .into_response();
+        Ok(existing) => match existing_payment_state(&existing, &idempotency_key) {
+            Some(ExistingPaymentState::Settled(receipt))
+            | Some(ExistingPaymentState::InFlight(receipt)) => {
+                return replay_conflict_response(&payment_network, &receipt);
             }
-        }
+            Some(ExistingPaymentState::Pending) => {
+                had_pending_attempt = true;
+            }
+            None => {}
+        },
         Err(err) => {
             eprintln!("failed to read receipts for replay check: {err}");
             return (
@@ -2292,7 +2352,24 @@ async fn quote(
 
     // Step 1: verify via facilitator. Fail closed on any error or rejection.
     let verify_result = match facilitator.verify(&payment_payload, &requirements).await {
-        Ok(v) => v,
+        Ok(reply) if reply.status == 200 && x402::verify_succeeded(&reply.body) => reply.body,
+        Ok(reply) => {
+            let reason = if reply.status == 200 {
+                x402::verify_failure_reason(&reply.body)
+            } else {
+                let body_reason = x402::verify_failure_reason(&reply.body);
+                if body_reason != "Payment verification failed" {
+                    body_reason
+                } else {
+                    format!("Payment verification unavailable (facilitator HTTP {})", reply.status)
+                }
+            };
+            if let Some(uid) = &uid {
+                state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
+            }
+            let denied = state.cfg.challenge(&resource_url, &reason);
+            return payment_required_response(denied);
+        }
         Err(err) => {
             eprintln!("facilitator verify error: {err}");
             if let Some(uid) = &uid {
@@ -2305,14 +2382,6 @@ async fn quote(
             return payment_required_response(denied);
         }
     };
-    if !x402::verify_succeeded(&verify_result) {
-        let reason = x402::verify_failure_reason(&verify_result);
-        if let Some(uid) = &uid {
-            state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
-        }
-        let denied = state.cfg.challenge(&resource_url, &reason);
-        return payment_required_response(denied);
-    }
 
     // Compute comparison before settling so a failure never charges without data.
     let comparison =
@@ -2336,29 +2405,38 @@ async fn quote(
             .activity
             .record("quote-refused-stale", Some(&params.gpu), Some(&params.variant))
             .await;
+        let message = if had_pending_attempt {
+            format!(
+                "Paid verdict refused: no live-api price row fresher than 60 minutes is available for {} {} {}. No new settlement was attempted; an earlier settlement attempt is recorded in /receipts for reconciliation.",
+                params.gpu, params.variant, params.billing
+            )
+        } else {
+            format!(
+                "Paid verdict refused: no live-api price row fresher than 60 minutes is available for {} {} {}. No settlement was attempted and no payment was charged. The free preview still shows labelled curated rows when available.",
+                params.gpu, params.variant, params.billing
+            )
+        };
         let refused = json!({
             "error": "no_fresh_live_rows",
             "code": "no_fresh_live_rows",
-            "message": format!(
-                "Paid verdict refused: no live-api price row fresher than 60 minutes is available for {} {} {}. No settlement was attempted and no payment was charged. The free preview still shows labelled curated rows when available.",
-                params.gpu, params.variant, params.billing
-            ),
+            "message": message,
             "gpu": params.gpu,
             "variant": params.variant,
             "billing": params.billing,
             "hours": params.hours,
             "freshLiveRowCount": 0,
             "charged": false,
-            "settlementAttempted": false,
+            "settlementAttempted": had_pending_attempt,
             "freshness": comparison.get("freshness").cloned().unwrap_or(Value::Null),
         });
         return (StatusCode::SERVICE_UNAVAILABLE, Json(refused)).into_response();
     }
 
-    // Record a recoverable attempt before settling: a facilitator timeout does
-    // not prove payment failed, so the attempt stays on record for reconciliation.
-    // Mint all receipt record IDs from OS CSPRNG before settlement so a randomness
-    // failure never panics or substitutes weak IDs after money moves.
+    // Atomically reserve the network-scoped idempotency key before settling.
+    // Concurrent identical payloads cannot both reach /settle; a pending or
+    // unknown prior attempt is reconciled in place instead of falsely 409ing.
+    // Mint the receipt record ID from OS CSPRNG before settlement so a
+    // randomness failure never panics or substitutes weak IDs after money moves.
     let receipt_id_error = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2375,10 +2453,6 @@ async fn quote(
         Ok(id) => id,
         Err(_) => return receipt_id_error(),
     };
-    let outcome_id = match new_receipt_id() {
-        Ok(id) => id,
-        Err(_) => return receipt_id_error(),
-    };
     let attempt = Receipt {
         id: attempt_id.clone(),
         tx_hash: String::new(),
@@ -2391,86 +2465,143 @@ async fn quote(
         status: "settlement_attempted".to_string(),
         idempotency_key: Some(idempotency_key.clone()),
     };
-    if let Err(err) = state.store.add(attempt).await {
-        eprintln!("failed to record settlement attempt {attempt_id}: {err}");
-    } else if let Some(uid) = &uid {
-        state.accounts.link_receipt(&attempt_id, uid).await;
-    }
+    let active_attempt = match state.store.claim_settlement(attempt).await {
+        Ok(SettlementClaim::Reserved(receipt)) | Ok(SettlementClaim::Reconcile(receipt)) => receipt,
+        Ok(SettlementClaim::Settled(receipt)) | Ok(SettlementClaim::InProgress(receipt)) => {
+            return replay_conflict_response(&payment_network, &receipt);
+        }
+        Err(err) => {
+            eprintln!("failed to reserve settlement attempt: {err}");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": "receipts_unavailable",
+                    "message": "Could not reserve payment replay state; no settlement was attempted.",
+                    "charged": false,
+                    "settlementAttempted": false
+                })),
+            )
+                .into_response();
+        }
+    };
+    let attempt_id = active_attempt.id.clone();
 
     // Step 2: settle via facilitator. Fail closed on any error or non-success.
-    let settle_result = match facilitator.settle(&payment_payload, &requirements).await {
-        Ok(v) => v,
+    let settle_reply = match facilitator.settle(&payment_payload, &requirements).await {
+        Ok(reply) => reply,
         Err(err) => {
             eprintln!("facilitator settle error: {err}");
             let unknown = Receipt {
-                id: outcome_id.clone(),
-                tx_hash: String::new(),
-                payer: x402::extract_payer(&verify_result, &verify_result, &payment_payload),
-                amount: state.cfg.price_atomic.clone(),
-                network: payment_network.clone(),
-                asset: requirements["asset"].as_str().unwrap_or("").to_string(),
-                resource: resource_url.clone(),
+                payer: x402::extract_payer(&Value::Null, &verify_result, &payment_payload),
                 settled_at: rfc3339_now(),
                 status: format!("settlement_unknown:{attempt_id}"),
-                idempotency_key: Some(idempotency_key.clone()),
+                ..active_attempt.clone()
             };
-            let _ = state.store.add(unknown).await;
+            if let Err(e) = state.store.update_by_id(&attempt_id, unknown).await {
+                eprintln!("failed to record unknown settlement {attempt_id}: {e}");
+            }
             let denied = state.cfg.challenge(
                 &resource_url,
-                &format!("Settlement outcome unknown; attempt {attempt_id} recorded for reconciliation, do not pay again before checking /receipts"),
+                &format!("Settlement outcome unknown; attempt {attempt_id} recorded for reconciliation, retry the identical PAYMENT-SIGNATURE payload or check /receipts"),
             );
             return payment_required_response(denied);
         }
     };
-    if !x402::settle_succeeded(&settle_result) {
-        let reason = x402::settle_failure_reason(&settle_result);
-        let tx = settle_result["transaction"]
-            .as_str()
-            .unwrap_or_default()
+
+    let settle_status = settle_reply.status;
+    let settle_body = settle_reply.body;
+    let success_status = (200..300).contains(&settle_status);
+    if !(success_status && x402::settle_succeeded(&settle_body)) {
+        let reason = x402::settle_failure_reason(&settle_body);
+        let tx = settle_body
+            .get("transaction")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
             .to_string();
-        if !tx.is_empty() || reason.contains("pending") {
-            let pending = Receipt {
-                id: outcome_id.clone(),
-                tx_hash: tx,
-                payer: x402::extract_payer(&settle_result, &verify_result, &payment_payload),
-                amount: state.cfg.price_atomic.clone(),
-                network: payment_network.clone(),
-                asset: requirements["asset"].as_str().unwrap_or("").to_string(),
-                resource: resource_url.clone(),
-                settled_at: rfc3339_now(),
-                status: format!("settlement_pending:{attempt_id}"),
-                idempotency_key: Some(idempotency_key.clone()),
+        let pending_reason = reason == "settlement_pending"
+            || reason.contains("pending")
+            || reason == "duplicate_settlement"
+            || reason.contains("duplicate_settlement");
+        let transient_http = settle_status == 429 || settle_status >= 500;
+        let success_without_tx = success_status
+            && settle_body.get("success").and_then(Value::as_bool) == Some(true);
+        if pending_reason || transient_http || success_without_tx {
+            let status_label = if pending_reason || success_without_tx {
+                format!("settlement_pending:{attempt_id}")
+            } else {
+                format!("settlement_unknown:{attempt_id}")
             };
-            let _ = state.store.add(pending).await;
+            let updated = Receipt {
+                tx_hash: if tx.is_empty() {
+                    active_attempt.tx_hash.clone()
+                } else {
+                    tx
+                },
+                payer: x402::extract_payer(&settle_body, &verify_result, &payment_payload),
+                settled_at: rfc3339_now(),
+                status: status_label,
+                ..active_attempt.clone()
+            };
+            if let Err(e) = state.store.update_by_id(&attempt_id, updated).await {
+                eprintln!("failed to record pending/unknown settlement {attempt_id}: {e}");
+            }
+            let detail = if reason.is_empty() {
+                format!("HTTP {settle_status}")
+            } else {
+                reason
+            };
+            let denied = state.cfg.challenge(
+                &resource_url,
+                &format!("Settlement pending or outcome unknown ({detail}); attempt {attempt_id} recorded. Retry the identical PAYMENT-SIGNATURE payload to reconcile or check /receipts; do not create a new payment."),
+            );
+            return payment_required_response(denied);
+        }
+        // Definitive clean failure: nothing moved, release the reservation so
+        // the same payload can be retried instead of being replay-blocked.
+        if let Err(e) = state.store.remove_by_id(&attempt_id).await {
+            eprintln!("failed to clear clean settlement failure {attempt_id}: {e}");
         }
         let denied = state.cfg.challenge(&resource_url, &reason);
         return payment_required_response(denied);
     }
 
-    let tx_hash = settle_result["transaction"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let receipt = Receipt {
-        id: outcome_id,
-        tx_hash,
-        payer: x402::extract_payer(&settle_result, &verify_result, &payment_payload),
+    let mut receipt = Receipt {
+        id: attempt_id.clone(),
+        tx_hash: settle_body["transaction"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        payer: x402::extract_payer(&settle_body, &verify_result, &payment_payload),
         amount: state.cfg.price_atomic.clone(),
         network: payment_network.clone(),
         asset: requirements["asset"].as_str().unwrap_or("").to_string(),
-        resource: resource_url,
+        resource: resource_url.clone(),
         settled_at: rfc3339_now(),
         status: "settled".to_string(),
         idempotency_key: Some(idempotency_key.clone()),
     };
 
-    if let Err(err) = state.store.add(receipt.clone()).await {
-        // Settlement already succeeded on-chain; still deliver paid data to the payer.
-        eprintln!("failed to persist receipt {}: {err}", receipt.id);
-    } else if let Some(uid) = &uid {
-        state.accounts.link_receipt(&receipt.id, uid).await;
+    if let Err(err) = state.store.update_by_id(&attempt_id, receipt.clone()).await {
+        // Settlement already succeeded on-chain; still deliver paid data and
+        // keep a settled record if possible.
+        eprintln!("failed to persist settled receipt {attempt_id}: {err}");
+        match new_receipt_id() {
+            Ok(fallback_id) => {
+                let fallback = Receipt {
+                    id: fallback_id,
+                    ..receipt.clone()
+                };
+                match state.store.add(fallback.clone()).await {
+                    Ok(_) => receipt = fallback,
+                    Err(e2) => eprintln!("failed to append settled receipt fallback: {e2}"),
+                }
+            }
+            Err(_) => eprintln!("could not allocate fallback receipt id; delivering with unpersisted receipt {}", receipt.id),
+        }
     }
     if let Some(uid) = &uid {
+        state.accounts.link_receipt(&receipt.id, uid).await;
         let first = comparison.get("quotes").and_then(Value::as_array).and_then(|q| q.first());
         let prov = first.and_then(|r| r.get("provider")).and_then(Value::as_str).map(str::to_string);
         let price = first.and_then(|r| r.get("pricePerHourUsd")).and_then(Value::as_f64);
@@ -2489,7 +2620,8 @@ async fn quote(
         );
     }
 
-    let encoded_settle = encode_base64_json(&settle_result);
+    let settle_response = x402::settle_response_with_network(&settle_body, &payment_network);
+    let encoded_settle = encode_base64_json(&settle_response);
     let mut resp = (StatusCode::OK, Json(body)).into_response();
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -2881,19 +3013,19 @@ fn build_openapi_base() -> Value {
             "/api/quote": {
                 "get": {
                     "summary": "Comparable sourced GPU quote comparison (x402 v2 paid)", "x-payment-info": {"protocol":"x402","version":2,"scheme":"exact","network":"eip155:143","networks":["eip155:143","eip155:8453"],"primaryNetwork":"eip155:143","secondaryNetwork":"eip155:8453","asset":"USDC","amount":"20000","priceUsdc":"0.02","discovery":"/.well-known/x402","accepts":[{"scheme":"exact","network":"eip155:143","asset":"0x754704Bc059F8C67012fEd69BC8A327a5aafb603","amount":"20000","payTo":"0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D","extra":{"name":"USDC","version":"2"}},{"scheme":"exact","network":"eip155:8453","asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","amount":"20000","payTo":"0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D","extra":{"name":"USD Coin","version":"2"}}]},
-                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage), snapshotHashAlgorithm, and freshness {status, ageSeconds, thresholdSeconds, sourceType, checkedAt, checkedDate}. Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with checked date and excluded after 30 days. If no fresh live-api row exists, the paid verdict is explicitly refused with HTTP 503 {error:no_fresh_live_rows, charged:false, settlementAttempted:false}: the payment signature was verified but settlement was never called, so no payment is charged. Two x402 rails: unpaid 402 challenge accepts exactly two entries, Monad eip155:143 first (primary) and Base eip155:8453 second, both exact, 0.02 USDC (20000 atomic units), same EVM payTo. The server routes by the payment payload network, validates asset/amount/payTo/network before calling the per-network facilitator, and fails closed on mismatch, unsupported network, facilitator error, or timeout. Receipts record network and txHash; replay/idempotency keys are network-scoped (duplicate payload returns 409 payment_replay_detected before settlement). No Base settlement is claimed until one is recorded. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
+                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage), snapshotHashAlgorithm, and freshness {status, ageSeconds, thresholdSeconds, sourceType, checkedAt, checkedDate}. Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with checked date and excluded after 30 days. If no fresh live-api row exists, the paid verdict is explicitly refused with HTTP 503 {error:no_fresh_live_rows, charged:false, settlementAttempted:false}: the payment signature was verified but settlement was never called, so no payment is charged. Two x402 rails: unpaid 402 challenge accepts exactly two entries, Monad eip155:143 first (primary) and Base eip155:8453 second, both exact, 0.02 USDC (20000 atomic units), same EVM payTo. The server routes by the payment payload network, validates asset/amount/payTo/network before calling the per-network facilitator, and fails closed on mismatch, unsupported network, facilitator error, or timeout. Receipts record network and txHash; replay/idempotency keys are network-scoped and reserved atomically before /settle. A settled or in-flight duplicate returns 409 payment_replay_detected (settlementAttempted:true, charged/status reflect the recorded state) with no second settlement; a definitive clean settle failure releases the reservation so the same payload can retry; settlement_pending/timeout/5xx keeps a settlement_pending:<id> or settlement_unknown:<id> record and an identical PAYMENT-SIGNATURE retry re-submits the identical body to reconcile instead of returning 409. Legacy X-PAYMENT is accepted as a fallback request header. 402 responses carry Cache-Control: no-store. PAYMENT-RESPONSE always decodes with the selected network (fallback added when the facilitator omits it). Verify/settle facilitator calls use FACILITATOR_TIMEOUT_SECS (default 60s). No Base settlement is claimed until one is recorded. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
                     "parameters": quote_parameters_schema(),
                     "responses": {
                         "200": {
                             "description": "Paid comparison with sourcePassage, snapshotHash, freshness and settlement receipt",
-                            "headers": { "PAYMENT-RESPONSE": { "description": "Base64-encoded x402 settle result JSON (success, transaction, network, payer)", "schema": { "type": "string" } } },
+                            "headers": { "PAYMENT-RESPONSE": { "description": "Base64-encoded x402 settle result JSON (success, transaction, network, payer); network falls back to the selected rail", "schema": { "type": "string" } } },
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteResponse" } } },
                         },
-                        "400": { "description": "Invalid query parameters (invalid_parameters), malformed PAYMENT-SIGNATURE (invalid_payment_signature), unsupported_network, or payment_requirements_mismatch (wrong network/asset/amount/payTo); no verify/settle is attempted on mismatch", "content": error_content },
-                        "409": { "description": "payment_replay_detected: the same payment payload was already recorded on this network; no second settlement is attempted. Body settlementAttempted/charged describe this rejected request; check /receipts for the earlier record", "content": error_content },
+                        "400": { "description": "Invalid query parameters (invalid_parameters), malformed PAYMENT-SIGNATURE (invalid_payment_signature), unsupported_network, or payment_requirements_mismatch (x402Version/type/network/scheme/asset/amount/payTo/EIP-712 extra mismatch); no verify/settle is attempted on mismatch", "content": error_content },
+                        "409": { "description": "payment_replay_detected: the same payment payload is already settled or in flight on this network; no second settlement is attempted. Body settlementAttempted/charged/status reflect the recorded state. Pending/unknown attempts are reconciled via identical-body retry instead of 409.", "content": error_content },
                         "402": {
                             "description": "x402 payment required (or payment failed verification/settlement; fails closed)",
-                            "headers": { "PAYMENT-REQUIRED": { "description": "Base64-encoded payment requirements", "schema": { "type": "string" } } },
+                            "headers": { "PAYMENT-REQUIRED": { "description": "Base64-encoded payment requirements", "schema": { "type": "string" } }, "Cache-Control": { "description": "Always no-store for 402 responses", "schema": { "type": "string", "const": "no-store" } } },
                             "content": { "application/json": { "schema": { "type": "object", "required": ["x402Version", "error", "resource", "accepts"], "properties": { "x402Version": { "type": "integer" }, "error": { "type": "string" }, "resource": { "type": "object" }, "accepts": { "type": "array", "items": { "type": "object" } } } } } },
                         },
                         "503": {
@@ -4867,13 +4999,23 @@ mod tests {
         verify_body: std::sync::Mutex<Value>,
         settle_code: std::sync::atomic::AtomicU16,
         settle_body: std::sync::Mutex<Value>,
+        verify_requests: std::sync::Mutex<Vec<Value>>,
+        settle_requests: std::sync::Mutex<Vec<Value>>,
+        settle_delays_ms: std::sync::Mutex<std::collections::VecDeque<u64>>,
+        seen_authorization_headers: std::sync::Mutex<Vec<Option<String>>>,
     }
 
     async fn mock_verify_handler(
         State(st): State<Arc<MockFacilitatorState>>,
-        Json(_body): Json<Value>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
         st.verify_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        st.verify_requests.lock().unwrap().push(body);
+        st.seen_authorization_headers
+            .lock()
+            .unwrap()
+            .push(headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string));
         let code = st.verify_code.load(std::sync::atomic::Ordering::SeqCst);
         let body = st.verify_body.lock().unwrap().clone();
         (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(body))
@@ -4881,9 +5023,24 @@ mod tests {
 
     async fn mock_settle_handler(
         State(st): State<Arc<MockFacilitatorState>>,
-        Json(_body): Json<Value>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
         st.settle_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        st.settle_requests.lock().unwrap().push(body);
+        st.seen_authorization_headers
+            .lock()
+            .unwrap()
+            .push(headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string));
+        let delay = st
+            .settle_delays_ms
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(0);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         let code = st.settle_code.load(std::sync::atomic::Ordering::SeqCst);
         let body = st.settle_body.lock().unwrap().clone();
         (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(body))
@@ -4897,6 +5054,10 @@ mod tests {
             verify_body: std::sync::Mutex::new(json!({"isValid": true, "payer": "0xmockpayer"})),
             settle_code: std::sync::atomic::AtomicU16::new(200),
             settle_body: std::sync::Mutex::new(json!({"success": true, "transaction": "0xmocktx"})),
+            verify_requests: std::sync::Mutex::new(Vec::new()),
+            settle_requests: std::sync::Mutex::new(Vec::new()),
+            settle_delays_ms: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            seen_authorization_headers: std::sync::Mutex::new(Vec::new()),
         });
         let app = Router::new()
             .route("/verify", post(mock_verify_handler))
@@ -4909,6 +5070,9 @@ mod tests {
         });
         (format!("http://{addr}"), st)
     }
+
+    static SNAPSHOT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 
     fn payment_payload_for(network: &str, nonce: &str) -> Value {
         let (asset, name) = if network == BASE_NETWORK {
@@ -4964,6 +5128,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_rail_quote_routing_receipts_replay_and_fail_closed() {
+        let _env_guard = SNAPSHOT_ENV_LOCK.lock().await;
         let (monad_url, monad_mock) = spawn_mock_facilitator().await;
         let (base_url, base_mock) = spawn_mock_facilitator().await;
         base_mock.settle_body.lock().unwrap().clone_from(&json!({"success": true, "transaction": "0xbase_tx_1"}));
@@ -4973,6 +5138,7 @@ mod tests {
             facilitator_url: monad_url,
             facilitator_url_base: base_url,
             price_atomic: "20000".to_string(),
+            facilitator_timeout_secs: 5,
         };
         let snap_path = std::env::temp_dir().join(format!(
             "rackcite-a3-snapshot-{}-{}.json",
@@ -5120,7 +5286,8 @@ mod tests {
         assert_eq!(r.status(), 402);
         assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // Facilitator settle failure fails closed too; attempt receipt keeps network.
+        // Facilitator clean settle failure fails closed with no paid/attempt
+        // receipt left behind, and the same payload can be retried later.
         *base_mock.verify_body.lock().unwrap() = json!({"isValid": true, "payer": "0xmockpayer"});
         *base_mock.settle_body.lock().unwrap() = json!({"success": false, "errorReason": "insufficient funds"});
         let settle_fail_payload = payment_payload_for(BASE_NETWORK, "0xsettlefail");
@@ -5133,11 +5300,25 @@ mod tests {
         assert_eq!(r.status(), 402);
         assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         let receipts = srv.state.store.list().await.unwrap();
-        let attempt = receipts
-            .iter()
-            .find(|x| x.status == "settlement_attempted" && x.network == "eip155:8453")
-            .expect("settlement attempt receipt with Base network");
-        assert!(attempt.idempotency_key.as_deref().unwrap().starts_with("eip155:8453:"));
+        assert!(
+            !receipts.iter().any(|x| x.idempotency_key.as_deref()
+                == Some(x402::payment_idempotency_key(BASE_NETWORK, &settle_fail_payload).as_str())),
+            "clean settle failure must not leave a replay-blocking receipt"
+        );
+        assert!(receipts.iter().all(|x| x.network != "eip155:8453" || x.status != "settlement_attempted"));
+        // Retry the same payload after the facilitator can settle: allowed, one settled receipt.
+        *base_mock.settle_body.lock().unwrap() = json!({"success": true, "transaction": "0xbase_retry_ok"});
+        let retry = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base))
+            .header("payment-signature", encode_base64_json(&settle_fail_payload))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), 200);
+        let retry_body: Value = retry.json().await.unwrap();
+        assert_eq!(retry_body["receipt"]["txHash"], "0xbase_retry_ok");
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        *base_mock.settle_body.lock().unwrap() = json!({"success": false, "errorReason": "insufficient funds"});
 
         // Facilitator HTTP error fails closed.
         base_mock.verify_code.store(500, std::sync::atomic::Ordering::SeqCst);
@@ -5151,6 +5332,604 @@ mod tests {
         assert_eq!(r.status(), 402);
         std::env::remove_var("SNAPSHOT_FILE");
         let _ = std::fs::remove_file(&snap_path);
+    }
+
+    struct PaidEnv {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for PaidEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("SNAPSHOT_FILE");
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    async fn paid_env(fresh: bool) -> PaidEnv {
+        let guard = SNAPSHOT_ENV_LOCK.lock().await;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rackcite-lane-f-snapshot-{}-{nanos}.json",
+            std::process::id()
+        ));
+        if fresh {
+            write_fresh_gh200_snapshot(&path);
+        } else {
+            std::fs::write(
+                &path,
+                br#"{"updatedAt":"2020-01-01T00:00:00Z","rows":[],"attempts":[]}"#,
+            )
+            .unwrap();
+        }
+        std::env::set_var("SNAPSHOT_FILE", &path);
+        PaidEnv { _guard: guard, path }
+    }
+
+    fn base_test_cfg(monad_url: String, base_url: String, timeout_secs: u64) -> X402Config {
+        X402Config {
+            pay_to: x402::DEFAULT_PAY_TO.to_string(),
+            facilitator_url: monad_url,
+            facilitator_url_base: base_url,
+            price_atomic: "20000".to_string(),
+            facilitator_timeout_secs: timeout_secs,
+        }
+    }
+
+    #[tokio::test]
+    async fn base_eip712_payload_forwarded_byte_faithful_and_receipt_visible() {
+        let _env = paid_env(true).await;
+        let (monad_url, monad_mock) = spawn_mock_facilitator().await;
+        let (base_url, base_mock) = spawn_mock_facilitator().await;
+        // Omit network on purpose to prove PAYMENT-RESPONSE network fallback.
+        *base_mock.settle_body.lock().unwrap() =
+            json!({"success": true, "transaction": "0xbase_eip712_tx"});
+        let srv = spawn_test_server_with_cfg(base_test_cfg(monad_url, base_url, 5)).await;
+        let client = test_client();
+
+        let requirements = srv.state.cfg.payment_requirements_for(BASE_NETWORK).unwrap();
+        let key = x402::test_support::throwaway_signing_key();
+        let payload = x402::test_support::base_signed_payload(&requirements, &key);
+        *base_mock.verify_body.lock().unwrap() = json!({
+            "isValid": true,
+            "payer": payload["payload"]["authorization"]["from"]
+        });
+        let header = encode_base64_json(&payload);
+        let resp = client
+            .get(format!(
+                "{}/api/quote?gpu=GH200&variant=standard&hours=168&billing=on-demand",
+                srv.base
+            ))
+            .header("payment-signature", &header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let payment_response_header = resp
+            .headers()
+            .get("payment-response")
+            .expect("PAYMENT-RESPONSE header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body: Value = resp.json().await.unwrap();
+
+        use base64::Engine as _;
+        let decoded: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(payment_response_header)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded["success"], true);
+        assert_eq!(decoded["transaction"], "0xbase_eip712_tx");
+        assert_eq!(decoded["network"], "eip155:8453");
+
+        assert_eq!(body["receipt"]["network"], "eip155:8453");
+        assert_eq!(body["receipt"]["txHash"], "0xbase_eip712_tx");
+        assert_eq!(body["receipt"]["asset"], BASE_USDC_ASSET);
+        assert_eq!(body["receipt"]["amount"], "20000");
+        assert_eq!(body["receipt"]["status"], "settled");
+        assert_eq!(
+            body["receipt"]["payer"],
+            payload["payload"]["authorization"]["from"]
+        );
+        assert_eq!(body["freshLiveRowCount"], 1);
+        assert!(!body["quotes"].as_array().unwrap().is_empty());
+
+        // The exact signed payload and requirements reach the Base facilitator
+        // byte-faithfully; nothing goes to the Monad facilitator.
+        let verify_req = base_mock
+            .verify_requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("verify request");
+        let settle_req = base_mock
+            .settle_requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("settle request");
+        for req in [&verify_req, &settle_req] {
+            assert_eq!(req["x402Version"], 2);
+            assert_eq!(req["paymentPayload"], payload);
+            assert_eq!(req["paymentRequirements"], requirements);
+            for field in [
+                "from",
+                "to",
+                "value",
+                "validAfter",
+                "validBefore",
+                "nonce",
+            ] {
+                assert_eq!(
+                    req["paymentPayload"]["payload"]["authorization"][field],
+                    payload["payload"]["authorization"][field],
+                    "authorization.{field} changed in transit"
+                );
+            }
+            assert_eq!(
+                req["paymentPayload"]["payload"]["signature"],
+                payload["payload"]["signature"]
+            );
+            assert_eq!(req["paymentRequirements"]["network"], "eip155:8453");
+            assert_eq!(req["paymentRequirements"]["asset"], BASE_USDC_ASSET);
+            assert_eq!(req["paymentRequirements"]["amount"], "20000");
+            assert_eq!(req["paymentRequirements"]["extra"]["name"], "USD Coin");
+            assert_eq!(req["paymentRequirements"]["extra"]["version"], "2");
+        }
+        assert_eq!(monad_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(monad_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            base_mock
+                .seen_authorization_headers
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|h| h.is_none()),
+            "keyless facilitator must not receive an Authorization header"
+        );
+
+        // Exactly one settled receipt (no leftover settlement_attempted row)
+        // and it is visible on the public receipts surfaces.
+        let list = srv.state.store.list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, "settled");
+        assert_eq!(list[0].network, "eip155:8453");
+        let receipts: Value = client
+            .get(format!("{}/api/receipts", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(receipts["receipts"].as_array().unwrap().iter().any(|r| {
+            r["id"] == body["receipt"]["id"]
+                && r["network"] == "eip155:8453"
+                && r["txHash"] == "0xbase_eip712_tx"
+        }));
+    }
+
+    #[tokio::test]
+    async fn base_replay_is_atomic_and_clean_failures_release_payload() {
+        let _env = paid_env(true).await;
+        let (monad_url, monad_mock) = spawn_mock_facilitator().await;
+        let (base_url, base_mock) = spawn_mock_facilitator().await;
+        let srv = spawn_test_server_with_cfg(base_test_cfg(monad_url, base_url, 5)).await;
+        let client = test_client();
+        let url = format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base);
+
+        // Concurrent identical Base payload: settle delay forces overlap.
+        base_mock.settle_delays_ms.lock().unwrap().push_back(300);
+        *base_mock.settle_body.lock().unwrap() =
+            json!({"success": true, "transaction": "0xconcurrent_tx", "network": "eip155:8453"});
+        let payload = payment_payload_for(BASE_NETWORK, "0xconcurrent");
+        let header = encode_base64_json(&payload);
+        let (r1, r2) = tokio::join!(
+            client.get(&url).header("payment-signature", &header).send(),
+            client.get(&url).header("payment-signature", &header).send()
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        let mut statuses = vec![r1.status().as_u16(), r2.status().as_u16()];
+        statuses.sort_unstable();
+        assert_eq!(statuses, vec![200, 409]);
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let conflict_body: Value = if r1.status() == 409 {
+            r1.json().await.unwrap()
+        } else {
+            r2.json().await.unwrap()
+        };
+        assert_eq!(conflict_body["error"], "payment_replay_detected");
+        assert_eq!(conflict_body["settlementAttempted"], true);
+
+        // Replay after settled -> 409 with accurate flags, no second settle.
+        let replay = client
+            .get(&url)
+            .header("payment-signature", &header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 409);
+        let replay_body: Value = replay.json().await.unwrap();
+        assert_eq!(replay_body["error"], "payment_replay_detected");
+        assert_eq!(replay_body["settlementAttempted"], true);
+        assert_eq!(replay_body["charged"], true);
+        assert_eq!(replay_body["status"], "settled");
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(monad_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let list = srv.state.store.list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, "settled");
+
+        // Clean settle failure: 402, no receipt left, same payload retryable.
+        let before_settle = base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst);
+        *base_mock.settle_body.lock().unwrap() =
+            json!({"success": false, "errorReason": "insufficient funds"});
+        let fail_payload = payment_payload_for(BASE_NETWORK, "0xcleanfail");
+        let fail_key = x402::payment_idempotency_key(BASE_NETWORK, &fail_payload);
+        let fail_header = encode_base64_json(&fail_payload);
+        let r = client
+            .get(&url)
+            .header("payment-signature", &fail_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        assert_eq!(
+            base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_settle + 1
+        );
+        let list = srv.state.store.list().await.unwrap();
+        assert!(list
+            .iter()
+            .all(|x| x.idempotency_key.as_deref() != Some(fail_key.as_str())));
+
+        *base_mock.settle_body.lock().unwrap() =
+            json!({"success": true, "transaction": "0xcleanretry", "network": "eip155:8453"});
+        let retry = client
+            .get(&url)
+            .header("payment-signature", &fail_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), 200);
+        let retry_body: Value = retry.json().await.unwrap();
+        assert_eq!(retry_body["receipt"]["txHash"], "0xcleanretry");
+        assert_eq!(
+            base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_settle + 2
+        );
+
+        // Verify rejection: 402, zero settle calls, no receipt for the key.
+        *base_mock.verify_body.lock().unwrap() =
+            json!({"isValid": false, "invalidReason": "bad sig"});
+        let before_verify_fail = base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let vf_payload = payment_payload_for(BASE_NETWORK, "0xverifyfail");
+        let vf_key = x402::payment_idempotency_key(BASE_NETWORK, &vf_payload);
+        let r = client
+            .get(&url)
+            .header("payment-signature", encode_base64_json(&vf_payload))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        assert_eq!(
+            base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_verify_fail
+        );
+        let list = srv.state.store.list().await.unwrap();
+        assert!(list
+            .iter()
+            .all(|x| x.idempotency_key.as_deref() != Some(vf_key.as_str())));
+    }
+
+    #[tokio::test]
+    async fn base_pending_timeout_and_5xx_reconcile_without_double_settle() {
+        let _env = paid_env(true).await;
+        let (monad_url, _monad_mock) = spawn_mock_facilitator().await;
+        let (base_url, base_mock) = spawn_mock_facilitator().await;
+        let srv = spawn_test_server_with_cfg(base_test_cfg(monad_url, base_url, 1)).await;
+        let client = test_client();
+        let url = format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base);
+
+        // 1) settlement_pending with tx hash -> reconcile identical payload.
+        *base_mock.settle_body.lock().unwrap() = json!({
+            "success": false,
+            "errorReason": "settlement_pending",
+            "transaction": "0xpendingtx",
+            "network": "eip155:8453",
+            "payer": "0xpayer"
+        });
+        let pending_payload = payment_payload_for(BASE_NETWORK, "0xpending");
+        let pending_key = x402::payment_idempotency_key(BASE_NETWORK, &pending_payload);
+        let pending_header = encode_base64_json(&pending_payload);
+        let r = client
+            .get(&url)
+            .header("payment-signature", &pending_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        let list = srv.state.store.list().await.unwrap();
+        let rec = list
+            .iter()
+            .find(|x| x.idempotency_key.as_deref() == Some(pending_key.as_str()))
+            .expect("pending attempt recorded");
+        assert!(rec.status.starts_with("settlement_pending:"));
+        assert_eq!(rec.tx_hash, "0xpendingtx");
+        let pending_id = rec.id.clone();
+
+        *base_mock.settle_body.lock().unwrap() = json!({
+            "success": true,
+            "transaction": "0xpendingtx",
+            "network": "eip155:8453"
+        });
+        let r = client
+            .get(&url)
+            .header("payment-signature", &pending_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let reqs = base_mock.settle_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0], reqs[1], "reconcile must re-submit the identical body");
+        let list = srv.state.store.list().await.unwrap();
+        let matching: Vec<_> = list
+            .iter()
+            .filter(|x| x.idempotency_key.as_deref() == Some(pending_key.as_str()))
+            .collect();
+        assert_eq!(matching.len(), 1, "pending record updated in place, not duplicated");
+        assert_eq!(matching[0].id, pending_id);
+        assert_eq!(matching[0].status, "settled");
+        assert_eq!(matching[0].tx_hash, "0xpendingtx");
+
+        // 2) Facilitator timeout (>1s client timeout) -> unknown, then retry
+        // identical payload reconciles and settles once.
+        base_mock.settle_delays_ms.lock().unwrap().push_back(1500);
+        *base_mock.settle_body.lock().unwrap() = json!({
+            "success": true,
+            "transaction": "0xtimeouttx",
+            "network": "eip155:8453"
+        });
+        let timeout_payload = payment_payload_for(BASE_NETWORK, "0xtimeout");
+        let timeout_key = x402::payment_idempotency_key(BASE_NETWORK, &timeout_payload);
+        let timeout_header = encode_base64_json(&timeout_payload);
+        let started = std::time::Instant::now();
+        let r = client
+            .get(&url)
+            .header("payment-signature", &timeout_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        assert!(
+            started.elapsed() < Duration::from_millis(1400),
+            "per-call facilitator timeout must abort the slow call"
+        );
+        let list = srv.state.store.list().await.unwrap();
+        let rec = list
+            .iter()
+            .find(|x| x.idempotency_key.as_deref() == Some(timeout_key.as_str()))
+            .expect("unknown attempt recorded");
+        assert!(rec.status.starts_with("settlement_unknown:"));
+        let timeout_id = rec.id.clone();
+        let before_retry = base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let r = client
+            .get(&url)
+            .header("payment-signature", &timeout_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_retry + 1
+        );
+        let reqs = base_mock.settle_requests.lock().unwrap().clone();
+        let n = reqs.len();
+        assert_eq!(reqs[n - 2], reqs[n - 1]);
+        let list = srv.state.store.list().await.unwrap();
+        let matching: Vec<_> = list
+            .iter()
+            .filter(|x| x.idempotency_key.as_deref() == Some(timeout_key.as_str()))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].id, timeout_id);
+        assert_eq!(matching[0].status, "settled");
+        assert_eq!(matching[0].tx_hash, "0xtimeouttx");
+
+        // 3) HTTP 5xx -> fail closed unknown, identical retry polls and settles once.
+        base_mock.settle_code.store(500, std::sync::atomic::Ordering::SeqCst);
+        *base_mock.settle_body.lock().unwrap() = json!({
+            "success": false,
+            "errorReason": "service_unavailable",
+            "transaction": "",
+            "network": "eip155:8453",
+            "payer": ""
+        });
+        let five_payload = payment_payload_for(BASE_NETWORK, "0x5xx");
+        let five_key = x402::payment_idempotency_key(BASE_NETWORK, &five_payload);
+        let five_header = encode_base64_json(&five_payload);
+        let r = client
+            .get(&url)
+            .header("payment-signature", &five_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        let list = srv.state.store.list().await.unwrap();
+        let rec = list
+            .iter()
+            .find(|x| x.idempotency_key.as_deref() == Some(five_key.as_str()))
+            .expect("5xx attempt recorded");
+        assert!(rec.status.starts_with("settlement_unknown:"));
+        let five_id = rec.id.clone();
+        base_mock.settle_code.store(200, std::sync::atomic::Ordering::SeqCst);
+        *base_mock.settle_body.lock().unwrap() = json!({
+            "success": true,
+            "transaction": "0x5xxtx",
+            "network": "eip155:8453"
+        });
+        let r = client
+            .get(&url)
+            .header("payment-signature", &five_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let list = srv.state.store.list().await.unwrap();
+        let matching: Vec<_> = list
+            .iter()
+            .filter(|x| x.idempotency_key.as_deref() == Some(five_key.as_str()))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].id, five_id);
+        assert_eq!(matching[0].status, "settled");
+        assert_eq!(matching[0].tx_hash, "0x5xxtx");
+        assert!(base_mock
+            .seen_authorization_headers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h.is_none()));
+    }
+
+    #[tokio::test]
+    async fn base_mismatch_zero_calls_x_payment_fallback_cache_control_and_no_fresh_refusal() {
+        let env = paid_env(true).await;
+        let (monad_url, monad_mock) = spawn_mock_facilitator().await;
+        let (base_url, base_mock) = spawn_mock_facilitator().await;
+        let srv = spawn_test_server_with_cfg(base_test_cfg(monad_url, base_url, 5)).await;
+        let client = test_client();
+        let url = format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base);
+
+        // Unpaid 402: no-store cache control + both accepts unchanged.
+        let unpaid = client.get(&url).send().await.unwrap();
+        assert_eq!(unpaid.status(), 402);
+        assert_eq!(
+            unpaid
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let challenge: Value = unpaid.json().await.unwrap();
+        assert_eq!(challenge["accepts"].as_array().unwrap().len(), 2);
+        assert_eq!(challenge["accepts"][0]["network"], "eip155:143");
+        assert_eq!(challenge["accepts"][1]["network"], "eip155:8453");
+
+        // Requirement/type mismatches: 400 and zero facilitator calls.
+        let valid = payment_payload_for(BASE_NETWORK, "0xmismatchbase");
+        let mut cases: Vec<(Value, &str)> = Vec::new();
+        let mut v = valid.clone();
+        v["accepted"]["asset"] = json!(USDC_ASSET);
+        cases.push((v, "wrong asset"));
+        let mut v = valid.clone();
+        v["accepted"]["amount"] = json!("10000");
+        cases.push((v, "wrong accepted amount"));
+        let mut v = valid.clone();
+        v["accepted"]["amount"] = json!(20000);
+        cases.push((v, "numeric accepted amount"));
+        let mut v = valid.clone();
+        v["payload"]["authorization"]["value"] = json!("10000");
+        cases.push((v, "wrong auth value"));
+        let mut v = valid.clone();
+        v["accepted"]["payTo"] = json!("0x0000000000000000000000000000000000000001");
+        cases.push((v, "wrong payTo"));
+        let mut v = valid.clone();
+        v["payload"]["authorization"]["to"] = json!("0x0000000000000000000000000000000000000001");
+        cases.push((v, "wrong auth to"));
+        let mut v = valid.clone();
+        v["accepted"]["network"] = json!("eip155:1");
+        cases.push((v, "unsupported network"));
+        let mut v = valid.clone();
+        v["x402Version"] = json!(1);
+        cases.push((v, "x402Version 1"));
+        let mut v = valid.clone();
+        v["accepted"]["extra"]["name"] = json!("USDC");
+        cases.push((v, "wrong Base EIP-712 name"));
+        let mut v = valid.clone();
+        v["accepted"].as_object_mut().unwrap().remove("accepted");
+        v.as_object_mut().unwrap().remove("accepted");
+        cases.push((v, "missing accepted"));
+        let mut v = valid.clone();
+        v["payload"]["authorization"]["validBefore"] = json!("bad");
+        cases.push((v, "bad validBefore"));
+        let mut v = valid.clone();
+        v["payload"]["authorization"].as_object_mut().unwrap().remove("nonce");
+        cases.push((v, "missing nonce"));
+        let mut v = valid.clone();
+        v["payload"]["signature"] = json!("");
+        cases.push((v, "empty signature"));
+        for (payload, label) in cases {
+            let r = client
+                .get(&url)
+                .header("payment-signature", encode_base64_json(&payload))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400, "case: {label}");
+        }
+        assert_eq!(base_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(monad_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(monad_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Legacy X-PAYMENT header fallback is accepted and settles normally.
+        *base_mock.settle_body.lock().unwrap() =
+            json!({"success": true, "transaction": "0xxpaymenttx", "network": "eip155:8453"});
+        let xp_payload = payment_payload_for(BASE_NETWORK, "0xxpayment");
+        let r = client
+            .get(&url)
+            .header("x-payment", encode_base64_json(&xp_payload))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["receipt"]["network"], "eip155:8453");
+        assert_eq!(body["receipt"]["txHash"], "0xxpaymenttx");
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // No fresh live-api row: 503 before settlement, no receipt, no settle.
+        std::fs::write(
+            &env.path,
+            br#"{"updatedAt":"2020-01-01T00:00:00Z","rows":[],"attempts":[]}"#,
+        )
+        .unwrap();
+        *base_mock.verify_body.lock().unwrap() = json!({"isValid": true, "payer": "0xpayer"});
+        let before_settle = base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let nf_payload = payment_payload_for(BASE_NETWORK, "0xnofresh");
+        let nf_key = x402::payment_idempotency_key(BASE_NETWORK, &nf_payload);
+        let r = client
+            .get(&url)
+            .header("payment-signature", encode_base64_json(&nf_payload))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"], "no_fresh_live_rows");
+        assert_eq!(body["charged"], false);
+        assert_eq!(body["settlementAttempted"], false);
+        assert_eq!(
+            base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_settle
+        );
+        let list = srv.state.store.list().await.unwrap();
+        assert!(list
+            .iter()
+            .all(|x| x.idempotency_key.as_deref() != Some(nf_key.as_str())));
     }
 
     #[tokio::test]

@@ -35,6 +35,14 @@ fn default_status() -> String {
     "settled".to_string()
 }
 
+#[derive(Clone, Debug)]
+pub enum SettlementClaim {
+    Reserved(Receipt),
+    Reconcile(Receipt),
+    Settled(Receipt),
+    InProgress(Receipt),
+}
+
 #[derive(Clone)]
 pub struct ReceiptStore {
     path: Arc<PathBuf>,
@@ -72,6 +80,65 @@ impl ReceiptStore {
         all.push(receipt.clone());
         self.write_all(&all).await?;
         Ok(receipt)
+    }
+
+    /// Atomically reserve a network-scoped idempotency key before settlement.
+    /// Existing records decide the outcome under the same lock so concurrent
+    /// requests with the same payload cannot both reach /settle:
+    /// - settled -> Settled (caller returns 409, no second settle)
+    /// - settlement_pending/unknown -> Reconcile (identical-body poll allowed)
+    /// - settlement_attempted/in-flight -> InProgress (409, no second settle)
+    pub async fn claim_settlement(&self, attempt: Receipt) -> Result<SettlementClaim, String> {
+        let key = attempt
+            .idempotency_key
+            .clone()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| "settlement claim requires an idempotency key".to_string())?;
+        let _guard = self.lock.lock().await;
+        let mut all = self.read_all().await?;
+        let matching: Vec<&Receipt> = all
+            .iter()
+            .filter(|r| r.idempotency_key.as_deref() == Some(key.as_str()))
+            .collect();
+        if !matching.is_empty() {
+            if let Some(settled) = matching.iter().find(|r| r.status == "settled") {
+                return Ok(SettlementClaim::Settled((*settled).clone()));
+            }
+            if let Some(pending) = matching.iter().find(|r| {
+                r.status.starts_with("settlement_pending")
+                    || r.status.starts_with("settlement_unknown")
+            }) {
+                return Ok(SettlementClaim::Reconcile((*pending).clone()));
+            }
+            return Ok(SettlementClaim::InProgress(matching[0].clone()));
+        }
+        all.push(attempt.clone());
+        self.write_all(&all).await?;
+        Ok(SettlementClaim::Reserved(attempt))
+    }
+
+    pub async fn update_by_id(&self, id: &str, replacement: Receipt) -> Result<(), String> {
+        let _guard = self.lock.lock().await;
+        let mut all = self.read_all().await?;
+        let Some(slot) = all.iter_mut().find(|r| r.id == id) else {
+            return Err(format!("receipt {id} not found"));
+        };
+        let mut replacement = replacement;
+        replacement.id = id.to_string();
+        *slot = replacement;
+        self.write_all(&all).await
+    }
+
+    pub async fn remove_by_id(&self, id: &str) -> Result<bool, String> {
+        let _guard = self.lock.lock().await;
+        let mut all = self.read_all().await?;
+        let before = all.len();
+        all.retain(|r| r.id != id);
+        if all.len() == before {
+            return Ok(false);
+        }
+        self.write_all(&all).await?;
+        Ok(true)
     }
 
     async fn read_all(&self) -> Result<Vec<Receipt>, String> {
