@@ -1101,7 +1101,36 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
     let baseline = &accuracy["baseline"];
 
     let content = format!(
-        r##"<section class="page-head docs-hero">
+        r##"<div class="docs-layout">
+<aside class="docs-sidebar" aria-label="Documentation navigation">
+  <div class="docs-search"><span aria-hidden="true">⌕</span><input id="docs-search" type="search" placeholder="Search docs…  ( / )" aria-label="Search documentation" autocomplete="off"><kbd>/</kbd></div>
+  <p class="docs-no-results" id="docs-no-results" hidden>No sections match. <button type="button" id="docs-search-clear">Clear</button></p>
+  <nav class="docs-nav">
+    <p class="docs-nav-group">Getting Started</p>
+    <a href="#overview" data-search="overview introduction guide agent">Overview</a>
+    <a href="#curl" data-search="quick start curl terminal replay preview">Quick Start (curl)</a>
+    <a href="#x402-flow" data-search="x402 payment 402 usdc monad sign settle facilitator">x402 Payment Flow</a>
+    <p class="docs-nav-group">API Reference</p>
+    <a href="#endpoints" data-search="endpoint reference routes api quote preview replay receipts status health openapi">Endpoint Reference</a>
+    <a href="#parameters" data-search="parameters validation gpu hours variant billing">Parameters &amp; Validation</a>
+    <a href="#errors" data-search="error codes 400 402 401 404 500 invalid">Error Codes</a>
+    <p class="docs-nav-group">Methodology</p>
+    <a href="#comparability" data-search="comparable ranking rejected variant billing passage hash sha256">Comparable-Only Ranking</a>
+    <a href="#freshness" data-search="freshness snapshot provenance checkedat gateway refresh">Freshness &amp; Provenance</a>
+    <a href="#accuracy-honesty" data-search="accuracy model fortytwo zai baseline honesty">Accuracy Honesty</a>
+    <p class="docs-nav-group">Operations</p>
+    <a href="#receipts-negotiation" data-search="receipts html json settlement ledger">Receipts</a>
+    <a href="#perks-honesty" data-search="perks status quicknode alchemy chainstack posthog credits">Perks Status</a>
+    <a href="#testnet-proof" data-search="testnet proof settlement transaction explorer">Testnet Proof</a>
+    <p class="docs-nav-group">Machine-Readable</p>
+    <a href="/openapi.json" data-search="openapi json spec machine">OpenAPI 3.1 JSON ↗</a>
+    <a href="/api/replay" data-search="replay free example json">Free Replay JSON ↗</a>
+    <a href="/status" data-search="status json health">Live Status JSON ↗</a>
+  </nav>
+  <p class="docs-side-note mono">0.02 USDC · Monad eip155:143<br>x402 v2 · scheme exact</p>
+</aside>
+<div class="docs-main">
+<section class="page-head docs-hero" id="overview">
   <span class="eyebrow">Documentation</span>
   <h1>RackCite API &amp; agent guide</h1>
   <p class="lead">Sourced comparable H100 rental quotes paid per request via x402 on Monad mainnet. Machine-readable OpenAPI 3.1: <a class="text-link" href="/openapi.json">/openapi.json</a>.</p>
@@ -1207,7 +1236,18 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
   <h2 id="doc-testnet-title">Testnet settlement proof — not mainnet</h2>
   <p>Testnet only (Monad testnet <code>eip155:10143</code>): one x402 exact settle of <strong>0.02 USDC</strong> proved the paid flow end to end — tx hash <code class="wrap-anywhere">{tx}</code>, receipt <code class="wrap-anywhere">{receipt_id}</code>. <strong>This is not a mainnet payment.</strong></p>
   <p class="muted"><a class="text-link" href="{explorer}" target="_blank" rel="noopener noreferrer">explorer (external testnet link) ↗</a> · Mainnet receipts URL: <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a> (see also <a class="text-link" href="/receipts">/receipts</a>). No mainnet payment or settlement is claimed on this page.</p>
-</section>"##,
+</section>
+</div>
+</div>
+<script>
+(function(){{var q=document.getElementById('docs-search');if(!q)return;var links=[].slice.call(document.querySelectorAll('.docs-nav a'));var groups=[].slice.call(document.querySelectorAll('.docs-nav-group'));var secs=[].slice.call(document.querySelectorAll('.docs-main section[id]'));var none=document.getElementById('docs-no-results');
+function apply(){{var v=q.value.trim().toLowerCase();var any=false;links.forEach(function(a){{var hit=!v||(a.textContent+' '+(a.getAttribute('data-search')||'')).toLowerCase().indexOf(v)>-1;a.hidden=!hit;if(hit)any=true;}});groups.forEach(function(g){{var n=g.nextElementSibling,show=false;while(n&&!n.classList.contains('docs-nav-group')){{if(n.tagName==='A'&&!n.hidden)show=true;n=n.nextElementSibling;}}g.hidden=!show;}});secs.forEach(function(sec){{sec.hidden=!!v&&sec.textContent.toLowerCase().indexOf(v)===-1;}});none.hidden=any||!v;}}
+q.addEventListener('input',apply);
+document.getElementById('docs-search-clear').addEventListener('click',function(){{q.value='';apply();q.focus();}});
+document.addEventListener('keydown',function(e){{if(e.key==='/'&&document.activeElement!==q&&!/INPUT|TEXTAREA/.test(document.activeElement.tagName)){{e.preventDefault();q.focus();}}if(e.key==='Escape'&&document.activeElement===q){{q.value='';apply();q.blur();}}}});
+if('IntersectionObserver' in window){{var io=new IntersectionObserver(function(es){{es.forEach(function(en){{if(en.isIntersecting){{links.forEach(function(a){{a.classList.toggle('active',a.getAttribute('href')==='#'+en.target.id);}});}}}});}},{{rootMargin:'-20% 0px -70% 0px'}});secs.forEach(function(sec){{io.observe(sec);}});}}
+}})();
+</script>"##,
         price_atomic = esc(price_atomic),
         endpoint_rows = endpoint_rows,
         curl_preview = code_block("Free redacted preview", "curl -s 'https://rackcite.sieralabs.com/api/preview?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
@@ -1500,6 +1540,34 @@ html.js .js-only { display: inline-flex !important; }
 .accuracy-flags { display: flex; flex-direction: column; gap: 6px; background: rgba(5,6,7,.55); padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); font-size: .8rem; margin-bottom: 12px; }
 
 .docs-hero h1 { max-width: none; }
+/* GitBook-style docs layout (sidebar + search + structured sections) */
+.docs-layout { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 40px; align-items: start; }
+.docs-sidebar { position: sticky; top: 84px; display: grid; gap: 14px; max-height: calc(100vh - 104px); overflow-y: auto; padding-right: 4px; scrollbar-width: thin; }
+.docs-search { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); background: var(--panel); border-radius: 10px; padding: 0 10px; min-height: 44px; color: var(--muted); }
+.docs-search input { flex: 1; min-width: 0; background: transparent; border: 0; outline: 0; color: var(--text, #EDF2F7); font: inherit; font-size: .9rem; }
+.docs-search kbd { border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; font-size: .72rem; color: var(--muted); }
+.docs-search:focus-within { border-color: var(--lime-line, rgba(163,230,53,.45)); }
+.docs-no-results { margin: 0; font-size: .85rem; color: var(--muted); }
+.docs-no-results button { background: none; border: 0; color: var(--lime); cursor: pointer; font: inherit; padding: 4px; }
+.docs-nav { display: grid; gap: 2px; }
+.docs-nav-group { margin: 16px 0 6px; font-family: var(--mono); font-size: .68rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.docs-nav-group:first-child { margin-top: 0; }
+.docs-nav a { display: block; padding: 8px 12px; border-left: 2px solid transparent; border-radius: 0 8px 8px 0; color: #CBD3DF; font-size: .92rem; text-decoration: none; }
+.docs-nav a:hover { background: rgba(255,255,255,.04); color: #fff; }
+.docs-nav a.active { border-left-color: var(--lime); background: rgba(163,230,53,.07); color: var(--lime); font-weight: 600; }
+.docs-side-note { border-top: 1px solid var(--line); padding-top: 12px; font-size: .72rem; color: var(--muted); line-height: 1.7; }
+.docs-main { display: grid; gap: 44px; min-width: 0; }
+.docs-main section { scroll-margin-top: 92px; }
+@media (max-width: 980px) {
+  .docs-layout { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+  .docs-sidebar { position: static; max-height: none; overflow: visible; }
+  .docs-nav { display: flex; flex-wrap: wrap; gap: 6px; }
+  .docs-nav-group { width: 100%; margin: 10px 0 2px; }
+  .docs-nav a { border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; min-height: 40px; }
+  .docs-nav a.active { border-color: var(--lime-line, rgba(163,230,53,.45)); }
+  .docs-side-note { display: none; }
+}
+
 .prose-panel p, .prose-panel li { color: #CBD3DF; }
 .prose-panel ul, .doc-steps { padding-left: 22px; display: grid; gap: 10px; margin-bottom: 0; }
 .doc-steps { margin-top: 12px; }
@@ -1835,6 +1903,12 @@ mod tests {
             "invalid_payment_signature",
             "receipts_unavailable",
             "isModelAccuracy",
+            "docs-sidebar",
+            "docs-search",
+            "Getting Started",
+            "API Reference",
+            "Methodology",
+            "href=\"#comparability\"",
         ] {
             assert!(docs.contains(expected), "docs missing {expected}");
         }
