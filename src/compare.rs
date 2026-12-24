@@ -3,8 +3,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::catalog::{self, GpuVariant};
+
 const RUNPOD_GRAPHQL_URL: &str = "https://api.runpod.io/graphql";
 const RUNPOD_SOURCE_URL: &str = "https://www.runpod.io/pricing";
+const VAST_BUNDLES_URL: &str = "https://console.vast.ai/api/v0/bundles/";
+const VAST_SOURCE_URL: &str = "https://vast.ai/pricing";
 const LIVE_TIMEOUT_SECS: u64 = 5;
 const CURATED_JSON: &str = include_str!("../data/quotes.json");
 const CURATED_CHECKED_DATE: &str = "2026-12-24";
@@ -56,13 +60,15 @@ struct ScoredQuote {
     request_id: Option<String>,
 }
 
-/// Overlay refreshed snapshot rows over curated rows by (provider, variant, billing), case-insensitive.
-/// Existing curated order is preserved for replacements; unmatched refreshed rows are appended.
+/// Overlay refreshed/live rows over curated rows by (provider, gpu, variant, billing),
+/// case-insensitive. Existing curated order is preserved for replacements; unmatched
+/// refreshed rows are appended.
 pub fn overlay_rows(curated: &[QuoteRow], refreshed: &[QuoteRow]) -> Vec<QuoteRow> {
     let mut out = curated.to_vec();
     for fresh in refreshed {
         let existing = out.iter_mut().find(|row| {
             row.provider.eq_ignore_ascii_case(&fresh.provider)
+                && row.gpu.eq_ignore_ascii_case(&fresh.gpu)
                 && row.variant.eq_ignore_ascii_case(&fresh.variant)
                 && row.billing.eq_ignore_ascii_case(&fresh.billing)
         });
@@ -188,55 +194,97 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
         }
         candidates = overlay_rows(&candidates, &refreshed_rows);
         notes.push(format!(
-            "Research-gateway refreshed rows (sourceType gateway-evidence) overlaid where provider/variant/billing match: {}. Unrefreshed rows remain curated.",
+            "Research-gateway refreshed rows (sourceType gateway-evidence) overlaid where provider/gpu/variant/billing match: {}. Unrefreshed rows remain curated.",
             summary.join("; ")
         ));
     }
 
-    if gpu.eq_ignore_ascii_case("H100") {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(LIVE_TIMEOUT_SECS))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+    let entry = catalog::lookup_variant(gpu, variant);
+    if let Some(entry) = entry {
+        if entry.runpod_id.is_some() || entry.vast_name.is_some() {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(LIVE_TIMEOUT_SECS))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
 
-        match fetch_live_runpod(&client, variant).await {
-            Ok(live_rows) => {
-                let live_checked_at = live_rows
-                    .first()
-                    .map(|r| r.checked_at.clone())
-                    .unwrap_or_else(|| generated_at.clone());
-                // Replace only comparable curated RunPod rows with live equivalents;
-                // non-comparable rows (e.g. other variants) stay so they are reported in notes.
-                let live_providers: Vec<String> =
-                    live_rows.iter().map(|r| r.provider.clone()).collect();
-                candidates.retain(|row| {
-                    !live_providers
-                        .iter()
-                        .any(|p| p.eq_ignore_ascii_case(&row.provider))
-                });
-                candidates.extend(live_rows);
+            if entry.runpod_id.is_some() {
+                match fetch_live_runpod(&client, entry).await {
+                    Ok(live_rows) if !live_rows.is_empty() => {
+                        let live_checked_at = live_rows[0].checked_at.clone();
+                        let mut live_providers: Vec<&str> = Vec::new();
+                        for row in &live_rows {
+                            if !live_providers.contains(&row.provider.as_str()) {
+                                live_providers.push(row.provider.as_str());
+                            }
+                        }
+                        // Replace only matching provider+gpu+variant+billing rows; live
+                        // tiers that are absent (cloud flag false) leave other tiers intact.
+                        candidates = overlay_rows(&candidates, &live_rows);
+                        notes.push(format!(
+                            "Live from RunPod public GraphQL API (checked {live_checked_at}, secureCloud/communityCloud gated): {}; any unreturned RunPod tier or non-RunPod provider comes from gateway-refreshed rows (where present) or curated snapshots checked {CURATED_CHECKED_DATE}.",
+                            live_providers.join(", ")
+                        ));
+                    }
+                    Ok(_) => {
+                        notes.push(format!(
+                            "RunPod live API returned no cloud-enabled positive price for {gpu} {variant}; kept gateway-refreshed or curated RunPod rows where present (checked {CURATED_CHECKED_DATE})."
+                        ));
+                    }
+                    Err(err) => {
+                        notes.push(format!(
+                            "Live RunPod fetch failed ({err}); fell back to gateway-refreshed rows (where present) or curated RunPod snapshot in data/quotes.json (checked {CURATED_CHECKED_DATE}, sourceType curated)."
+                        ));
+                    }
+                }
+            } else {
                 notes.push(format!(
-                    "Live from RunPod public GraphQL API (checked {live_checked_at}): {}; non-RunPod providers come from refreshed gateway rows (where present) or curated snapshots checked {CURATED_CHECKED_DATE}.",
-                    live_providers.join(", ")
+                    "No RunPod live mapping for {gpu} {variant}; RunPod rows (if any) are curated snapshot only (checked {CURATED_CHECKED_DATE})."
                 ));
             }
-            Err(err) => {
+
+            if entry.vast_name.is_some() {
+                match fetch_live_vast(&client, entry, hours).await {
+                    Ok(Some(row)) => {
+                        notes.push(format!(
+                            "Live from Vast.ai bundles API (checked {}): cheapest verified 1x GPU listing passing the memory (gpu_ram) filter at ${:.4}/h; this is a specific marketplace host listing (host varies), not a typical market rate. Replaces Vast.ai rows only for matching provider+gpu+variant+billing.",
+                            row.checked_at, row.price_per_hour_usd
+                        ));
+                        candidates = overlay_rows(&candidates, std::slice::from_ref(&row));
+                    }
+                    Ok(None) => {
+                        notes.push(format!(
+                            "Live Vast.ai lookup found no verified 1x GPU listing within the RAM tolerance for {gpu} {variant}; kept gateway-refreshed or curated Vast.ai rows where present."
+                        ));
+                    }
+                    Err(err) => {
+                        notes.push(format!(
+                            "Live Vast.ai fetch failed ({err}); fell back to gateway-refreshed rows (where present) or curated Vast.ai snapshot (checked {CURATED_CHECKED_DATE})."
+                        ));
+                    }
+                }
+            } else {
                 notes.push(format!(
-                    "Live RunPod fetch failed ({err}); fell back to curated RunPod snapshot in data/quotes.json (checked {CURATED_CHECKED_DATE}, sourceType curated)."
+                    "No Vast.ai live mapping for {gpu} {variant}; Vast.ai rows (if any) come from gateway refresh or curated snapshot only."
                 ));
             }
         }
+
+        if entry.runpod_id.is_none() && entry.vast_name.is_none() {
+            notes.push(format!(
+                "Curated-only for {gpu} {variant}: no live RunPod or Vast.ai mapping exists for this variant; quotes come from curated Lambda snapshots (checked 2026-12-24T13:50:00Z) or other sourced rows above, never invented prices."
+            ));
+        }
     } else {
         notes.push(format!(
-            "Live RunPod API lookup only runs for H100; using curated snapshot rows only (checked {CURATED_CHECKED_DATE})."
+            "{gpu} {variant} is not in the GPU catalog; using curated snapshot rows only."
         ));
     }
 
     notes.push(format!(
-        "Curated rows are point-in-time snapshots checked {CURATED_CHECKED_DATE}, not live quotes; confirm current rates and availability on each sourceUrl before renting."
+        "Curated rows are point-in-time snapshots checked {CURATED_CHECKED_DATE} (Lambda 1x GPU rows checked 2026-12-24T13:50:00Z), not live quotes; confirm current rates and availability on each sourceUrl before renting."
     ));
     notes.push(
-        "Marketplace pricing (RunPod Community, Vast.ai) varies by host, location, uptime/reliability and supply. Vast.ai rows reflect the typical on-demand rate from research-gateway evidence (Aliteq) when refreshed, otherwise the curated snapshot. Totals cover GPU time only and exclude storage, network egress and taxes."
+        "Marketplace pricing (RunPod Community, Vast.ai) varies by host, location, uptime/reliability and supply. Live Vast.ai rows are the cheapest verified 1x GPU listing matching the RAM filter at check time; gateway-refreshed Vast.ai rows are Aliteq typical rates; curated Vast.ai rows are point-in-time snapshots. Lambda rows are curated snapshots (or gateway H100 evidence). Totals cover GPU time only and exclude storage, network egress and taxes."
             .to_string(),
     );
 
@@ -560,7 +608,7 @@ pub fn replay_example() -> Value {
     out
 }
 
-fn load_curated_rows() -> Result<Vec<QuoteRow>, String> {
+pub(crate) fn load_curated_rows() -> Result<Vec<QuoteRow>, String> {
     if let Ok(raw) = std::fs::read_to_string("data/quotes.json") {
         if let Ok(parsed) = serde_json::from_str::<CuratedFile>(&raw) {
             return Ok(parsed.quotes);
@@ -571,27 +619,16 @@ fn load_curated_rows() -> Result<Vec<QuoteRow>, String> {
         .map_err(|e| format!("parse error: {e}"))
 }
 
-fn runpod_gpu_type_id(variant: &str) -> Option<&'static str> {
-    if variant.eq_ignore_ascii_case("SXM") {
-        Some("NVIDIA H100 80GB HBM3")
-    } else if variant.eq_ignore_ascii_case("PCIe") {
-        Some("NVIDIA H100 PCIe")
-    } else if variant.eq_ignore_ascii_case("NVL") {
-        Some("NVIDIA H100 NVL")
-    } else {
-        None
-    }
-}
-
 async fn fetch_live_runpod(
     client: &reqwest::Client,
-    variant: &str,
+    entry: &GpuVariant,
 ) -> Result<Vec<QuoteRow>, String> {
-    let target_id = runpod_gpu_type_id(variant)
-        .ok_or_else(|| format!("no live RunPod mapping for variant '{variant}'"))?;
+    if entry.runpod_id.is_none() {
+        return Err(format!("no live RunPod mapping for {} {}", entry.gpu, entry.variant));
+    }
 
     let payload = json!({
-        "query": "query { gpuTypes { id displayName securePrice communityPrice } }"
+        "query": "query { gpuTypes { id secureCloud communityCloud securePrice communityPrice } }"
     });
 
     let work = async {
@@ -612,7 +649,7 @@ async fn fetch_live_runpod(
             .await
             .map_err(|e| format!("JSON decode error: {e}"))?;
 
-        parse_runpod_live(&body, variant, target_id, &now_rfc3339())
+        parse_runpod_live(&body, entry, &now_rfc3339())
     };
 
     match tokio::time::timeout(Duration::from_secs(LIVE_TIMEOUT_SECS), work).await {
@@ -622,10 +659,11 @@ async fn fetch_live_runpod(
 }
 
 /// Pure parser for the RunPod public GraphQL response (testable without network).
+/// Emits a tier only when its cloud flag is true AND its price is finite and > 0;
+/// placeholder prices attached to unavailable tiers are never emitted.
 fn parse_runpod_live(
     body: &Value,
-    variant: &str,
-    target_id: &str,
+    entry: &GpuVariant,
     checked_at: &str,
 ) -> Result<Vec<QuoteRow>, String> {
     if let Some(errors) = body.get("errors").and_then(Value::as_array) {
@@ -638,67 +676,181 @@ fn parse_runpod_live(
         }
     }
 
+    let target_id = entry
+        .runpod_id
+        .ok_or_else(|| format!("no RunPod mapping for {} {}", entry.gpu, entry.variant))?;
+
     let gpu_types = body
         .pointer("/data/gpuTypes")
         .and_then(Value::as_array)
         .ok_or_else(|| "response missing data.gpuTypes array".to_string())?;
 
-    let entry = gpu_types
+    let gpu_type = gpu_types
         .iter()
         .find(|g| g.get("id").and_then(Value::as_str) == Some(target_id))
         .ok_or_else(|| format!("gpuType '{target_id}' not found in RunPod response"))?;
 
     let mut rows = Vec::new();
-    if let Some(price) = entry.get("securePrice").and_then(Value::as_f64) {
-        if price.is_finite() && price > 0.0 {
-            let rounded_price = (price * 100.0).round() / 100.0;
-            rows.push(QuoteRow {
-                provider: "RunPod Secure".to_string(),
-                gpu: "H100".to_string(),
-                variant: variant.to_string(),
-                billing: "on-demand".to_string(),
-                price_per_hour_usd: rounded_price,
-                source_url: RUNPOD_SOURCE_URL.to_string(),
-                checked_at: checked_at.to_string(),
-                source_type: "live-api".to_string(),
-                source_passage: format!(
-                    "gpuTypes[id=\"{target_id}\"].securePrice = {rounded_price:.2}"
-                ),
-                source_passage_kind: "live-api-field".to_string(),
-                evidence_id: None,
-                request_id: None,
-            });
+    let tiers = [
+        ("RunPod Secure", "secureCloud", "securePrice"),
+        ("RunPod Community", "communityCloud", "communityPrice"),
+    ];
+    for (provider, flag_field, price_field) in tiers {
+        let cloud_enabled = gpu_type
+            .get(flag_field)
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let price = gpu_type.get(price_field).and_then(Value::as_f64);
+        if cloud_enabled {
+            if let Some(price) = price.filter(|p| p.is_finite() && *p > 0.0) {
+                let rounded_price = (price * 100.0).round() / 100.0;
+                rows.push(QuoteRow {
+                    provider: provider.to_string(),
+                    gpu: entry.gpu.to_string(),
+                    variant: entry.variant.to_string(),
+                    billing: "on-demand".to_string(),
+                    price_per_hour_usd: rounded_price,
+                    source_url: RUNPOD_SOURCE_URL.to_string(),
+                    checked_at: checked_at.to_string(),
+                    source_type: "live-api".to_string(),
+                    source_passage: format!(
+                        "gpuTypes[id=\"{target_id}\"].{price_field} = {rounded_price:.2}"
+                    ),
+                    source_passage_kind: "live-api-field".to_string(),
+                    evidence_id: None,
+                    request_id: None,
+                });
+            }
         }
-    }
-    if let Some(price) = entry.get("communityPrice").and_then(Value::as_f64) {
-        if price.is_finite() && price > 0.0 {
-            let rounded_price = (price * 100.0).round() / 100.0;
-            rows.push(QuoteRow {
-                provider: "RunPod Community".to_string(),
-                gpu: "H100".to_string(),
-                variant: variant.to_string(),
-                billing: "on-demand".to_string(),
-                price_per_hour_usd: rounded_price,
-                source_url: RUNPOD_SOURCE_URL.to_string(),
-                checked_at: checked_at.to_string(),
-                source_type: "live-api".to_string(),
-                source_passage: format!(
-                    "gpuTypes[id=\"{target_id}\"].communityPrice = {rounded_price:.2}"
-                ),
-                source_passage_kind: "live-api-field".to_string(),
-                evidence_id: None,
-                request_id: None,
-            });
-        }
-    }
-
-    if rows.is_empty() {
-        return Err(format!(
-            "gpuType '{target_id}' has no positive securePrice or communityPrice"
-        ));
     }
 
     Ok(rows)
+}
+
+/// Minimal RFC 3986 percent-encoder for URL query values (no external crate).
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn fetch_live_vast(
+    client: &reqwest::Client,
+    entry: &GpuVariant,
+    hours: u64,
+) -> Result<Option<QuoteRow>, String> {
+    let vast_name = entry
+        .vast_name
+        .ok_or_else(|| format!("no Vast.ai mapping for {} {}", entry.gpu, entry.variant))?;
+    let query = json!({
+        "verified": {"eq": true},
+        "rentable": {"eq": true},
+        "num_gpus": {"eq": 1},
+        "gpu_name": {"eq": vast_name},
+        "duration": {"gte": hours.saturating_mul(3600)},
+        "order": [["dph_total", "asc"]]
+    });
+    let query_json =
+        serde_json::to_string(&query).map_err(|e| format!("query encode error: {e}"))?;
+    let url = format!("{VAST_BUNDLES_URL}?q={}", percent_encode(&query_json));
+
+    let work = async {
+        let response = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP request error: {e}"))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("HTTP status {status}"));
+        }
+
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("JSON decode error: {e}"))?;
+
+        Ok(parse_vast_live(&body, entry, &now_rfc3339(), hours.saturating_mul(3600)))
+    };
+
+    match tokio::time::timeout(Duration::from_secs(LIVE_TIMEOUT_SECS), work).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("timed out after {LIVE_TIMEOUT_SECS}s")),
+    }
+}
+
+/// Pure parser for the Vast.ai bundles response. Picks the cheapest offer whose
+/// `gpu_ram` (MB) is within 92%..108% of the catalog `memory_gb * 1024` so modded
+/// or wrong-memory listings are never mixed in. Keeps full f64 `dph_total`.
+fn parse_vast_live(body: &Value, entry: &GpuVariant, checked_at: &str, min_duration_secs: u64) -> Option<QuoteRow> {
+    let vast_name = entry.vast_name?;
+    let offers = body.get("offers").and_then(Value::as_array)?;
+    let expected_mb = entry.memory_gb as f64 * 1024.0;
+
+    let mut best: Option<(f64, f64, &Value)> = None;
+    for offer in offers {
+        let Some(price) = offer.get("dph_total").and_then(Value::as_f64) else {
+            continue;
+        };
+        let Some(ram) = offer.get("gpu_ram").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !price.is_finite() || price <= 0.0 || !ram.is_finite() {
+            continue;
+        }
+        if ram < expected_mb * 0.92 || ram > expected_mb * 1.08 {
+            continue;
+        }
+        // Listing must cover the whole requested rental; unknown duration is not comparable.
+        let Some(duration) = offer.get("duration").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !duration.is_finite() || duration < min_duration_secs as f64 {
+            continue;
+        }
+        match &best {
+            Some((best_price, _, _)) if price >= *best_price => {}
+            _ => best = Some((price, ram, offer)),
+        }
+    }
+
+    let (price, ram, offer) = best?;
+    let id_text = match offer.get("id") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => "unknown".to_string(),
+    };
+    let ram_text = if ram.fract() == 0.0 {
+        format!("{ram:.0}")
+    } else {
+        ram.to_string()
+    };
+
+    Some(QuoteRow {
+        provider: "Vast.ai".to_string(),
+        gpu: entry.gpu.to_string(),
+        variant: entry.variant.to_string(),
+        billing: "on-demand".to_string(),
+        price_per_hour_usd: price,
+        source_url: VAST_SOURCE_URL.to_string(),
+        checked_at: checked_at.to_string(),
+        source_type: "live-api".to_string(),
+        source_passage: format!(
+            "offers[id={id_text}].dph_total = {price:.4} (gpu_name=\"{vast_name}\", gpu_ram={ram_text}MB, num_gpus=1, verified=true, rentable=true, duration>={}h; cheapest verified listing covering the requested hours, marketplace host varies)",
+            min_duration_secs / 3600
+        ),
+        source_passage_kind: "live-api-field".to_string(),
+        evidence_id: None,
+        request_id: None,
+    })
 }
 
 pub(crate) fn now_rfc3339() -> String {
@@ -872,23 +1024,20 @@ mod tests {
 
     #[test]
     fn parses_runpod_graphql_fixture_without_network() {
+        let entry = catalog::lookup_variant("H100", "SXM").unwrap();
         let body = json!({
             "data": {
                 "gpuTypes": [
-                    {"id": "NVIDIA H100 80GB HBM3", "displayName": "H100 SXM", "securePrice": 4.39, "communityPrice": 2.69},
-                    {"id": "NVIDIA H100 PCIe", "displayName": "H100 PCIe", "securePrice": 2.89, "communityPrice": 1.99}
+                    {"id": "NVIDIA H100 80GB HBM3", "secureCloud": true, "communityCloud": true, "securePrice": 4.39, "communityPrice": 2.69},
+                    {"id": "NVIDIA H100 PCIe", "secureCloud": true, "communityCloud": false, "securePrice": 2.89, "communityPrice": 1.99}
                 ]
             }
         });
-        let rows = parse_runpod_live(
-            &body,
-            "SXM",
-            "NVIDIA H100 80GB HBM3",
-            "2026-12-24T12:00:00Z",
-        )
-        .unwrap();
+        let rows = parse_runpod_live(&body, entry, "2026-12-24T12:00:00Z").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].provider, "RunPod Secure");
+        assert_eq!(rows[0].gpu, "H100");
+        assert_eq!(rows[0].variant, "SXM");
         assert_eq!(rows[0].price_per_hour_usd, 4.39);
         assert_eq!(rows[0].source_type, "live-api");
         assert_eq!(rows[1].provider, "RunPod Community");
@@ -907,26 +1056,101 @@ mod tests {
         assert!(rows[1].source_passage.contains("communityPrice"));
 
         let err_body = json!({"errors": [{"message": "rate limited"}]});
-        assert!(parse_runpod_live(
-            &err_body,
-            "SXM",
-            "NVIDIA H100 80GB HBM3",
-            "2026-12-24T12:00:00Z"
-        )
-        .is_err());
+        assert!(parse_runpod_live(&err_body, entry, "2026-12-24T12:00:00Z").is_err());
         assert!(parse_runpod_live(
             &json!({"data": {}}),
-            "SXM",
-            "NVIDIA H100 80GB HBM3",
+            entry,
             "2026-12-24T12:00:00Z"
         )
         .is_err());
     }
 
     #[test]
+    fn runpod_cloud_flags_gate_placeholder_prices() {
+        let entry = catalog::lookup_variant("H200", "SXM").unwrap();
+        let placeholder_only = json!({
+            "data": {
+                "gpuTypes": [
+                    {"id": "NVIDIA H200", "secureCloud": false, "communityCloud": false, "securePrice": 4.50, "communityPrice": 3.99}
+                ]
+            }
+        });
+        let rows = parse_runpod_live(&placeholder_only, entry, "2026-12-24T12:00:00Z").unwrap();
+        assert!(rows.is_empty());
+
+        let only_secure = json!({
+            "data": {
+                "gpuTypes": [
+                    {"id": "NVIDIA H200", "secureCloud": true, "communityCloud": false, "securePrice": 5.123, "communityPrice": 3.99}
+                ]
+            }
+        });
+        let rows = parse_runpod_live(&only_secure, entry, "2026-12-24T12:00:00Z").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "RunPod Secure");
+        assert_eq!(rows[0].gpu, "H200");
+        assert_eq!(rows[0].variant, "SXM");
+    }
+
+    #[test]
+    fn vast_live_picks_cheapest_offer_passing_ram_filter() {
+        let entry = catalog::lookup_variant("RTX4090", "standard").unwrap();
+        // Target RAM = 24 * 1024 = 24576 MB; 48GB modded (~49152 MB) is outside 92..108%.
+        let body = json!({
+            "offers": [
+                {"id": 101, "gpu_name": "RTX 4090", "gpu_ram": 49152, "dph_total": 0.25, "duration": 900000},
+                {"id": 102, "gpu_name": "RTX 4090", "gpu_ram": 24576, "dph_total": 0.4321, "duration": 900000},
+                {"id": 103, "gpu_name": "RTX 4090", "gpu_ram": 24000, "dph_total": 0.30, "duration": 3600}
+            ]
+        });
+        let row = parse_vast_live(&body, entry, "2026-12-24T12:00:00Z", 24 * 3600).unwrap();
+        assert_eq!(row.provider, "Vast.ai");
+        assert_eq!(row.gpu, "RTX4090");
+        assert_eq!(row.variant, "standard");
+        assert_eq!(row.price_per_hour_usd, 0.4321);
+        assert_eq!(row.source_type, "live-api");
+        assert_eq!(row.source_url, "https://vast.ai/pricing");
+        assert_eq!(row.source_passage_kind, "live-api-field");
+        assert!(row.source_passage.contains("offers[id=102].dph_total = 0.4321"));
+        assert!(row.source_passage.contains("gpu_ram=24576MB"));
+
+        let no_match = json!({
+            "offers": [
+                {"id": 201, "gpu_ram": 49152, "dph_total": 0.25},
+                {"id": 202, "gpu_ram": 8192, "dph_total": 0.10}
+            ]
+        });
+        assert!(parse_vast_live(&no_match, entry, "2026-12-24T12:00:00Z", 24 * 3600).is_none());
+        assert!(parse_vast_live(&json!({}), entry, "2026-12-24T12:00:00Z", 24 * 3600).is_none());
+    }
+
+    #[test]
+    fn vast_a100_sxm4_ram_filter_rejects_80gb_offers() {
+        let entry = catalog::lookup_variant("A100", "SXM-40GB").unwrap();
+        let body = json!({
+            "offers": [
+                {"id": 1, "gpu_ram": 81920, "dph_total": 1.10, "duration": 90000},
+                {"id": 2, "gpu_ram": 40960, "dph_total": 1.35, "duration": 90000}
+            ]
+        });
+        let row = parse_vast_live(&body, entry, "2026-12-24T12:00:00Z", 24 * 3600).unwrap();
+        assert_eq!(row.price_per_hour_usd, 1.35);
+    }
+
+    #[test]
+    fn percent_encoder_encodes_json_reserved_characters() {
+        assert_eq!(percent_encode("{\"a\":1}"), "%7B%22a%22%3A1%7D");
+        assert_eq!(percent_encode("A100 PCIE"), "A100%20PCIE");
+    }
+
+    #[test]
     fn embedded_curated_snapshot_is_valid() {
         let rows = load_curated_rows().unwrap();
-        assert_eq!(rows.len(), 8);
+        assert_eq!(rows.len(), 79);
+        // Every catalog GPU has at least one sourced curated fallback row.
+        for gpu in crate::catalog::gpu_list() {
+            assert!(rows.iter().any(|r| r.gpu == gpu), "no curated row for {gpu}");
+        }
         assert!(rows.iter().all(|r| r.source_type == "curated"
             && !r.source_url.is_empty()
             && r.checked_at.starts_with("2026-12-24")
@@ -937,6 +1161,11 @@ mod tests {
         assert!(rows.iter().any(|r| r.provider == "Lambda"
             && r.variant == "PCIe"
             && r.price_per_hour_usd == 3.79));
+        assert!(rows.iter().any(|r| r.provider == "Lambda"
+            && r.gpu == "B200"
+            && r.variant == "SXM"
+            && r.price_per_hour_usd == 7.99
+            && r.source_passage_kind == "provider-page"));
     }
 
     #[test]
@@ -1158,17 +1387,12 @@ mod tests {
         let body = json!({
             "data": {
                 "gpuTypes": [
-                    {"id": "NVIDIA H100 80GB HBM3", "securePrice": 4.39, "communityPrice": 2.69}
+                    {"id": "NVIDIA H100 80GB HBM3", "secureCloud": true, "communityCloud": true, "securePrice": 4.39, "communityPrice": 2.69}
                 ]
             }
         });
-        let rows = parse_runpod_live(
-            &body,
-            "SXM",
-            "NVIDIA H100 80GB HBM3",
-            "2026-12-24T00:00:00Z",
-        )
-        .unwrap();
+        let entry = catalog::lookup_variant("H100", "SXM").unwrap();
+        let rows = parse_runpod_live(&body, entry, "2026-12-24T00:00:00Z").unwrap();
         let out = build_comparison(
             "H100",
             1,
@@ -1222,5 +1446,26 @@ mod tests {
         // Confirm curated input is not mutated and PCIe stays untouched by SXM overlay.
         assert_eq!(curated[0].price_per_hour_usd, 4.89);
         curated.clear();
+    }
+
+    #[test]
+    fn overlay_does_not_cross_gpu_or_drop_unreturned_tiers() {
+        let curated = vec![
+            row("RunPod Secure", "A100", "PCIe-80GB", "on-demand", 1.50),
+            row("RunPod Community", "A100", "PCIe-80GB", "on-demand", 1.10),
+            row("RunPod Secure", "H100", "SXM", "on-demand", 4.39),
+        ];
+        let fresh = row("RunPod Secure", "A100", "PCIe-80GB", "on-demand", 1.79);
+        let merged = overlay_rows(&curated, std::slice::from_ref(&fresh));
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].price_per_hour_usd, 1.79);
+        assert_eq!(merged[1].price_per_hour_usd, 1.10);
+        assert_eq!(merged[2].price_per_hour_usd, 4.39);
+
+        let other_gpu = row("RunPod Secure", "A100", "PCIe-80GB", "on-demand", 1.79);
+        let mut h100_only = vec![row("RunPod Secure", "H100", "SXM", "on-demand", 4.39)];
+        h100_only = overlay_rows(&h100_only, &[other_gpu]);
+        assert_eq!(h100_only.len(), 2);
+        assert_eq!(h100_only[0].gpu, "H100");
     }
 }

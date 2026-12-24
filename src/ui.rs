@@ -5,6 +5,7 @@
 use axum::http::StatusCode;
 use serde_json::Value;
 
+use crate::catalog;
 use crate::compare::QuoteRow;
 use crate::receipts::Receipt;
 use crate::{form_decode, parse_quote_params, preview_json, QuoteParams};
@@ -467,7 +468,7 @@ fn layout(
   <div class="container footer-inner">
     <div class="footer-brand">
       <span class="footer-logo-tile"><img src="/assets/logo-mark.png" alt="RackCite logo"></span>
-      <div><strong>RackCite</strong><p class="muted">Sourced comparable H100 quotes. Every price cited, paid per query via x402 on Monad.</p></div>
+      <div><strong>RackCite</strong><p class="muted">Sourced comparable GPU quotes across the full catalog. Every price cited, paid per query via x402 on Monad.</p></div>
     </div>
     <div class="footer-links">
       <a href="/status">Status JSON</a>
@@ -702,13 +703,25 @@ pub(crate) fn landing_page(
         format!("<div class=\"evidence-grid\">{cards}</div>")
     };
 
+    let (gpu_count, variant_count) = catalog::catalog_count();
+    let catalog_chips: String = catalog::gpu_list()
+        .into_iter()
+        .map(|g| {
+            format!(
+                "<a class=\"badge mono\" href=\"/dashboard?gpu={gpu}\">{label}</a>",
+                gpu = esc(g),
+                label = esc(g)
+            )
+        })
+        .collect();
+
     let content = format!(
         r##"
 <section class="hero">
   <div class="hero-copy">
-    <div class="eyebrow-row"><span class="eyebrow">H100 rental intelligence for agents</span><span class="monad-badge mono">Monad · eip155:143</span></div>
-    <h1>Know the cheapest <span class="lime-text">comparable</span> H100 quote before you rent.</h1>
-    <p class="hero-wedge">Before an agent rents an H100, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad.</p>
+    <div class="eyebrow-row"><span class="eyebrow">GPU rental intelligence for agents</span><span class="monad-badge mono">Monad · eip155:143</span></div>
+    <h1>Know the cheapest <span class="lime-text">comparable</span> GPU quote before you rent.</h1>
+    <p class="hero-wedge">Before an agent rents an H100, H200, B200, A100, RTX 4090, or any of the {gpu_count} GPU models ({variant_count} variants) in the RackCite catalog, it tells you which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad. Explore the <a class="text-link" href="/api/catalog">full catalog JSON</a> or the <a class="text-link" href="/dashboard">preview console</a>.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="/dashboard">Preview console</a>
       <a class="btn btn-secondary" href="/api/replay">Free replay JSON</a>
@@ -737,6 +750,14 @@ pub(crate) fn landing_page(
     </table>
   </div>
   <details class="evidence-details"><summary>Verbatim source passages and full SHA-256 hashes ({quote_count})</summary><ul class="passage-list">{passages_html}</ul></details>
+</section>
+
+<section class="section-block" aria-labelledby="catalog-title">
+  <div class="section-heading"><div><span class="eyebrow">GPU catalog</span><h2 id="catalog-title">{gpu_count} GPU models · {variant_count} variants</h2></div><a class="text-link mono" href="/api/catalog">/api/catalog</a></div>
+  <p class="muted">Live RunPod and Vast.ai pricing where mapped, plus curated Lambda 1x GPU snapshots. Every comparison stays comparable-only: exact variant and billing match, sourced and timestamped. Pick a model to open it in the console.</p>
+  <div class="panel">
+    <div class="cta-row">{catalog_chips}</div>
+  </div>
 </section>
 
 <section class="section-block muted-section" aria-labelledby="rejected-title">
@@ -804,6 +825,9 @@ pub(crate) fn landing_page(
         rejected_count = rejected.len(),
         rejected_rows = rejected_rows,
         evidence_strip = evidence_strip,
+        gpu_count = gpu_count,
+        variant_count = variant_count,
+        catalog_chips = catalog_chips,
         curl_replay = code_block(
             "Free deterministic replay",
             "curl -s https://rackcite.sieralabs.com/api/replay"
@@ -817,9 +841,9 @@ pub(crate) fn landing_page(
     );
 
     layout(
-        "RackCite — Cheapest comparable H100 quotes, cited",
+        "RackCite — Cheapest comparable GPU quotes, cited",
         "",
-        "Before an agent rents an H100, RackCite compares only matching variant and billing quotes — every row sourced, timestamped, and settled via x402 on Monad.",
+        "Before an agent rents a GPU, RackCite compares only matching GPU variant and billing quotes — every row sourced, timestamped, and settled via x402 on Monad.",
         "landing-page",
         &content,
     )
@@ -867,29 +891,74 @@ pub(crate) fn dashboard_page(
     status: &Value,
     price_atomic: &str,
 ) -> (StatusCode, String) {
+    // No-JS GPU change: "load variants" drops the previous GPU's variant so
+    // validation uses the selected GPU's default variant instead of HTTP 400.
+    let load_variants = raw_query
+        .map(|q| q.split('&').any(|pair| pair == "action=load-variants"))
+        .unwrap_or(false);
+    let effective_query;
+    let raw_query = if load_variants {
+        effective_query = raw_query
+            .unwrap_or("")
+            .split('&')
+            .filter(|pair| !pair.starts_with("variant=") && *pair != "action=load-variants")
+            .collect::<Vec<_>>()
+            .join("&");
+        Some(effective_query.as_str())
+    } else {
+        raw_query
+    };
     let (code, fragment) = preview_partial(raw_query, now, price_atomic);
     let gpu_raw = raw_form_value(raw_query, "gpu", "H100");
     let hours_raw = raw_form_value(raw_query, "hours", "168");
     let variant_raw = raw_form_value(raw_query, "variant", "SXM");
     let billing_raw = raw_form_value(raw_query, "billing", "on-demand");
 
+    let selected_gpu = catalog::lookup_gpu(&gpu_raw).unwrap_or("H100");
+    let gpu_variants = catalog::variants_for(selected_gpu);
+    let selected_variant = catalog::lookup_variant(selected_gpu, &variant_raw)
+        .map(|v| v.variant)
+        .or_else(|| catalog::default_variant(selected_gpu).map(|v| v.variant))
+        .unwrap_or("SXM");
+
+    let mut gpu_options = String::new();
+    for g in catalog::gpu_list() {
+        gpu_options.push_str(&format!(
+            "<option value=\"{g}\" {sel}>{g}</option>",
+            g = esc(g),
+            sel = selected(g, selected_gpu)
+        ));
+    }
+    let mut variant_options = String::new();
+    for v in &gpu_variants {
+        variant_options.push_str(&format!(
+            "<option value=\"{variant}\" {sel}>{variant}</option>",
+            variant = esc(v.variant),
+            sel = selected(v.variant, selected_variant)
+        ));
+    }
+
+    let (gpu_count, variant_count) = catalog::catalog_count();
     let form = format!(
         r##"<form class="panel console-form" method="get" action="/dashboard" data-preview-form>
   <div class="form-head"><div><span class="eyebrow">Redacted preview console</span><h2>Shape your quote request</h2></div><span class="badge mono">GET /dashboard</span></div>
   <div class="form-grid">
-    <label class="field"><span>GPU model</span><select name="gpu"><option value="H100" {gpu_sel}>H100</option></select><small>Fixed to sourced GPU model H100</small></label>
-    <label class="field"><span>Variant</span><select name="variant"><option value="SXM" {sxm_sel}>SXM</option><option value="PCIe" {pcie_sel}>PCIe</option></select><small>Only matching variants rank together</small></label>
+    <label class="field"><span>GPU model</span><select name="gpu" onchange="window.location.href='/dashboard?gpu='+encodeURIComponent(this.value)">{gpu_options}</select><small>{gpu_count} catalog GPU models; changing GPU reloads its variants</small></label>
+    <label class="field"><span>Variant</span><select name="variant">{variant_options}</select><small>Variants for {selected_gpu} (of {variant_count} catalog variants); only matching variants rank together</small></label>
     <label class="field"><span>Hours</span><input class="mono" type="number" name="hours" min="1" max="8760" step="1" required value="{hours}"><small>Integer 1..=8760, default 168</small></label>
     <label class="field"><span>Billing mode</span><select name="billing"><option value="on-demand" {billing_sel}>on-demand</option></select><small>on-demand only; spot/reserved are not sourced yet → HTTP 400</small></label>
   </div>
   <div class="form-actions">
     <button type="submit" class="btn btn-primary">Run redacted preview</button>
+    <button type="submit" class="btn" name="action" value="load-variants" formnovalidate>Load variants for selected GPU</button>
     <span class="muted form-note">Works without JavaScript. Free preview never exposes exact prices or source URLs.</span>
   </div>
 </form>"##,
-        gpu_sel = selected(&gpu_raw, "H100"),
-        sxm_sel = selected(&variant_raw, "SXM"),
-        pcie_sel = selected(&variant_raw, "PCIe"),
+        gpu_options = gpu_options,
+        variant_options = variant_options,
+        selected_gpu = esc(selected_gpu),
+        gpu_count = gpu_count,
+        variant_count = variant_count,
         hours = esc(&hours_raw),
         billing_sel = selected(&billing_raw, "on-demand"),
     );
@@ -917,7 +986,7 @@ pub(crate) fn dashboard_page(
         layout(
             "Dashboard — RackCite preview console",
             "/dashboard",
-            "Run a free redacted H100 quote preview, inspect validation, and open an unpaid x402 402 challenge.",
+            "Run a free redacted GPU quote preview across the catalog, inspect validation, and open an unpaid x402 402 challenge.",
             "dashboard-page",
             &content,
         ),
@@ -937,7 +1006,7 @@ pub(crate) fn preview_partial(
                 format!(
                     r##"<section class="panel error-panel" role="alert">
   <div class="error-icon mono" aria-hidden="true">400</div>
-  <div><span class="eyebrow">invalid_parameters</span><h2>We couldn’t validate those quote parameters</h2><p class="error-message">{message}</p><p class="muted">Use <code>gpu=H100</code>, <code>hours</code> between 1 and 8760, <code>variant=SXM</code> or <code>PCIe</code>, and <code>billing=on-demand</code>. Spot and reserved rates are not sourced yet and are rejected before any payment challenge.</p></div>
+  <div><span class="eyebrow">invalid_parameters</span><h2>We couldn’t validate those quote parameters</h2><p class="error-message">{message}</p><p class="muted">Use a catalog <code>gpu</code> (e.g. <code>H100</code>, <code>A100</code>, <code>RTX4090</code> — full list at <a class="text-link" href="/api/catalog">/api/catalog</a>), a <code>variant</code> valid for that GPU, <code>hours</code> between 1 and 8760, and <code>billing=on-demand</code>. Spot and reserved rates are not sourced yet and are rejected before any payment challenge.</p></div>
 </section>"##,
                     message = esc(&message)
                 ),
@@ -1321,6 +1390,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
         ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
         ("GET", "/openapi.json", "Free", "application/json", "OpenAPI 3.1 machine-readable specification."),
         ("GET", "/api/preview", "Free", "application/json", "Redacted sample JSON: sourcePassage null, pricePerHourUsd/totalUsd/sourceUrl null, redacted SHA-256 hashes."),
+        ("GET", "/api/catalog", "Free", "application/json", "GPU and variant catalog ({gpus:[{gpu,variants:[{variant,memoryGb,liveProviders,curatedProviders}]}],count,variantCount,notes}); liveProviders lists live RunPod/Vast.ai mappings, curatedProviders lists sourced snapshot providers per gpu+variant, Lambda is curated-snapshot only where listed."),
         ("GET", "/api/replay", "Free", "application/json", "Deterministic 168h H100 SXM on-demand example snapshot checked 2026-12-24 with exact passages, hashes, rejectedQuotes, and proof links."),
         ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED. Settled responses include receipt and PAYMENT-RESPONSE."),
         ("GET", "/status", "Free", "application/json", "combined_status_json(): perk keys plus inference, analytics, and researchGateway (env presence only)."),
@@ -1347,7 +1417,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
         .collect();
 
     let error_rows = [
-        ("400", "invalid_parameters", "Query validation failed on /api/preview, /api/quote, /dashboard, or /partials/preview (bad gpu/hours/variant/billing or duplicate parameter). Quote rejects before 402 payment."),
+        ("400", "invalid_parameters", "Query validation failed on /api/preview, /api/quote, /dashboard, or /partials/preview (gpu not in catalog, variant not allowed for that gpu, bad hours/billing, or duplicate parameter). Message lists allowed GPUs or allowed variants for the chosen GPU. Quote rejects before 402 payment."),
         ("400", "invalid_payment_signature", "/api/quote PAYMENT-SIGNATURE header was missing/oversized for decoding, not valid base64, not JSON, or not an object."),
         ("402", "Payment required (body field error)", "Unpaid or denied /api/quote. Carries base64 PAYMENT-REQUIRED header and matching JSON body (x402Version 2, scheme exact, network eip155:143, amount 20000). Facilitator verify/settle failure also fails closed with 402 and no quote data."),
         ("401", "unauthorized", "POST /admin/refresh-snapshot called with missing or wrong x-admin-token / Bearer token."),
@@ -1364,6 +1434,32 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
 
     let metrics = &accuracy["baseline"]["metrics"];
     let baseline = &accuracy["baseline"];
+
+    let (gpu_count, variant_count) = catalog::catalog_count();
+    let gpu_allowed = catalog::gpu_list().join(", ");
+    let mut distinct_variants: Vec<&str> = Vec::new();
+    for entry in catalog::CATALOG {
+        if !distinct_variants.contains(&entry.variant) {
+            distinct_variants.push(entry.variant);
+        }
+    }
+    let variant_allowed = distinct_variants.join(", ");
+    let mut per_gpu_rows = String::new();
+    for g in catalog::gpu_list() {
+        let variants = catalog::variants_for(g);
+        let list = variants
+            .iter()
+            .map(|v| v.variant)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let default_v = variants.first().map(|v| v.variant).unwrap_or("");
+        per_gpu_rows.push_str(&format!(
+            "<tr><td data-label=\"GPU\"><code>{gpu}</code></td><td data-label=\"Allowed variants\" class=\"mono\">{list}</td><td data-label=\"Default variant\"><code>{default_v}</code></td></tr>",
+            gpu = esc(g),
+            list = esc(&list),
+            default_v = esc(default_v),
+        ));
+    }
 
     let content = format!(
         r##"<div class="docs-layout">
@@ -1390,6 +1486,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
     <p class="docs-nav-group">Machine-Readable</p>
     <a href="/openapi.json" data-search="openapi json spec machine">OpenAPI 3.1 JSON ↗</a>
     <a href="/api/replay" data-search="replay free example json">Free Replay JSON ↗</a>
+    <a href="/api/catalog" data-search="catalog gpu variants providers">GPU Catalog JSON ↗</a>
     <a href="/status" data-search="status json health">Live Status JSON ↗</a>
   </nav>
   <p class="docs-side-note mono">0.02 USDC · Monad eip155:143<br>x402 v2 · scheme exact</p>
@@ -1398,7 +1495,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
 <section class="page-head docs-hero" id="overview">
   <span class="eyebrow">Documentation</span>
   <h1>RackCite API &amp; agent guide</h1>
-  <p class="lead">Sourced comparable H100 rental quotes paid per request via x402 on Monad mainnet. Machine-readable OpenAPI 3.1: <a class="text-link" href="/openapi.json">/openapi.json</a>.</p>
+  <p class="lead">Sourced comparable GPU rental quotes across {gpu_count} catalog GPU models ({variant_count} variants) paid per request via x402 on Monad mainnet. Machine-readable OpenAPI 3.1: <a class="text-link" href="/openapi.json">/openapi.json</a>; GPU catalog JSON: <a class="text-link" href="/api/catalog">/api/catalog</a>.</p>
   <div class="cta-row"><a class="btn btn-primary" href="/api/replay">Free /api/replay</a><a class="btn btn-secondary" href="/dashboard">Dashboard</a></div>
 </section>
 
@@ -1435,12 +1532,15 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
 <section class="section-block" id="parameters" aria-labelledby="params-title">
   <div class="section-heading"><div><span class="eyebrow">Request validation</span><h2 id="params-title">Parameters &amp; validation</h2></div></div>
   <div class="panel table-panel"><table class="data-table"><thead><tr><th>Parameter</th><th>Allowed values</th><th>Default</th><th>Validation rules</th></tr></thead><tbody>
-    <tr><td data-label="Parameter"><code>gpu</code></td><td data-label="Allowed values">H100 (case-insensitive)</td><td data-label="Default"><code>H100</code></td><td data-label="Validation rules">Anything other than H100 → 400 <code>invalid_parameters</code>. Normalized to <code>H100</code>.</td></tr>
+    <tr><td data-label="Parameter"><code>gpu</code></td><td data-label="Allowed values"><code>{gpu_allowed}</code> (case-insensitive)</td><td data-label="Default"><code>H100</code></td><td data-label="Validation rules">Any value outside the {gpu_count} catalog GPUs → 400 <code>invalid_parameters</code> listing allowed GPUs. Normalized via uppercase key with spaces, hyphens, and underscores stripped (e.g. <code>rtx-4090</code> → <code>RTX4090</code>).</td></tr>
     <tr><td data-label="Parameter"><code>hours</code></td><td data-label="Allowed values">Integer 1..=8760</td><td data-label="Default"><code>168</code></td><td data-label="Validation rules">ASCII digits only, non-empty, 1 through 8760 inclusive; 0, negatives, decimals, 9000, and non-numbers → 400.</td></tr>
-    <tr><td data-label="Parameter"><code>variant</code></td><td data-label="Allowed values">SXM, PCIe (case-insensitive)</td><td data-label="Default"><code>SXM</code></td><td data-label="Validation rules">Normalized to <code>SXM</code> or <code>PCIe</code>; other values (including NVL on the HTTP API) → 400.</td></tr>
+    <tr><td data-label="Parameter"><code>variant</code></td><td data-label="Allowed values">Per-GPU variants from catalog (all distinct variants: <code>{variant_allowed}</code>)</td><td data-label="Default">First catalog variant for the GPU (<code>H100</code> → <code>SXM</code>, <code>A100</code> → <code>PCIe-80GB</code>)</td><td data-label="Validation rules">Must belong to the selected GPU's variants (same space/hyphen/underscore-normalized matching, e.g. <code>sxm-80gb</code> → <code>SXM-80GB</code>). Mismatch such as <code>gpu=RTX4090&amp;variant=SXM</code> → 400 listing allowed variants for that GPU.</td></tr>
     <tr><td data-label="Parameter"><code>billing</code></td><td data-label="Allowed values">on-demand</td><td data-label="Default"><code>on-demand</code></td><td data-label="Validation rules">Spot/reserved quotes are not sourced comparably yet, so spot/reserved/other values → 400 before payment. Never charge for an empty comparison.</td></tr>
   </tbody></table></div>
   <p class="muted">Duplicate occurrences of any recognized parameter (<code>gpu</code>, <code>hours</code>, <code>variant</code>, <code>billing</code>) return 400. Unknown query parameters are ignored. <code>/dashboard</code> and <code>/partials/preview</code> apply identical validation and both return HTTP 400 with a rendered friendly error panel/fragment when invalid (rather than a 200 page containing an error).</p>
+  <details class="evidence-details"><summary>Per-GPU allowed variants and defaults ({gpu_count} GPUs, {variant_count} variants)</summary>
+    <div class="panel table-panel"><table class="data-table"><thead><tr><th>GPU</th><th>Allowed variants</th><th>Default variant</th></tr></thead><tbody>{per_gpu_rows}</tbody></table></div>
+  </details>
 </section>
 
 <section class="section-block" id="errors" aria-labelledby="errors-title">
@@ -1463,7 +1563,13 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
   <div class="section-heading"><div><span class="eyebrow">Data provenance</span><h2 id="fresh-title">Freshness &amp; snapshot semantics</h2></div></div>
   <div class="prose-panel panel">
     <p><code>/api/replay</code> is fixed and deterministic: generatedAt <code>2026-12-24T00:00:00Z</code>, checked 2026-12-24, 168 hours of H100 SXM on-demand. It makes no network calls and is explicitly <strong>not a live quote</strong>.</p>
-    <p>Paid comparisons attempt live RunPod public GraphQL pricing with a 5-second timeout; on failure they fall back to the curated RunPod rows in <code>data/quotes.json</code> (checked 2026-12-24). Lambda SXM and Vast.ai typical rows can be refreshed via the research gateway; refreshed rows overlay curated rows on provider + variant + billing. Their <code>checkedAt</code> is the gateway content <code>fetched_at</code> timestamp (when content was pulled), and <code>/status</code> exposes <code>researchGateway.refreshIntervalSecs</code>, <code>lastUpdatedAt</code>, and latest <code>attempts</code>. Failed refreshes are fail-soft and keep previous rows. Totals cover GPU time only and exclude storage, egress, and taxes.</p>
+    <p><strong>Provider methodology (comparable-only, never invent a price):</strong></p>
+    <ul>
+      <li><strong>RunPod live GraphQL</strong> (<code>https://api.runpod.io/graphql</code>, 5s timeout) runs for every catalog variant with a <code>runpod_id</code> mapping. It emits <code>RunPod Secure</code> only when <code>secureCloud == true &amp;&amp; securePrice &gt; 0</code> and <code>RunPod Community</code> only when <code>communityCloud == true &amp;&amp; communityPrice &gt; 0</code> — placeholder prices on disabled cloud tiers are never emitted. Passages cite <code>gpuTypes[id="..."]</code> fields with <code>sourceType: live-api</code>, <code>sourcePassageKind: live-api-field</code>. On failure it fails soft to gateway-refreshed or curated RunPod rows.</li>
+      <li><strong>Vast.ai live bundles API</strong> (<code>https://console.vast.ai/api/v0/bundles/?q=...</code>, no API key, 5s timeout) runs for every catalog variant with a <code>vast_name</code> mapping. The query asks for <code>verified=true</code>, <code>rentable=true</code>, <code>num_gpus=1</code>, the exact <code>gpu_name</code>, ordered by <code>dph_total</code> ascending. RackCite then keeps only offers whose <code>gpu_ram</code> (MB) is within <strong>92%..108%</strong> of <code>memory_gb * 1024</code> — rejecting modded 48GB RTX 4090s and wrong-memory A100 SXM4 listings — and picks the cheapest passing offer at its exact <code>dph_total</code>. The passage is <code>offers[id=...].dph_total = ...</code>. This is the cheapest verified 1x GPU marketplace listing at check time (marketplace host varies), <strong>not a typical rate</strong>.</li>
+      <li><strong>Lambda curated snapshots</strong> come from <code>https://lambda.com/pricing</code> (<code>sourceType: curated</code>, <code>sourcePassageKind: provider-page</code>): existing H100 SXM $4.89 / PCIe $3.79 rows, plus 1x GPU rows checked 2026-12-24T13:50:00Z for B200 SXM ($7.99), GH200 standard ($2.59), A100 SXM-40GB ($1.99), A100 PCIe-40GB ($1.99), A10 standard ($1.29), RTXA6000 standard ($1.09), and QuadroRTX6000 standard ($0.69). Lambda has no live API fetch here — these are point-in-time curated snapshots (and gateway-refreshed H100 SXM evidence when configured). Research-gateway refreshed rows overlay on <code>provider + gpu + variant + billing</code>; live RunPod and live Vast.ai rows also replace only matching <code>provider + gpu + variant + billing</code> rows. Their <code>checkedAt</code> and the gateway fields in <code>/status</code> (<code>refreshIntervalSecs</code>, <code>lastUpdatedAt</code>, <code>attempts</code>) report when content was pulled. Failed fetches are fail-soft and keep previous/curated rows. Totals cover GPU time only and exclude storage, egress, and taxes.</li>
+      <li><strong>Curated-only models / variants:</strong> variants with neither <code>runpod_id</code> nor <code>vast_name</code> (<code>GH200 standard</code>, <code>A10 standard</code>, <code>A100 PCIe-40GB</code>) are curated-only (Lambda snapshot rows above). Variants with no matching live or sourced curated row return an empty ranked <code>quotes</code> array (<code>cheapestProvider: null</code>) rather than an invented price. Prices are never fabricated from catalog memory or GPU names.</li>
+    </ul>
     <p>Live links: replay <a class="text-link" href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, unpaid mainnet quote challenge <a class="text-link mono wrap-anywhere" href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a> (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143 for 0.02 USDC; no mainnet payment claimed), receipts <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>.</p>
   </div>
 </section>
@@ -1515,6 +1621,11 @@ if('IntersectionObserver' in window){{var io=new IntersectionObserver(function(e
 </script>"##,
         price_atomic = esc(price_atomic),
         endpoint_rows = endpoint_rows,
+        gpu_count = gpu_count,
+        variant_count = variant_count,
+        gpu_allowed = esc(&gpu_allowed),
+        variant_allowed = esc(&variant_allowed),
+        per_gpu_rows = per_gpu_rows,
         curl_preview = code_block("Free redacted preview", "curl -s 'https://rackcite.sieralabs.com/api/preview?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
         curl_replay = code_block("Free deterministic replay (/api/replay)", "curl -s https://rackcite.sieralabs.com/api/replay"),
         curl_402 = code_block("Unpaid quote → 402 + PAYMENT-REQUIRED", "curl -i -s 'https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand'\n\n# Paid retry with an x402 client-signed payload:\n# curl -i -s -H \"PAYMENT-SIGNATURE: $PAYMENT_SIGNATURE\" 'https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
@@ -2087,7 +2198,15 @@ mod tests {
     fn landing_has_wedge_verdict_rejected_and_evidence_states() {
         let replay = crate::compare::replay_example();
         let html = landing_page(&replay, &[], "20000");
-        assert!(html.contains("Before an agent rents an H100, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad."));
+        assert!(html.contains("Know the cheapest"));
+        assert!(html.contains("GPU quote before you rent."));
+        assert!(html.contains("GPU rental intelligence for agents"));
+        assert!(html.contains("H100, H200, B200, A100, RTX 4090"));
+        assert!(html.contains("39 GPU models (50 variants)"));
+        assert!(html.contains("href=\"/api/catalog\""));
+        assert!(html.contains("href=\"/dashboard?gpu=RTX4090\""));
+        assert!(html.contains("href=\"/dashboard?gpu=H200\""));
+        assert!(html.contains("<div class=\"hero-chip hero-chip-a mono\">H100 · SXM</div>"));
         assert!(html.contains("Example snapshot · checked 2026-12-24 · not a live quote"));
         assert!(html.contains("Hyperstack"));
         assert!(html.contains("$3.84"));
@@ -2183,6 +2302,20 @@ mod tests {
         assert_eq!(dash_code, StatusCode::BAD_REQUEST);
         assert!(dash_html.contains("spot/reserved quotes are not sourced yet"));
 
+        let (a100_code, a100_dash) =
+            dashboard_page(Some("gpu=A100"), fixed_now(), &status, "20000");
+        assert_eq!(a100_code, StatusCode::OK);
+        assert!(a100_dash.contains("<option value=\"PCIe-80GB\" selected>PCIe-80GB</option>"));
+        assert!(a100_dash.contains("<option value=\"A100\" selected>A100</option>"));
+
+        let (mismatch_code, mismatch_html) = preview_partial(
+            Some("gpu=RTX4090&variant=SXM"),
+            fixed_now(),
+            "20000",
+        );
+        assert_eq!(mismatch_code, StatusCode::BAD_REQUEST);
+        assert!(mismatch_html.contains("allowed variants for RTX4090"));
+
         let xss_raw = Some("hours=%3Cscript%3Ealert(1)%3C/script%3E");
         let (_, xss_html) = dashboard_page(xss_raw, fixed_now(), &status, "20000");
         assert!(!xss_html.contains("<script>alert(1)</script>"));
@@ -2245,6 +2378,12 @@ mod tests {
             "API Reference",
             "Methodology",
             "href=\"#comparability\"",
+            "/api/catalog",
+            "QuadroRTX6000",
+            "PCIe-80GB",
+            "communityCloud",
+            "92%..108%",
+            "Lambda curated snapshots",
         ] {
             assert!(docs.contains(expected), "docs missing {expected}");
         }
