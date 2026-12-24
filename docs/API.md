@@ -17,26 +17,37 @@ check each row's `checkedAt` before renting.
 
 | Method | Path | Payment | Description |
 | --- | --- | --- | --- |
-| `GET` | `/` | Free | Landing page with the example verdict and cited price table |
-| `GET` | `/dashboard` | Free | Preview console (real cheapest limited verdict, locked items list, paid-quote panel, status summary) |
-| `GET` | `/partials/preview` | Free | HTML fragment of the real limited verdict (cheapest row only), locked list, and paid panel (used by the dashboard) |
+| `GET` | `/` | Free | Landing page with example verdict, live market board, and cited price table |
+| `GET` | `/console` | Free | **Public preview console (no login needed)**: real cheapest limited verdict, locked items list, paid-quote panel, live market board |
+| `GET` | `/dashboard` | Session | **Authenticated account dashboard**; unauthenticated → `303 /login?next=/dashboard` |
+| `GET`, `POST` | `/signup` | Free (CSRF) | Create account (email + password ≥10 chars, Argon2id); sets session cookie |
+| `GET`, `POST` | `/login` | Free (CSRF) | Log in; generic errors; 10 failed attempts per email+IP / 15 min → `429` |
+| `POST` | `/logout` | Session + CSRF | Delete server-side session and clear cookie (GET is a safe redirect) |
+| `POST` | `/dashboard/api-keys` | Session + CSRF | Create named API key; full `rc_live_...` shown once |
+| `POST` | `/dashboard/api-keys/revoke` | Session + CSRF + `confirm=yes` | Revoke own API key |
+| `POST` | `/dashboard/watchlist` | Session + CSRF | Add GPU + variant (catalog-validated) + target USD/hour > 0 |
+| `POST` | `/dashboard/watchlist/remove` | Session + CSRF | Remove own watchlist item |
+| `GET` | `/partials/preview` | Free | HTML fragment of the real limited verdict (cheapest row only), locked list, and paid panel |
+| `GET` | `/fixing` | Free | Hash-chained fixing history page (dated rows, truncated hashes, H100 SXM sparkline) |
+| `GET` | `/api/fixing` | Free | Latest fixing snapshot + `chainValid` + metadata |
+| `GET` | `/api/fixing/history?limit=` | Free | Dated fixing entries (1..=500, default 50) |
+| `GET` | `/api/live/feed` | Free | Live market board feed (15s polling) |
 | `GET` | `/receipts` | Free | Receipts page for browsers; JSON for API clients (see negotiation below) |
 | `GET` | `/api/receipts` | Free | Always JSON: `{"receipts":[...]}` |
-| `GET` | `/perks` | Free | Provider/perk status page (honest pending/fallback labels) |
 | `GET` | `/docs` | Free | Human-readable API documentation |
 | `GET` | `/health` | Free | `{"ok":true,"service":"rackcite"}` |
 | `GET` | `/api/preview` | Free | Limited preview (`limited: true`): real cheapest comparable verdict and cheapest row only; full ranking, other prices, and source details locked |
 | `GET` | `/api/replay` | Free | Deterministic H100 SXM example with exact passages, hashes, rejected rows |
-| `GET` | `/api/catalog` | Free | GPU/variant catalog with memoryGb and mapped live providers (`{gpus, count, variantCount, notes}`) |
+| `GET` | `/api/catalog` | Free | GPU/variant catalog with memoryGb, `liveProviders`, `curatedProviders` (`{gpus, count, variantCount, notes}`) |
 | `GET` | `/api/quote` | x402 0.02 USDC | Current sourced comparable comparison + settlement receipt |
-| `GET` | `/status` | Free | Perk, RPC, inference, analytics, and research-gateway status (env presence only) |
+| `GET` | `/status` | Free | Provider, RPC, inference, analytics, and research-gateway status (env presence only) |
 | `GET` | `/api/accuracy` | Free | Deterministic-baseline accuracy report; model accuracy not measured yet |
 | `GET` | `/openapi.json` | Free | OpenAPI 3.1 document |
 | `POST` | `/admin/refresh-snapshot` | Admin token | Refresh Lambda/Vast.ai snapshot rows via the research gateway (fail-soft) |
 
 ## Quote parameters
 
-Used by `/api/preview`, `/api/quote`, `/dashboard`, and `/partials/preview`:
+Used by `/api/preview`, `/api/quote`, `/console`, and `/partials/preview`:
 
 | Parameter | Values | Default | Notes |
 | --- | --- | --- | --- |
@@ -59,19 +70,20 @@ Free JSON describing `src/catalog.rs` (verified 2026-12-24 against RunPod GraphQ
     {
       "gpu": "H100",
       "variants": [
-        { "variant": "SXM", "memoryGb": 80, "providers": ["RunPod Secure", "RunPod Community", "Vast.ai"] },
-        { "variant": "NVL", "memoryGb": 94, "providers": ["RunPod Secure", "RunPod Community"] },
-        { "variant": "PCIe", "memoryGb": 80, "providers": ["RunPod Secure", "RunPod Community", "Vast.ai"] }
+        { "variant": "SXM", "memoryGb": 80, "liveProviders": ["RunPod (Secure/Community where offered)", "Vast.ai (cheapest verified listing)"], "curatedProviders": ["RunPod", "Vast.ai", "Lambda"] },
+        { "variant": "NVL", "memoryGb": 94, "liveProviders": ["RunPod (Secure/Community where offered)"], "curatedProviders": [] }
       ]
     }
   ],
   "count": 39,
-  "variantCount": 50
+  "variantCount": 50,
+  "notes": "..."
 }
 ```
 
-`providers` lists live API mappings only (`RunPod Secure`/`RunPod Community`
-where `runpod_id` exists, `Vast.ai` where `vast_name` exists). Lambda is
+`liveProviders` lists live API mappings only (`RunPod Secure`/`RunPod Community`
+where `runpod_id` exists, `Vast.ai` where `vast_name` exists); `curatedProviders`
+lists providers with a sourced snapshot row in `data/quotes.json`. Lambda is
 **curated-snapshot only** where curated rows exist in `data/quotes.json`:
 H100 SXM $4.89 / PCIe $3.79, and 1x GPU rows checked `2026-12-24T13:50:00Z` from
 `https://lambda.com/pricing` (`sourceType: "curated"`,
@@ -155,8 +167,37 @@ and returns a limited projection for the exact requested `gpu`, `variant`,
 Paid `GET /api/quote` unlocks the full ranking, other provider prices, exact
 source URLs and passages, and verifiable snapshot hashes for **0.02 USDC**
 (`20000` atomic units) on `eip155:143` via x402 v2. Free `GET /api/replay` is
-a fixed example with exact passages and hashes. `/dashboard` and
+a fixed example with exact passages and hashes. `/console` and
 `/partials/preview` render this same limited verdict in HTML.
+
+## Accounts, sessions, CSRF, and API keys
+
+- **Signup/login:** `POST /signup` and `POST /login` accept `application/x-www-form-urlencoded` with `email`, `password`, `_csrf`, and optional `next` (local absolute path only). Email is trimmed/lowercased and shape-validated; password must be at least 10 characters. Passwords are stored only as Argon2id hashes. Wrong password and unknown email return the same generic `401` message; unknown emails still run a dummy Argon2 verify.
+- **Session cookie:** `rackcite_session` — `HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age=604800` (7 days), `Secure` when `X-Forwarded-Proto: https`. Only the SHA-256 hash of the 32-byte random token is stored server-side; expired sessions are rejected and pruned. `POST /logout` requires CSRF and deletes the session; if deletion cannot be persisted it returns `500` without clearing the cookie rather than claiming success. Login rotation creates the replacement session first, deletes the old session only after creation succeeds, and fails closed if old-session deletion fails. `GET /logout` only redirects to `/`.
+- **CSRF:** all POST forms require `_csrf`. Authenticated forms use the session-bound token; anonymous login/signup forms use a double-submit `rackcite_csrf` cookie plus hidden field, compared in constant time. Missing/bad token → `403`.
+- **Rate limiting:** in-memory per instance — login: 10 failed attempts per email+IP per 15 minutes → `429` + `Retry-After: 60`; signup: 20 attempts per IP per hour → `429`. The first `X-Forwarded-For` hop is trusted only when the socket peer is a private/loopback proxy (e.g. Traefik on the same host or Docker network); direct public peers use their socket IP, so clients cannot choose a fresh limiter key. Counters reset on restart and are not shared across replicas.
+- **API key authentication (optional):** send `X-API-Key: rc_live_...` or `Authorization: Bearer rc_live_...` on `GET /api/preview` and `GET /api/quote`. Valid keys attribute usage counters, quote history, and settled receipts to the account; a presented invalid/revoked key returns `401 {"error":"invalid_api_key","message":"Invalid or revoked API key"}`. API keys never bypass x402 payment. Public preview without any key or session still works.
+- **Account dashboard data:** usage counters (`preview`, `quote-challenge`, `quote-paid`), API key list (prefix/name/created/lastUsed/revoked), watchlist with real cheapest verdict + delta vs target (or honest "no comparable quote right now"), quote history, and account-linked receipts (empty until a paid quote settles with that session/key). Watchlist variants must belong to the selected GPU (defaults derived from the catalog, H100 → SXM) and target prices must be at least 0.01 USD/hour. An unreadable account store fails startup (preserving the file) instead of starting empty.
+
+## Live market board (`GET /api/live/feed`)
+
+`{generatedAt, pollIntervalSecs, ticker[], counters{catalogModels, catalogVariants, comparableQuotes, providers, rejected}, activity[], fixing, fixingAvailable, fixingError, fixingSparkline, notes}`
+
+- `ticker[]`: one row per top variant with a real comparable quote (H100 SXM, H200 SXM, B200 SXM, A100 PCIe-80GB, RTX4090 standard, RTX5090 standard): `gpu`, `variant`, `provider`, `pricePerHourUsd`, `total168h`, `checkedAt`, `deltaVsPrevFixingPct` (nullable; null when no prior fixing row exists).
+- `activity[]`: real recent events only (`preview`, `quote-challenge`, `receipt`, `fixing`) with kind, gpu/variant when relevant, and timestamp — no email, IP, user id, or API key prefix. Empty array when no events exist.
+- Comparison results are cached up to 60 seconds in a bounded cache that evicts expired entries and oldest entries when full; clients poll every 15 seconds while the tab is visible and the board is on screen. Polling is used instead of SSE so proxies such as Traefik never hold idle streaming connections.
+- `fixingAvailable` / `fixingError`: `fixingAvailable: false` plus `fixingError` reports a fixing store read failure distinctly from an empty history (`fixingAvailable: true`, `fixing: null`). The `/fixing` page and MCP `rackcite_fixing` tool also return an unavailable error state instead of empty history.
+- `fixingSparkline` carries recorded H100 SXM fixing points and `historyBeginsAt` (null until the first fixing). No historical points are fabricated.
+
+## Fixing history (`GET /api/fixing`, `GET /api/fixing/history`)
+
+Snapshots are recorded on startup and every `FIXING_INTERVAL_SECS` (default 3600, min clamp 60) from real comparable quotes for the top variants, persisted atomically to `FIXING_FILE` (max 500 entries, sliding window). Duplicate snapshots within the interval are skipped; empty snapshots are never written. Each entry: `{id, recordedAt, rows[], prevHash, hash}` with `hash = sha256(prevHash + canonicalRows + recordedAt)` (`canonicalRows`: sorted rows joined as `gpu|variant|provider|priceCents|totalCents|checkedAt` with `;`; genesis `prevHash` is 64 zeros). `GET /api/fixing` returns `{latest, chainValid, count, historyBeginsAt, intervalSecs, hashAlgorithm, note}`. `GET /api/fixing/history?limit=50` returns `{fixings, count, totalEntries, chainValid, historyBeginsAt}`. History begins at the first recorded snapshot; nothing is backfilled.
+
+## SDK clients and MCP
+
+- `clients/typescript`: typed dependency-free client (`catalog`, `preview`, `replay`, `fixing`, `fixingHistory`, `liveFeed`, `quoteChallenge`, `mcp`). `quoteChallenge()` returns the parsed HTTP 402 x402 challenge; payment is done with an x402 client of your choice, then retry `GET /api/quote` with `PAYMENT-SIGNATURE`.
+- `clients/python`: stdlib-only (`urllib.request`) client with the same methods and unit tests (`python3 -m unittest`).
+- `POST /mcp`: JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call`; tools: `gpu_catalog`, `preview_verdict`, `replay_example`, `quote_challenge`, `rackcite_fixing`, `rackcite_live`.
 
 ## Comparable-only ranking
 
@@ -236,7 +277,7 @@ inference passes are not wired into quote pricing.
 
 ## Perks status honesty
 
-`GET /status` and `/perks` report environment-presence labels only:
+`GET /status` reports environment-presence labels only:
 `configured`, `public-fallback` (QuickNode/Alchemy public Monad RPC),
 `pending-approval` (Fortytwo, Z.ai, Chainstack), `pending-key` (PostHog
 analytics), and research-gateway `configured` with refresh interval and
@@ -248,8 +289,13 @@ latest evidence attempts. No perk credit or approval is claimed active.
 | --- | --- | --- |
 | `400` | `invalid_parameters` | Bad/duplicate quote parameters (incl. `spot`/`reserved` billing) |
 | `400` | `invalid_payment_signature` | Malformed `PAYMENT-SIGNATURE` header |
+| `401` | `invalid_api_key` | Presented `X-API-Key`/Bearer key is unknown or revoked |
 | `401` | `unauthorized` | Wrong/missing admin token on `POST /admin/refresh-snapshot` |
 | `402` | `Payment required` | x402 challenge, or verify/settle failure (fails closed) |
+| `403` | HTML | Missing/invalid CSRF token on a POST form |
 | `404` | `not_found` | Unknown route |
+| `409` | HTML | Duplicate email on signup (generic message) |
+| `429` | HTML | Login/signup rate limit exceeded (generic message) |
 | `500` | `receipts_unavailable` | Receipts store could not be read |
+| `500` | `fixing_unavailable` | Fixing store could not be read |
 | `503` | `admin_not_configured` | `SNAPSHOT_ADMIN_TOKEN` is not set |

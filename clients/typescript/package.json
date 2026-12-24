@@ -1,0 +1,17 @@
+{
+  "name": "rackcite-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Typed TypeScript client for the RackCite GPU rental quote API (catalog, preview, fixing, live feed, x402 quote challenge).",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

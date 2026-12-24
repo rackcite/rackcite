@@ -16,12 +16,13 @@
 The catalog covers **39 GPU models and 50 variants** (H100, H200, B200, B300, A100, MI300X, MI350X, GH200, RTX 4090/5090, RTX PRO Blackwell, L40S, and more; browse [`GET /api/catalog`](https://rackcite.sieralabs.com/api/catalog)). "Right now" means the latest available sourced rows: live RunPod GraphQL and live Vast.ai verified bundles are attempted per paid request where mapped, and other rows come from gateway evidence or curated Lambda snapshots — always check each row's `checkedAt` before renting.
 
 Live: **[rackcite.sieralabs.com](https://rackcite.sieralabs.com)** ·
-[Dashboard](https://rackcite.sieralabs.com/dashboard) ·
+[Public console](https://rackcite.sieralabs.com/console) ·
+[Account dashboard](https://rackcite.sieralabs.com/dashboard) ·
+[Fixing history](https://rackcite.sieralabs.com/fixing) ·
 [Free replay](https://rackcite.sieralabs.com/api/replay) · [llms.txt](https://rackcite.sieralabs.com/llms.txt) · [x402 discovery](https://rackcite.sieralabs.com/.well-known/x402) · MCP `POST /mcp` ·
 [Docs](https://rackcite.sieralabs.com/docs) ·
 [OpenAPI](https://rackcite.sieralabs.com/openapi.json) ·
-[Receipts](https://rackcite.sieralabs.com/receipts) ·
-[Perks](https://rackcite.sieralabs.com/perks)
+[Receipts](https://rackcite.sieralabs.com/receipts)
 
 RackCite is a paid GPU rental quote comparison API (39 catalog GPU models, 50 variants — H100/H200/B200/A100/RTX 4090 and more) plus a premium web UI, built in Rust with [axum](https://github.com/tokio-rs/axum) as a single binary (server-rendered HTML, embedded assets, no frontend build step), settled via [x402](https://x402.org/) on **Monad mainnet** (`eip155:143`).
 
@@ -50,11 +51,13 @@ Hyperstack saves **$92.40** over 168 hours. Rejected as non-comparable: Hypersta
 
 | Page | What it shows |
 | --- | --- |
-| [`/`](https://rackcite.sieralabs.com/) | Wedge, verdict above the comparable table, rejected rows, gateway evidence, proof strip, how 402 works, curl examples |
-| [`/dashboard`](https://rackcite.sieralabs.com/dashboard) | Limited preview console showing the real cheapest verdict with other provider prices and source details locked. GPU change loads the new GPU's variants while keeping `hours` and billing; billing is fixed to **On-demand** (spot/reserved still rejected with 400); hours validates inline (`1`–`8760`) with `aria-live` feedback; **Run free preview** swaps the fragment with a visible loading state and reports refreshed vs unchanged results; locked items list, paid-quote panel, and perk status summary — no fake wallet |
+| [`/`](https://rackcite.sieralabs.com/) | Wedge, verdict above the comparable table, live market board ticker/activity/counters/sparkline, rejected rows, gateway evidence, proof strip, how 402 works, curl examples |
+| [`/console`](https://rackcite.sieralabs.com/console) | **Public preview console — no login needed.** Real cheapest verdict with other provider prices and source details locked. GPU change loads the new GPU's variants while keeping `hours` and billing; billing is fixed to **On-demand** (spot/reserved still rejected with 400); hours validates inline (`1`–`8760`) with `aria-live` feedback; **Run free preview** swaps the fragment with a visible loading state and reports refreshed vs unchanged results; locked items list, paid-quote panel, live market board |
+| [`/dashboard`](https://rackcite.sieralabs.com/dashboard) | **Authenticated account dashboard** (unauthenticated → `303 /login?next=/dashboard`). Email, member since, usage counters (previews, 402 quote challenges, settled paid quotes), API key create (full `rc_live_...` shown once) / list / revoke, GPU watchlist with target price and live cheapest verdict delta, quote history, account-linked receipts (honest empty: no mainnet receipts yet), live market board |
+| [`/login`](https://rackcite.sieralabs.com/login), [`/signup`](https://rackcite.sieralabs.com/signup) | Email + password forms with CSRF token, Argon2id hashing, generic login errors, and rate limiting |
+| [`/fixing`](https://rackcite.sieralabs.com/fixing) | Hash-chained periodic fixing history: dated rows, truncated `hash`/`prevHash`, H100 SXM sparkline, honest "history begins" note |
 | [`/receipts`](https://rackcite.sieralabs.com/receipts) | Mainnet receipts + settlement attempts (honest empty state), labelled testnet-only proof; JSON for API clients |
-| [`/perks`](https://rackcite.sieralabs.com/perks) | Fortytwo/Z.ai/QuickNode/Chainstack/Alchemy/research-gateway/PostHog status exactly as `/status` reports it |
-| [`/docs`](https://rackcite.sieralabs.com/docs) | Full API guide: x402 flow, endpoints, curl, validation, errors, hashes, freshness, honesty semantics; client-side search filters sections and sidebar links together with a persistent Clear button while the query is non-empty, no-results status, and `/` / `Esc` shortcuts |
+| [`/docs`](https://rackcite.sieralabs.com/docs) | Full API guide: x402 flow, accounts/CSRF/API keys, endpoints, curl, validation, errors, hashes, freshness, honesty semantics, live feed, fixings, SDKs/MCP; client-side search filters sections and sidebar links together with a persistent Clear button while the query is non-empty, no-results status, and `/` / `Esc` shortcuts |
 
 
 ## Source passages and snapshot hashes
@@ -98,13 +101,24 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 | Method | Path | Payment | Description |
 | --- | --- | --- | --- |
 | `GET` | `/` | Free | Landing page: Three.js GPU-rack hero (lazy, reduced-motion safe), verdict, comparable/rejected tables, gateway evidence |
-| `GET` | `/dashboard` | Free | Limited preview console rendering the real cheapest comparable verdict with other prices and sources locked (400 with rendered error panel on invalid params) |
+| `GET` | `/console` | Free | Public preview console rendering the real cheapest comparable verdict with other prices and sources locked (400 with rendered error panel on invalid params) |
+| `GET` | `/dashboard` | Session | Authenticated account dashboard; unauthenticated requests redirect `303 /login?next=/dashboard` |
+| `GET`, `POST` | `/signup` | Free (CSRF) | Create account with email + password (≥10 chars, Argon2id hash); sets session cookie |
+| `GET`, `POST` | `/login` | Free (CSRF) | Log in with generic errors; 10 failed attempts per email+IP / 15 min → `429` (in-memory) |
+| `POST` | `/logout` | Session + CSRF | Delete server-side session and clear cookie (GET `/logout` is a safe redirect only) |
+| `POST` | `/dashboard/api-keys` | Session + CSRF | Create named API key; full `rc_live_...` shown once on the response page, only SHA-256 stored |
+| `POST` | `/dashboard/api-keys/revoke` | Session + CSRF + `confirm=yes` | Revoke an own API key; revoked keys are rejected `401` |
+| `POST` | `/dashboard/watchlist` | Session + CSRF | Add GPU + variant (validated against catalog) + target USD/hour > 0 |
+| `POST` | `/dashboard/watchlist/remove` | Session + CSRF | Remove an own watchlist item |
+| `GET` | `/fixing` | Free | Hash-chained fixing history HTML page |
+| `GET` | `/api/fixing` | Free | Latest fixing snapshot + `chainValid` + history metadata |
+| `GET` | `/api/fixing/history?limit=` | Free | Dated fixing entries (1..=500, default 50) |
+| `GET` | `/api/live/feed` | Free | Live market board JSON (15s polling): real cheapest ticker, counters, real-only activity, fixing summary, H100 SXM sparkline |
 | `GET` | `/partials/preview` | Free | HTML fragment of the real limited verdict (cheapest row only), locked items list, and paid panel |
-| `GET` | `/perks` | Free | Perk/RPC/inference/analytics/gateway status page |
 | `GET` | `/health` | Free | Liveness check: `{"ok":true,"service":"rackcite"}` |
 | `GET` | `/api/preview` | Free | Limited preview JSON (`limited: true`): real cheapest comparable verdict and cheapest row only; full ranking, other provider prices, and source details locked |
 | `GET` | `/api/replay` | Free | Deterministic fixed H100 SXM example with exact passages, hashes, and rejected rows |
-| `GET` | `/api/catalog` | Free | GPU catalog JSON `{gpus:[{gpu,variants:[{variant,memoryGb,providers}]}],count,variantCount}`; `providers` lists live RunPod/Vast.ai mappings only (Lambda is curated-only where present) |
+| `GET` | `/api/catalog` | Free | GPU catalog JSON `{gpus:[{gpu,variants:[{variant,memoryGb,liveProviders,curatedProviders}]}],count,variantCount,notes}`; `liveProviders` lists live RunPod/Vast.ai mappings, `curatedProviders` lists sourced snapshot providers |
 | `GET` | `/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand` | x402 | `402` challenge unpaid; comparison + receipt once settled (any catalog `gpu`/`variant` supported) |
 | `GET` | `/receipts` | Free | HTML page for browsers; original `{"receipts":[...]}` JSON for API clients (`?format=json\|html` override, `Vary: Accept`) |
 | `GET` | `/api/receipts` | Free | Always JSON `{"receipts":[...]}` |
@@ -170,6 +184,38 @@ Proof links (also returned in the response's `proof` field):
 
 It is a fixed snapshot checked 2026-12-24, not a live quote — confirm rates on each `sourceUrl` before renting. Use paid `GET /api/quote` for the current sourced comparison.
 
+## Accounts, dashboard, and API keys
+
+- **Passwords:** validated for email shape and length ≥10 characters, hashed with Argon2id. Plaintext passwords are never stored or logged. Unknown-email logins run a dummy Argon2 verify so timing/cost stays constant-ish.
+- **Sessions:** `rackcite_session` cookie (`HttpOnly`, `SameSite=Lax`, `Path=/`, 7-day `Max-Age`, `Secure` only when the request is HTTPS via `X-Forwarded-Proto`). Only the SHA-256 hash of the random 32-byte token is persisted; expired sessions are rejected and pruned. Logout deletes the session server-side.
+- **CSRF:** every POST form (`/login`, `/signup`, `/logout`, dashboard actions) requires `_csrf`. Authenticated forms use the token bound to the session; anonymous forms use a double-submit `rackcite_csrf` cookie (HttpOnly) plus hidden field, compared in constant time. Missing/bad token → `403`.
+- **Rate limiting (in-memory, per instance):** login allows 10 failed attempts per email+IP per 15 minutes, then `429` with a generic message and `Retry-After`; signup allows 20 attempts per IP per hour. The first `X-Forwarded-For` hop is trusted only when the socket peer is a private/loopback proxy (e.g. Traefik on the same host or Docker network); direct public peers use their socket IP, so clients cannot pick a fresh limiter key. The counters reset on restart and are not shared across replicas.
+- **Storage:** `ACCOUNT_STORE_FILE` (default `data/accounts.json`, i.e. `/app/data/accounts.json` in Docker), written atomically (temp file + rename) with best-effort `0600` permissions on Unix. Stores users, sessions (token hashes), API keys (hashes + display prefix/name), usage counters, quote history (capped per user), watchlist, and receipt ownership links. No plaintext password, session token, or API key is stored at rest. An existing unreadable or malformed store fails startup instead of silently becoming empty, so the corrupt file is preserved and never overwritten with empty state; mutations roll back in memory when persistence fails, and login/logout report failure rather than claiming success if a session cannot be persisted or revoked.
+- **API key authentication (optional):** send `X-API-Key: rc_live_...` or `Authorization: Bearer rc_live_...` on `GET /api/preview` and `GET /api/quote`. A valid key attributes usage, quote history, and settled receipts to the account; a presented invalid/revoked key returns `401 {"error":"invalid_api_key"}`. A key **never** bypasses x402 payment on `/api/quote`. Public preview without login or key still works.
+- **Dashboard watchlist:** validates GPU and variant against the catalog (the variant field defaults to the selected GPU's catalog default, H100 → SXM) and target price >= 0.01 USD/hour (values that round to zero are rejected). Current cheapest and delta come from the real comparison engine; when no comparable quote exists it says so honestly.
+
+## Live market board (`GET /api/live/feed`)
+
+Returns `{generatedAt, pollIntervalSecs, ticker[], counters{catalogModels, catalogVariants, comparableQuotes, providers, rejected}, activity[], fixing, fixingAvailable, fixingError, fixingSparkline, notes}`:
+
+- `ticker[]`: real cheapest comparable verdict per top variant (H100 SXM, H200 SXM, B200 SXM, A100 PCIe-80GB, RTX4090 standard, RTX5090 standard) with `gpu`, `variant`, `provider`, `pricePerHourUsd`, `total168h`, `checkedAt`, and `deltaVsPrevFixingPct` (nullable — null until a prior fixing exists for that variant). Nothing is invented; variants without a comparable quote are omitted.
+- `fixingAvailable` / `fixingError`: a fixing store read failure is reported as `fixingAvailable: false` with `fixingError`, distinct from an empty history (`fixingAvailable: true`, `fixing: null`); `/fixing` and the MCP fixing tool return the same unavailable error state.
+- `activity[]`: real recent events only — `preview`, `quote-challenge`, `receipt` (persisted settled receipts), and `fixing` (persisted fixing snapshots, published once per fixing). Entries carry kind, gpu/variant when relevant, and timestamp; **no email, IP, user id, or key prefix**. Empty array when nothing has happened.
+- Clients poll every 15 seconds while the tab is visible and the board is on screen (IntersectionObserver) rather than using SSE, so proxies such as Traefik never hold idle streaming connections. Comparison results are cached up to 60 seconds so polling and multiple viewers do not hammer RunPod/Vast.ai.
+- Landing, console, and dashboard include the ticker tape (pauses on hover/focus, offscreen/hidden, and disabled under `prefers-reduced-motion`), ticking clock and age counters, count-up counters, delta chips, sparkline SVG, and activity feed. The Three.js landing hero listens for the `rackcite:feed-tick` custom event and briefly pulses its lights unless reduced motion is requested.
+
+## Fixing history (`/fixing`, `/api/fixing`, `/api/fixing/history`)
+
+- On startup and every `FIXING_INTERVAL_SECS` (default 3600, minimum clamp 60), the server snapshots the real cheapest comparable quote for the top variants into `FIXING_FILE` (default `data/fixing.json`). Empty snapshots are never written. If the latest stored entry is newer than the interval, no duplicate is appended.
+- Each entry is `{id, recordedAt, rows[], prevHash, hash}` where `hash = sha256(prevHash + canonicalRows + recordedAt)`, `prevHash` is the previous entry's hash (64 zeros for genesis), and `canonicalRows` sorts rows by gpu/variant/provider and joins `gpu|variant|provider|priceCents|totalCents|checkedAt` with `;`. Up to 500 entries are kept as a sliding window; writes are atomic (temp + rename).
+- **History begins at the first recorded fixing.** An empty snapshot on startup is skipped and does not prevent a later non-empty snapshot from starting history. Earlier market history is never backfilled or invented. If the fixing file cannot be read, `/fixing` returns an explicit unavailable error page (not an empty history). `GET /api/fixing` returns the latest entry and `chainValid`; `GET /api/fixing/history?limit=` returns dated entries; `/fixing` shows the table, truncated hashes, and H100 SXM sparkline.
+
+## SDK clients and MCP
+
+- **TypeScript:** [`clients/typescript`](clients/typescript) — typed, dependency-free client (`catalog`, `preview`, `replay`, `fixing`, `fixingHistory`, `liveFeed`, `quoteChallenge`, `mcp`). `quoteChallenge()` parses the unpaid HTTP 402 challenge; payment is performed with an x402 client of your choice. Typechecked/built with `tsc`.
+- **Python:** [`clients/python`](clients/python) — stdlib-only (`urllib.request`) client with the same methods plus unit tests (`python3 -m unittest`).
+- **MCP (`POST /mcp`):** JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call` with `gpu_catalog`, `preview_verdict`, `replay_example`, `quote_challenge`, `rackcite_fixing`, and `rackcite_live`. `GET /mcp` returns endpoint info (or `405` for `Accept: text/event-stream`).
+
 ## curl examples
 
 ```bash
@@ -204,6 +250,12 @@ curl -s "$BASE/openapi.json"
 curl -s "$BASE/docs"
 curl -s "$BASE/status"
 curl -s "$BASE/api/accuracy"
+
+# Public console (no login), live feed, fixing history
+curl -s "$BASE/console" > /dev/null
+curl -s "$BASE/api/live/feed"
+curl -s "$BASE/api/fixing"
+curl -s "$BASE/api/fixing/history?limit=5"
 ```
 
 ## Configuration
@@ -217,6 +269,9 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `FACILITATOR_URL` | `https://x402-facilitator.molandak.org` | No | x402 facilitator base URL |
 | `PRICE_ATOMIC` | `20000` | No | Price in USDC atomic units (6 decimals) |
 | `RECEIPTS_FILE` | `data/receipts.json` | No | JSON file used to persist settled receipts |
+| `ACCOUNT_STORE_FILE` | `data/accounts.json` | No | JSON file for accounts, sessions (hashed tokens), API keys (hashed), watchlist, usage history |
+| `FIXING_FILE` | `data/fixing.json` | No | JSON file for hash-chained fixing snapshots |
+| `FIXING_INTERVAL_SECS` | `3600` | No | Fixing snapshot interval in seconds (minimum clamp 60) |
 | `QUICKNODE_RPC_URL` | unset (falls back to public RPC) | No | Dedicated QuickNode Monad RPC endpoint |
 | `ALCHEMY_RPC_URL` | unset (falls back to public RPC) | No | Dedicated Alchemy Monad RPC endpoint |
 | `CHAINSTACK_RPC_URL` | unset | No | Chainstack RPC endpoint (pending-approval perk) |
@@ -334,11 +389,11 @@ docker build -t rackcite .
 docker run --rm -p 4020:4020 -e PAY_TO=0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D rackcite
 ```
 
-The Docker image is multi-stage (`rust:1-slim` builder, `debian:bookworm-slim` runtime), runs as a non-root `rackcite` user, listens on port `4020`, and bundles `data/quotes.json` for fallback pricing. Mount a writable volume at `/app/data` if you want receipts to persist across container restarts.
+The Docker image is multi-stage (`rust:1-slim` builder with `Cargo.lock` copied for reproducible builds, `debian:bookworm-slim` runtime), runs as a non-root `rackcite` user, listens on port `4020`, and bundles `data/quotes.json` for fallback pricing. Mount a writable volume at `/app/data` to persist receipts, accounts, and fixing history across container restarts. The `clients/` directory is not needed in the image.
 
 ## Architecture
 
-One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.rs` (router/handlers/OpenAPI/parameter validation), `catalog.rs` (39 GPUs / 50 variants catalog, fuzzy lookup, provider mappings), `ui.rs` (server-rendered premium UI, embedded owner assets + vendored Three.js hero), `compare.rs` (comparable-only ranking, hashes, live RunPod + live Vast.ai + curated fallback, replay), `gateway.rs` (research-gateway snapshot refresh), `x402.rs` (challenge + facilitator verify/settle), `receipts.rs` (atomic file-backed store), `perks.rs`, `inference.rs`, `analytics.rs`. Full diagram and data flow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). API reference: [docs/API.md](docs/API.md) and live [`/docs`](https://rackcite.sieralabs.com/docs).
+One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.rs` (router/handlers/OpenAPI/parameter validation/auth/CSRF/rate limit), `accounts.rs` (Argon2id accounts, hashed sessions and API keys, CSRF, watchlist, usage history, atomic account store), `catalog.rs` (39 GPUs / 50 variants catalog, fuzzy lookup, provider mappings), `ui.rs` (server-rendered premium UI, live market board, embedded owner assets + vendored Three.js hero), `compare.rs` (comparable-only ranking, hashes, live RunPod + live Vast.ai + curated fallback, replay), `live.rs` (cached quote comparisons, live feed, public activity ring), `fixing.rs` (hash-chained fixing snapshots), `gateway.rs` (research-gateway snapshot refresh), `x402.rs` (challenge + facilitator verify/settle), `receipts.rs` (atomic file-backed store), `perks.rs`, `inference.rs`, `analytics.rs`. Full diagram and data flow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). API reference: [docs/API.md](docs/API.md) and live [`/docs`](https://rackcite.sieralabs.com/docs).
 
 ## Limitations
 
@@ -349,6 +404,10 @@ One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.
 - **File-backed receipts:** Receipts are stored in a local JSON file (`RECEIPTS_FILE`), not a replicated database. Use durable storage in production.
 - **Status endpoint scope:** `/status` reflects environment configuration and fallback labels (`public-fallback`, `pending-approval`), not live RPC health checks or proof of third-party approval.
 - **Inference passes not wired into quotes:** LLM extraction and exception passes are non-authoritative and currently standalone (`run_inference` is not called by `/api/quote`); quoted prices always come from `compare_quotes`, never from an LLM.
+- **Rate limits are in-memory per instance:** login/signup counters reset on restart and are not shared across replicas; they are a basic abuse guard, not a distributed auth perimeter.
+- **Fixing history starts when recording starts:** the hash chain only covers snapshots this server recorded; there is no historical backfill, and alerts are not live.
+- **Mainnet receipts are empty:** no mainnet x402 payment has settled yet; `/receipts` shows an honest empty state plus the labelled testnet-only proof. Account receipt lists are empty until a paid quote settles with that session/API key.
+- **Perks, inference, and PostHog are not active claims:** status labels reflect environment-variable presence only; model accuracy is unmeasured and PostHog is a no-op without a key. The `/perks` route remains unlinked from public navigation.
 
 > Receipt storage is single-writer by design: run one RackCite process per RECEIPTS_FILE. The curated quote snapshot is embedded in the binary, so mounting a writable receipts directory never removes fallback pricing.
 
@@ -360,7 +419,7 @@ MIT — see [LICENSE](LICENSE).
 
 - `GET /llms.txt` — agent-readable summary with free and paid entry points.
 - `GET /.well-known/x402` — x402 discovery: paid resource, scheme `exact`, network `eip155:143`, 0.02 USDC.
-- `POST /mcp` — MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`): `gpu_catalog`, `preview_verdict`, `replay_example`, `quote_challenge`. Payment itself happens over HTTP `GET /api/quote` (unpaid → HTTP 402).
+- `POST /mcp` — MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`): `gpu_catalog`, `preview_verdict`, `replay_example`, `quote_challenge`, `rackcite_fixing`, `rackcite_live`. Payment itself happens over HTTP `GET /api/quote` (unpaid → HTTP 402).
 - OpenAPI `/api/quote` carries `x-payment-info` so agents read the price before calling.
 
-Price ladder: free preview verdict ($0, limited fields) → full cited ranking (0.02 USDC/query) → history + alerts (planned, not live).
+Price ladder: free preview verdict ($0, limited fields) → full cited ranking (0.02 USDC/query) → fixing history + live feed (free, real data) → alerts (planned, not live).

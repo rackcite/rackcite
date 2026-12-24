@@ -1,8 +1,11 @@
+mod accounts;
 mod analytics;
 mod catalog;
 mod compare;
+mod fixing;
 mod gateway;
 mod inference;
+mod live;
 mod perks;
 mod receipts;
 mod ui;
@@ -12,15 +15,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Request, RawQuery, State};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, RawQuery, Request, State};
 use axum::http::header::{
-    HeaderName, HeaderValue, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, VARY,
+    HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST,
+    LOCATION, SET_COOKIE, VARY,
 };
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use std::net::{IpAddr, SocketAddr};
 use serde_json::{json, Value};
 
 use receipts::{new_receipt_id, Receipt, ReceiptStore};
@@ -35,6 +41,12 @@ struct AppState {
     store: ReceiptStore,
     gateway_cfg: Arc<gateway::GatewayConfig>,
     snapshot_store: gateway::SnapshotStore,
+    accounts: accounts::AccountStore,
+    fixings: fixing::FixingStore,
+    quote_cache: live::QuoteCache,
+    activity: live::ActivityLog,
+    login_limiter: accounts::RateLimiter,
+    signup_limiter: accounts::RateLimiter,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,17 +113,62 @@ async fn main() {
         println!("Research gateway not configured; snapshot background refresh disabled");
     }
 
+    let accounts = match accounts::AccountStore::from_env() {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("account store unavailable: {err}");
+            std::process::exit(1);
+        }
+    };
+
     let state = Arc::new(AppState {
         cfg,
         http_client,
         store: ReceiptStore::from_env(),
         gateway_cfg,
         snapshot_store,
+        accounts,
+        fixings: fixing::FixingStore::from_env(),
+        quote_cache: live::QuoteCache::default(),
+        activity: live::ActivityLog::default(),
+        login_limiter: accounts::RateLimiter::default(),
+        signup_limiter: accounts::RateLimiter::default(),
     });
 
-    let app = Router::new()
+    spawn_fixing_loop(state.clone());
+
+    let app = build_app(state);
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+        .await
+        .expect("failed to bind port");
+    println!("RackCite listening on http://0.0.0.0:{port}");
+    if let Err(err) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    {
+        eprintln!("server error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn build_app(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/", get(landing))
-        .route("/dashboard", get(dashboard))
+        .route("/console", get(console_view))
+        .route("/dashboard", get(account_dashboard_view))
+        .route("/signup", get(signup_get).post(signup_post))
+        .route("/login", get(login_get).post(login_post))
+        .route("/logout", post(logout_post).get(logout_get))
+        .route("/dashboard/api-keys", post(api_keys_create))
+        .route("/dashboard/api-keys/revoke", post(api_keys_revoke))
+        .route("/dashboard/watchlist", post(watchlist_add))
+        .route("/dashboard/watchlist/remove", post(watchlist_remove))
+        .route("/fixing", get(fixing_view))
+        .route("/api/fixing", get(api_fixing_latest))
+        .route("/api/fixing/history", get(api_fixing_history))
+        .route("/api/live/feed", get(api_live_feed))
         .route("/partials/preview", get(preview_partial))
         .route("/perks", get(perks_page))
         .route("/health", get(health))
@@ -134,17 +191,27 @@ async fn main() {
         .route("/assets/three.module.min.js", get(three_module_asset))
         .route("/admin/refresh-snapshot", post(refresh_snapshot_admin))
         .fallback(not_found)
+        .layer(DefaultBodyLimit::max(65_536))
         .layer(middleware::from_fn(security_headers))
-        .with_state(state);
+        .with_state(state)
+}
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
-        .await
-        .expect("failed to bind port");
-    println!("RackCite listening on http://0.0.0.0:{port}");
-    if let Err(err) = axum::serve(listener, app).await {
-        eprintln!("server error: {err}");
-        std::process::exit(1);
-    }
+fn spawn_fixing_loop(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let interval_secs = fixing::fixing_interval_secs_from_env();
+        loop {
+            let rows = live::compute_fixing_rows(&state.quote_cache).await;
+            match state
+                .fixings
+                .record_if_due(rows, accounts::now_unix(), interval_secs)
+                .await
+            {
+                Ok(Some(_)) | Ok(None) => {}
+                Err(err) => eprintln!("fixing snapshot write failed: {err}"),
+            }
+            tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+        }
+    });
 }
 
 async fn security_headers(req: Request, next: Next) -> Response {
@@ -159,54 +226,368 @@ async fn security_headers(req: Request, next: Next) -> Response {
     resp
 }
 
-async fn landing(State(state): State<Arc<AppState>>) -> Html<String> {
+fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    for raw in headers.get_all(COOKIE).iter() {
+        let Ok(line) = raw.to_str() else { continue };
+        for pair in line.split(';') {
+            let Some((k, v)) = pair.trim().split_once('=') else { continue };
+            if k.trim() == name {
+                let val = v.trim();
+                if !val.is_empty()
+                    && val.len() <= 256
+                    && val.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_https(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .map(|s| s.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn build_cookie(name: &str, value: &str, max_age: i64, http_only: bool, secure: bool) -> String {
+    let mut out = format!("{name}={value}; Path=/; Max-Age={max_age}; SameSite=Lax");
+    if http_only {
+        out.push_str("; HttpOnly");
+    }
+    if secure {
+        out.push_str("; Secure");
+    }
+    out
+}
+
+fn session_cookie_header(token: &str, secure: bool, max_age: i64) -> String {
+    build_cookie(accounts::SESSION_COOKIE, token, max_age, true, secure)
+}
+
+fn add_set_cookies(resp: &mut Response, cookies: Vec<String>) {
+    for cookie in cookies {
+        if let Ok(val) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().append(SET_COOKIE, val);
+        }
+    }
+}
+
+fn redirect_see_other(location: &str, cookies: Vec<String>) -> Response {
+    let mut resp = StatusCode::SEE_OTHER.into_response();
+    if let Ok(val) = HeaderValue::from_str(location) {
+        resp.headers_mut().insert(LOCATION, val);
+    }
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    add_set_cookies(&mut resp, cookies);
+    resp
+}
+
+fn html_auth_response(status: StatusCode, html: String, cookies: Vec<String>) -> Response {
+    let mut resp = (status, Html(html)).into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    add_set_cookies(&mut resp, cookies);
+    resp
+}
+
+async fn current_session(state: &AppState, headers: &axum::http::HeaderMap) -> Option<accounts::Session> {
+    let token = cookie_value(headers, accounts::SESSION_COOKIE)?;
+    state.accounts.find_session(&token).await
+}
+
+async fn page_viewer(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> (Option<ui::PageViewer>, Option<accounts::Session>) {
+    if let Some(session) = current_session(state, headers).await {
+        if let Some(user) = state.accounts.get_user(&session.user_id).await {
+            let viewer = ui::PageViewer {
+                email: user.email,
+                csrf_token: session.csrf_token.clone(),
+            };
+            return (Some(viewer), Some(session));
+        }
+    }
+    (None, None)
+}
+
+fn anon_csrf(headers: &axum::http::HeaderMap) -> (String, bool) {
+    if let Some(existing) = cookie_value(headers, accounts::CSRF_COOKIE) {
+        if (32..=128).contains(&existing.len()) && existing.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return (existing, false);
+        }
+    }
+    (accounts::random_hex(32), true)
+}
+
+async fn csrf_context(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> (Option<accounts::Session>, String, bool) {
+    if let Some(session) = current_session(state, headers).await {
+        let token = session.csrf_token.clone();
+        return (Some(session), token, false);
+    }
+    let (token, needs_cookie) = anon_csrf(headers);
+    (None, token, needs_cookie)
+}
+
+fn csrf_valid(
+    headers: &axum::http::HeaderMap,
+    form: &HashMap<String, String>,
+    session: Option<&accounts::Session>,
+) -> bool {
+    let submitted = form.get("_csrf").map(String::as_str).unwrap_or("");
+    if submitted.is_empty() {
+        return false;
+    }
+    let expected = match session {
+        Some(s) => s.csrf_token.clone(),
+        None => match cookie_value(headers, accounts::CSRF_COOKIE) {
+            Some(v) => v,
+            None => return false,
+        },
+    };
+    accounts::constant_time_eq(submitted.as_bytes(), expected.as_bytes())
+}
+
+fn parse_form_body(body: &[u8]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let raw = String::from_utf8_lossy(body);
+    for pair in raw.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = form_decode(k);
+        let val = form_decode(v);
+        if key.len() <= 64 {
+            out.entry(key).or_insert(val);
+        }
+    }
+    out
+}
+
+fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Rate-limit client key. `X-Forwarded-For` is only trusted when the socket peer
+/// is a private/loopback proxy (e.g. Traefik on the same host or Docker
+/// network); direct public peers always use their socket address so a client
+/// cannot pick a fresh limiter key per request.
+fn client_ip(headers: &axum::http::HeaderMap, remote: SocketAddr) -> String {
+    let peer = remote.ip();
+    if !is_trusted_proxy_ip(peer) {
+        return peer.to_string();
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| peer.to_string())
+}
+
+fn query_param(raw_query: Option<&str>, name: &str) -> Option<String> {
+    raw_query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if form_decode(k) == name {
+            Some(form_decode(v))
+        } else {
+            None
+        }
+    })
+}
+
+fn presented_api_key(headers: &axum::http::HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(v) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some((scheme, tok)) = v.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                let t = tok.trim();
+                if t.starts_with("rc_") {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Optional account attribution via API key or session cookie. A presented but
+/// invalid/revoked API key always fails closed with a generic 401. Never used
+/// to bypass x402 payment on /api/quote.
+async fn request_user_id(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<String>, Response> {
+    if let Some(key) = presented_api_key(headers) {
+        return match state.accounts.authenticate_api_key(&key).await {
+            Some((user_id, _)) => Ok(Some(user_id)),
+            None => Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid_api_key", "message": "Invalid or revoked API key"})),
+            )
+                .into_response()),
+        };
+    }
+    if let Some(session) = current_session(state, headers).await {
+        return Ok(Some(session.user_id));
+    }
+    Ok(None)
+}
+
+fn forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Html("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>403 — RackCite</title></head><body style=\"background:#050607;color:#F3F5F8;font-family:sans-serif;padding:40px\"><h1>403 — Security check failed</h1><p>The form security token was missing or invalid. Go back, reload the page, and submit again.</p><p><a style=\"color:#A3E635\" href=\"/login\">Log in</a> · <a style=\"color:#A3E635\" href=\"/dashboard\">Dashboard</a></p></body></html>"),
+    )
+        .into_response()
+}
+
+async fn landing(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Html<String> {
+    let (viewer, _) = page_viewer(&state, &headers).await;
     let snapshot = state.snapshot_store.load().await;
+    let feed = live::build_live_feed(
+        &state.quote_cache,
+        &state.fixings,
+        &state.store,
+        &state.activity,
+    )
+    .await;
     Html(ui::landing_page(
         &compare::replay_example(),
         &snapshot.rows,
         &state.cfg.price_atomic,
+        viewer.as_ref(),
+        &feed,
     ))
 }
 
-async fn docs(State(state): State<Arc<AppState>>) -> Html<String> {
+async fn docs(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Html<String> {
+    let (viewer, _) = page_viewer(&state, &headers).await;
     Html(ui::docs_page(
         &inference::accuracy_report(),
         &state.cfg.price_atomic,
+        viewer.as_ref(),
     ))
 }
 
-async fn preview_fragment(
+/// Runs a real comparison and renders its limited preview HTML fragment.
+/// Returns (status, fragment, optional (params, comparison)) so callers can
+/// attribute usage and record public-safe activity events without recomputing.
+async fn run_preview_fragment(
+    state: &AppState,
     raw_query: Option<&str>,
-    price_atomic: &str,
-) -> (StatusCode, String) {
+) -> (StatusCode, String, Option<(QuoteParams, Value)>) {
     match parse_quote_params(raw_query) {
         Ok(params) => {
-            let comparison = crate::compare::compare_quotes(
-                &params.gpu,
-                params.hours,
-                &params.variant,
-                &params.billing,
-            )
-            .await;
+            let comparison = state
+                .quote_cache
+                .compare(&params.gpu, &params.variant, params.hours)
+                .await;
             let preview = preview_from_comparison(&comparison, &params);
             (
                 StatusCode::OK,
-                ui::render_preview_result(&params, &preview, price_atomic),
+                ui::render_preview_result(&params, &preview, &state.cfg.price_atomic),
+                Some((params, comparison)),
             )
         }
-        Err(message) => ui::render_preview_error(&message),
+        Err(message) => {
+            let (code, html) = ui::render_preview_error(&message);
+            (code, html, None)
+        }
     }
 }
 
-async fn dashboard(
+async fn record_preview_side_effects(
+    state: &AppState,
+    uid: Option<&str>,
+    params: &QuoteParams,
+    comparison: &Value,
+) {
+    let first = comparison
+        .get("quotes")
+        .and_then(Value::as_array)
+        .and_then(|q| q.first());
+    let prov = first
+        .and_then(|r| r.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let price = first
+        .and_then(|r| r.get("pricePerHourUsd"))
+        .and_then(Value::as_f64);
+    let total = first.and_then(|r| r.get("totalUsd")).and_then(Value::as_f64);
+    if let Some(uid) = uid {
+        state
+            .accounts
+            .record_usage(
+                uid,
+                accounts::UsageKind::Preview,
+                &params.gpu,
+                &params.variant,
+                params.hours,
+                prov,
+                price,
+                total,
+            )
+            .await;
+    }
+    state
+        .activity
+        .record("preview", Some(&params.gpu), Some(&params.variant))
+        .await;
+}
+
+async fn console_view(
     State(state): State<Arc<AppState>>,
     RawQuery(raw_query): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let uid = match request_user_id(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let status = combined_status_json(&state.gateway_cfg, &state.snapshot_store).await;
     let query = normalize_dashboard_query(raw_query.as_deref());
-    let fragment = preview_fragment(Some(&query), &state.cfg.price_atomic).await;
-    let (code, html) = ui::dashboard_page(Some(&query), &status, fragment);
-    (code, Html(html)).into_response()
+    let (frag_code, frag_html, info) = run_preview_fragment(&state, Some(&query)).await;
+    if let Some((params, comp)) = &info {
+        record_preview_side_effects(&state, uid.as_deref(), params, comp).await;
+    }
+    let frag = (frag_code, frag_html);
+    let (viewer, _) = page_viewer(&state, &headers).await;
+    let feed = live::build_live_feed(
+        &state.quote_cache,
+        &state.fixings,
+        &state.store,
+        &state.activity,
+    )
+    .await;
+    let (page_code, html) = ui::console_page(Some(&query), &status, frag, viewer.as_ref(), &feed);
+    html_auth_response(page_code, html, vec![])
 }
 
 fn normalize_dashboard_query(raw_query: Option<&str>) -> String {
@@ -242,16 +623,659 @@ fn normalize_dashboard_query(raw_query: Option<&str>) -> String {
 async fn preview_partial(
     State(state): State<Arc<AppState>>,
     RawQuery(raw_query): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    let (code, html) =
-        preview_fragment(raw_query.as_deref(), &state.cfg.price_atomic).await;
+    let uid = match request_user_id(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let (code, html, info) = run_preview_fragment(&state, raw_query.as_deref()).await;
+    if let Some((params, comp)) = &info {
+        record_preview_side_effects(&state, uid.as_deref(), params, comp).await;
+    }
     (code, Html(html)).into_response()
 }
 
-async fn perks_page(State(state): State<Arc<AppState>>) -> Html<String> {
+async fn account_dashboard_view(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(session) = current_session(&state, &headers).await else {
+        return redirect_see_other("/login?next=%2Fdashboard", vec![]);
+    };
+    render_account_dashboard(&state, &session, StatusCode::OK, None, None, None, false, false)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_account_dashboard(
+    state: &AppState,
+    session: &accounts::Session,
+    status: StatusCode,
+    created_key: Option<String>,
+    notice: Option<String>,
+    error: Option<String>,
+    is_https_req: bool,
+    _fresh_csrf: bool,
+) -> Response {
+    let Some(user) = state.accounts.get_user(&session.user_id).await else {
+        return redirect_see_other(
+            "/login?next=%2Fdashboard",
+            vec![session_cookie_header("", is_https_req, 0)],
+        );
+    };
+    let usage = state.accounts.usage_for(&user.id).await;
+    let api_keys = state.accounts.list_api_keys(&user.id).await;
+    let watch_items = state.accounts.watchlist_for(&user.id).await;
+    let pairs: Vec<(String, String)> = watch_items
+        .iter()
+        .map(|w| (w.gpu.clone(), w.variant.clone()))
+        .collect();
+    let comparisons = state.quote_cache.compare_many(&pairs, 168).await;
+    let mut watchlist = Vec::new();
+    for (item, (_, _, comp)) in watch_items.into_iter().zip(comparisons) {
+        let first = comp
+            .get("quotes")
+            .and_then(Value::as_array)
+            .and_then(|q| q.first());
+        let cheapest_provider = first
+            .and_then(|r| r.get("provider"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let price_per_hour_usd = first
+            .and_then(|r| r.get("pricePerHourUsd"))
+            .and_then(Value::as_f64);
+        watchlist.push(ui::WatchlistRow {
+            item,
+            cheapest_provider,
+            price_per_hour_usd,
+        });
+    }
+    let history = state.accounts.quote_history_for(&user.id).await;
+    let receipt_ids = state.accounts.receipt_ids_for(&user.id).await;
+    let receipts = state
+        .store
+        .list()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| receipt_ids.contains(&r.id))
+        .collect::<Vec<_>>();
+    let live_feed = live::build_live_feed(
+        &state.quote_cache,
+        &state.fixings,
+        &state.store,
+        &state.activity,
+    )
+    .await;
+    let html = ui::account_dashboard_page(&ui::AccountPageData {
+        user,
+        csrf_token: session.csrf_token.clone(),
+        usage,
+        api_keys,
+        watchlist,
+        history,
+        receipts,
+        created_key,
+        notice,
+        error,
+        live_feed,
+    });
+    html_auth_response(status, html, vec![])
+}
+
+async fn require_post_session(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    form: &HashMap<String, String>,
+) -> Result<accounts::Session, Response> {
+    let Some(session) = current_session(state, headers).await else {
+        return Err(redirect_see_other("/login?next=%2Fdashboard", vec![]));
+    };
+    if !csrf_valid(headers, form, Some(&session)) {
+        return Err(forbidden_response());
+    }
+    Ok(session)
+}
+
+async fn signup_get(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_query): RawQuery,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if current_session(&state, &headers).await.is_some() {
+        let next = accounts::safe_next_path(query_param(raw_query.as_deref(), "next").as_deref());
+        return redirect_see_other(&next, vec![]);
+    }
+    let (_session, csrf, needs_cookie) = csrf_context(&state, &headers).await;
+    let next = accounts::safe_next_path(query_param(raw_query.as_deref(), "next").as_deref());
+    let html = ui::auth_form_page(&ui::AuthFormSpec {
+        is_signup: true,
+        csrf_token: &csrf,
+        error: None,
+        email_value: "",
+        next: &next,
+        viewer: None,
+    });
+    let mut cookies = Vec::new();
+    if needs_cookie {
+        cookies.push(build_cookie(accounts::CSRF_COOKIE, &csrf, 3600, true, is_https(&headers)));
+    }
+    html_auth_response(StatusCode::OK, html, cookies)
+}
+
+async fn signup_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_body(&body);
+    let now = accounts::now_unix();
+    let ip = client_ip(&headers, remote);
+    let rl_key = format!("signup-ip:{ip}");
+    let (_sess, csrf_token, needs_cookie) = csrf_context(&state, &headers).await;
+    let session_for_check = current_session(&state, &headers).await;
+    let mut base_cookies = Vec::new();
+    if needs_cookie {
+        base_cookies.push(build_cookie(accounts::CSRF_COOKIE, &csrf_token, 3600, true, is_https(&headers)));
+    }
+    if state
+        .signup_limiter
+        .is_blocked(&rl_key, now, 20, 3600)
+    {
+        let html = ui::auth_form_page(&ui::AuthFormSpec {
+            is_signup: true,
+            csrf_token: &csrf_token,
+            error: Some("Too many signup attempts from this address. Please try again later."),
+            email_value: "",
+            next: "/dashboard",
+            viewer: None,
+        });
+        return html_auth_response(StatusCode::TOO_MANY_REQUESTS, html, base_cookies);
+    }
+    state.signup_limiter.record_failure(&rl_key, now, 3600);
+
+    if !csrf_valid(&headers, &form, session_for_check.as_ref()) {
+        return forbidden_response();
+    }
+    let email_raw = form.get("email").map(String::as_str).unwrap_or("");
+    let password = form.get("password").map(String::as_str).unwrap_or("");
+    let next = accounts::safe_next_path(form.get("next").map(String::as_str));
+
+    if accounts::validate_email(email_raw).is_err() {
+        let html = ui::auth_form_page(&ui::AuthFormSpec {
+            is_signup: true,
+            csrf_token: &csrf_token,
+            error: Some("Enter a valid email address, such as you@example.com."),
+            email_value: email_raw,
+            next: &next,
+            viewer: None,
+        });
+        return html_auth_response(StatusCode::BAD_REQUEST, html, base_cookies);
+    }
+    if let Err(msg) = accounts::validate_password(password) {
+        let msg = if msg.is_empty() { "Password must be at least 10 characters." } else { msg.as_str() };
+        let html = ui::auth_form_page(&ui::AuthFormSpec {
+            is_signup: true,
+            csrf_token: &csrf_token,
+            error: Some(msg),
+            email_value: email_raw,
+            next: &next,
+            viewer: None,
+        });
+        return html_auth_response(StatusCode::BAD_REQUEST, html, base_cookies);
+    }
+
+    match state.accounts.signup(email_raw, password).await {
+        Ok(user) => {
+            state.signup_limiter.clear(&rl_key);
+            match state.accounts.create_session(&user.id).await {
+                Ok((raw_token, _)) => {
+                    let secure = is_https(&headers);
+                    redirect_see_other(&next, vec![session_cookie_header(&raw_token, secure, accounts::SESSION_TTL_SECS)])
+                }
+                Err(_) => {
+                    let html = ui::auth_form_page(&ui::AuthFormSpec {
+                        is_signup: true,
+                        csrf_token: &csrf_token,
+                        error: Some("Account created, but starting a session failed. Please log in."),
+                        email_value: email_raw,
+                        next: &next,
+                        viewer: None,
+                    });
+                    html_auth_response(StatusCode::INTERNAL_SERVER_ERROR, html, base_cookies)
+                }
+            }
+        }
+        Err("duplicate_email") => {
+            let html = ui::auth_form_page(&ui::AuthFormSpec {
+                is_signup: true,
+                csrf_token: &csrf_token,
+                error: Some("This email and password combination could not create a new account. The email may already be registered — try logging in or use a different email."),
+                email_value: email_raw,
+                next: &next,
+                viewer: None,
+            });
+            html_auth_response(StatusCode::CONFLICT, html, base_cookies)
+        }
+        Err(_) => {
+            let html = ui::auth_form_page(&ui::AuthFormSpec {
+                is_signup: true,
+                csrf_token: &csrf_token,
+                error: Some("We could not create your account with those details. Check your email and password and try again."),
+                email_value: email_raw,
+                next: &next,
+                viewer: None,
+            });
+            html_auth_response(StatusCode::BAD_REQUEST, html, base_cookies)
+        }
+    }
+}
+
+async fn login_get(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_query): RawQuery,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if current_session(&state, &headers).await.is_some() {
+        let next = accounts::safe_next_path(query_param(raw_query.as_deref(), "next").as_deref());
+        return redirect_see_other(&next, vec![]);
+    }
+    let (_session, csrf, needs_cookie) = csrf_context(&state, &headers).await;
+    let next = accounts::safe_next_path(query_param(raw_query.as_deref(), "next").as_deref());
+    let html = ui::auth_form_page(&ui::AuthFormSpec {
+        is_signup: false,
+        csrf_token: &csrf,
+        error: None,
+        email_value: "",
+        next: &next,
+        viewer: None,
+    });
+    let mut cookies = Vec::new();
+    if needs_cookie {
+        cookies.push(build_cookie(accounts::CSRF_COOKIE, &csrf, 3600, true, is_https(&headers)));
+    }
+    html_auth_response(StatusCode::OK, html, cookies)
+}
+
+const GENERIC_LOGIN_ERROR: &str = "Invalid email or password.";
+const GENERIC_RATE_ERROR: &str = "Too many login attempts. Please wait a few minutes and try again.";
+
+async fn login_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_body(&body);
+    let session_for_check = current_session(&state, &headers).await;
+    let (_s, csrf_token, needs_cookie) = csrf_context(&state, &headers).await;
+    let mut base_cookies = Vec::new();
+    if needs_cookie {
+        base_cookies.push(build_cookie(accounts::CSRF_COOKIE, &csrf_token, 3600, true, is_https(&headers)));
+    }
+    if !csrf_valid(&headers, &form, session_for_check.as_ref()) {
+        return forbidden_response();
+    }
+    let email_raw = form.get("email").map(String::as_str).unwrap_or("");
+    let password = form.get("password").map(String::as_str).unwrap_or("");
+    let next = accounts::safe_next_path(form.get("next").map(String::as_str));
+    let now = accounts::now_unix();
+    let rl_key = format!("login:{}|{}", accounts::normalize_email(email_raw), client_ip(&headers, remote));
+
+    if state.login_limiter.is_blocked(&rl_key, now, 10, 900) {
+        let html = ui::auth_form_page(&ui::AuthFormSpec {
+            is_signup: false,
+            csrf_token: &csrf_token,
+            error: Some(GENERIC_RATE_ERROR),
+            email_value: email_raw,
+            next: &next,
+            viewer: None,
+        });
+        let mut resp = html_auth_response(StatusCode::TOO_MANY_REQUESTS, html, base_cookies);
+        resp.headers_mut()
+            .insert("retry-after", HeaderValue::from_static("60"));
+        return resp;
+    }
+
+    match state.accounts.verify_login(email_raw, password).await {
+        Some(user) => {
+            state.login_limiter.clear(&rl_key);
+            let old_raw = if session_for_check.is_some() {
+                cookie_value(&headers, accounts::SESSION_COOKIE)
+            } else {
+                None
+            };
+            match state.accounts.create_session(&user.id).await {
+                Ok((raw_token, _)) => {
+                    if let Some(old) = old_raw {
+                        if state.accounts.delete_session(&old).await.is_err() {
+                            // Fail closed: do not report a successful rotation if the
+                            // old session could not be revoked. Drop the unused new
+                            // session and keep the old one valid so retry works.
+                            let _ = state.accounts.delete_session(&raw_token).await;
+                            let html = ui::auth_form_page(&ui::AuthFormSpec {
+                                is_signup: false,
+                                csrf_token: &csrf_token,
+                                error: Some("Login could not rotate your existing session. Please try again."),
+                                email_value: email_raw,
+                                next: &next,
+                                viewer: None,
+                            });
+                            return html_auth_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                html,
+                                base_cookies,
+                            );
+                        }
+                    }
+                    let secure = is_https(&headers);
+                    redirect_see_other(&next, vec![session_cookie_header(&raw_token, secure, accounts::SESSION_TTL_SECS)])
+                }
+                Err(_) => {
+                    let html = ui::auth_form_page(&ui::AuthFormSpec {
+                        is_signup: false,
+                        csrf_token: &csrf_token,
+                        error: Some("Login is temporarily unavailable. Please try again."),
+                        email_value: email_raw,
+                        next: &next,
+                        viewer: None,
+                    });
+                    html_auth_response(StatusCode::INTERNAL_SERVER_ERROR, html, base_cookies)
+                }
+            }
+        }
+        None => {
+            state.login_limiter.record_failure(&rl_key, now, 900);
+            let html = ui::auth_form_page(&ui::AuthFormSpec {
+                is_signup: false,
+                csrf_token: &csrf_token,
+                error: Some(GENERIC_LOGIN_ERROR),
+                email_value: email_raw,
+                next: &next,
+                viewer: None,
+            });
+            html_auth_response(StatusCode::UNAUTHORIZED, html, base_cookies)
+        }
+    }
+}
+
+async fn logout_post(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_body(&body);
+    let session = current_session(&state, &headers).await;
+    if let Some(sess) = &session {
+        if !csrf_valid(&headers, &form, Some(sess)) {
+            return forbidden_response();
+        }
+    }
+    if let Some(raw_token) = cookie_value(&headers, accounts::SESSION_COOKIE) {
+        if state.accounts.delete_session(&raw_token).await.is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>500 — RackCite</title></head><body style=\"background:#050607;color:#F3F5F8;font-family:sans-serif;padding:40px\"><h1>Logout failed</h1><p>The server could not revoke your session, so you are still signed in. No success was reported; please try again.</p><p><a style=\"color:#A3E635\" href=\"/dashboard\">Dashboard</a></p></body></html>"),
+            )
+                .into_response();
+        }
+    }
+    redirect_see_other(
+        "/",
+        vec![session_cookie_header("", is_https(&headers), 0)],
+    )
+}
+
+async fn logout_get() -> Response {
+    redirect_see_other("/", vec![])
+}
+
+async fn api_keys_create(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_body(&body);
+    let session = match require_post_session(&state, &headers, &form).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let name = form.get("name").map(String::as_str).unwrap_or("");
+    let secure = is_https(&headers);
+    match state.accounts.create_api_key(&session.user_id, name).await {
+        Ok((raw_key, _)) => {
+            render_account_dashboard(
+                &state,
+                &session,
+                StatusCode::OK,
+                Some(raw_key),
+                Some("API key created. Copy it now — it will not be shown again.".to_string()),
+                None,
+                secure,
+                false,
+            )
+            .await
+        }
+        Err(msg) => {
+            render_account_dashboard(
+                &state,
+                &session,
+                StatusCode::BAD_REQUEST,
+                None,
+                None,
+                Some(msg),
+                secure,
+                false,
+            )
+            .await
+        }
+    }
+}
+
+async fn api_keys_revoke(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_body(&body);
+    let session = match require_post_session(&state, &headers, &form).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if form.get("confirm").map(String::as_str) != Some("yes") {
+        return render_account_dashboard(
+            &state,
+            &session,
+            StatusCode::BAD_REQUEST,
+            None,
+            None,
+            Some("Confirm the revocation checkbox before revoking an API key.".to_string()),
+            is_https(&headers),
+            false,
+        )
+        .await;
+    }
+    let key_id = form.get("key_id").map(String::as_str).unwrap_or("");
+    match state.accounts.revoke_api_key(&session.user_id, key_id).await {
+        Ok(true) => redirect_see_other("/dashboard", vec![]),
+        Ok(false) => redirect_see_other("/dashboard", vec![]),
+        Err(_) => render_account_dashboard(
+            &state,
+            &session,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            None,
+            Some("Could not revoke the API key. Try again.".to_string()),
+            is_https(&headers),
+            false,
+        )
+        .await,
+    }
+}
+
+async fn watchlist_add(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_body(&body);
+    let session = match require_post_session(&state, &headers, &form).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let gpu = form.get("gpu").map(String::as_str).unwrap_or("");
+    let variant = form.get("variant").map(String::as_str).unwrap_or("");
+    let target = form.get("target_price").map(String::as_str).unwrap_or("");
+    match state.accounts.add_watchlist(&session.user_id, gpu, variant, target).await {
+        Ok(_) => redirect_see_other("/dashboard", vec![]),
+        Err(msg) => {
+            render_account_dashboard(
+                &state,
+                &session,
+                StatusCode::BAD_REQUEST,
+                None,
+                None,
+                Some(msg),
+                is_https(&headers),
+                false,
+            )
+            .await
+        }
+    }
+}
+
+async fn watchlist_remove(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_body(&body);
+    let session = match require_post_session(&state, &headers, &form).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let item_id = form.get("item_id").map(String::as_str).unwrap_or("");
+    let _ = state.accounts.remove_watchlist(&session.user_id, item_id).await;
+    redirect_see_other("/dashboard", vec![])
+}
+
+async fn fixing_view(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let (viewer, _) = page_viewer(&state, &headers).await;
+    let interval_secs = fixing::fixing_interval_secs_from_env();
+    match state.fixings.list().await {
+        Ok(entries) => {
+            let chain_valid = fixing::verify_chain(&entries);
+            Html(ui::fixing_page(
+                &entries,
+                chain_valid,
+                interval_secs,
+                viewer.as_ref(),
+                &Value::Null,
+            ))
+            .into_response()
+        }
+        Err(err) => {
+            eprintln!("fixing history read failed: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(ui::fixing_error_page(interval_secs, viewer.as_ref())),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn api_fixing_latest(State(state): State<Arc<AppState>>) -> Response {
+    match state.fixings.list().await {
+        Ok(entries) => {
+            let chain_valid = fixing::verify_chain(&entries);
+            let latest = entries.last().cloned();
+            let first_at = entries.first().map(|e| e.recorded_at.clone());
+            (
+                [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+                Json(json!({
+                    "latest": latest,
+                    "chainValid": chain_valid,
+                    "count": entries.len(),
+                    "historyBeginsAt": first_at,
+                    "intervalSecs": fixing::fixing_interval_secs_from_env(),
+                    "hashAlgorithm": "sha256",
+                    "note": "Fixing history begins when this server first records a snapshot; earlier market history is never backfilled or invented.",
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "fixing_unavailable", "message": err})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_fixing_history(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let limit = query_param(raw_query.as_deref(), "limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, fixing::MAX_FIXING_ENTRIES);
+    match state.fixings.list().await {
+        Ok(entries) => {
+            let chain_valid = fixing::verify_chain(&entries);
+            let total = entries.len();
+            let start = total.saturating_sub(limit);
+            let slice = &entries[start..];
+            let first_at = entries.first().map(|e| e.recorded_at.clone());
+            (
+                [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+                Json(json!({
+                    "fixings": slice,
+                    "count": slice.len(),
+                    "totalEntries": total,
+                    "chainValid": chain_valid,
+                    "historyBeginsAt": first_at,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "fixing_unavailable", "message": err})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_live_feed(State(state): State<Arc<AppState>>) -> Response {
+    let feed = live::build_live_feed(
+        &state.quote_cache,
+        &state.fixings,
+        &state.store,
+        &state.activity,
+    )
+    .await;
+    (
+        [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+        Json(feed),
+    )
+        .into_response()
+}
+
+async fn perks_page(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Html<String> {
     let status = combined_status_json(&state.gateway_cfg, &state.snapshot_store).await;
     let accuracy = inference::accuracy_report();
-    Html(ui::perks_page(&status, &accuracy))
+    let (viewer, _) = page_viewer(&state, &headers).await;
+    Html(ui::perks_page(&status, &accuracy, viewer.as_ref()))
 }
 
 fn embedded_asset_response(bytes: &'static [u8], mime: &'static str) -> Response {
@@ -359,7 +1383,7 @@ async fn refresh_snapshot_admin(
 
 
 async fn llms_txt() -> impl IntoResponse {
-    ([(CONTENT_TYPE, "text/plain; charset=utf-8")], "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Free verdict preview: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog: GET https://rackcite.sieralabs.com/api/catalog\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, Monad eip155:143; unpaid returns HTTP 402)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n")
+    ([(CONTENT_TYPE, "text/plain; charset=utf-8")], "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, Monad eip155:143; unpaid returns HTTP 402)\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history: page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n")
 }
 async fn well_known_x402(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({"x402Version":2,"service":"RackCite","description":"Cheapest comparable GPU quote, cited","resources":[{"resource":"https://rackcite.sieralabs.com/api/quote","method":"GET","scheme":"exact","network":NETWORK,"asset":USDC_ASSET,"amount":state.cfg.price_atomic,"priceUsdc":"0.02","payTo":state.cfg.pay_to}],"free":["/api/preview","/api/replay","/api/catalog","/llms.txt","/openapi.json"],"mcp":"https://rackcite.sieralabs.com/mcp"}))
@@ -380,7 +1404,7 @@ async fn mcp_info(headers: axum::http::HeaderMap) -> Response {
         "transport": "JSON-RPC 2.0 over HTTP POST",
         "endpoint": "/mcp",
         "methods": ["initialize", "tools/list", "tools/call"],
-        "tools": ["gpu_catalog", "preview_verdict", "replay_example", "quote_challenge"],
+        "tools": ["gpu_catalog", "preview_verdict", "replay_example", "quote_challenge", "rackcite_fixing", "rackcite_live"],
         "note": "Send JSON-RPC requests with POST; this GET response only describes the endpoint.",
         "docs": "/docs"
     }))
@@ -395,7 +1419,9 @@ async fn mcp(State(state): State<Arc<AppState>>, Json(req): Json<Value>) -> impl
             {"name":"gpu_catalog","description":"List catalog GPU models and variants (free)","inputSchema":{"type":"object","properties":{}}},
             {"name":"preview_verdict","description":"Free real cheapest comparable verdict, limited fields","inputSchema":{"type":"object","properties":{"gpu":{"type":"string"},"variant":{"type":"string"},"hours":{"type":"integer"}},"required":["gpu"]}},
             {"name":"replay_example","description":"Free deterministic replay with source passages and snapshot hashes","inputSchema":{"type":"object","properties":{}}},
-            {"name":"quote_challenge","description":"Paid full cited ranking via x402 0.02 USDC on Monad; returns the unpaid 402 challenge terms, payment happens over HTTP GET /api/quote","inputSchema":{"type":"object","properties":{"gpu":{"type":"string"},"variant":{"type":"string"},"hours":{"type":"integer"}},"required":["gpu"]}}
+            {"name":"quote_challenge","description":"Paid full cited ranking via x402 0.02 USDC on Monad; returns the unpaid 402 challenge terms, payment happens over HTTP GET /api/quote","inputSchema":{"type":"object","properties":{"gpu":{"type":"string"},"variant":{"type":"string"},"hours":{"type":"integer"}},"required":["gpu"]}},
+            {"name":"rackcite_fixing","description":"Latest hash-chained fixing snapshot, chain verification status, and recent fixing history (free)","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
+            {"name":"rackcite_live","description":"Live market board feed: real cheapest ticker rows, counters, recent real activity, and fixing summary (free)","inputSchema":{"type":"object","properties":{}}}
         ]}),
         "tools/call" => {
             let name = req.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
@@ -411,6 +1437,18 @@ async fn mcp(State(state): State<Arc<AppState>>, Json(req): Json<Value>) -> impl
                     match parse_quote_params(Some(&q)) { Ok(params)=>{let c=compare::compare_quotes(&params.gpu,params.hours,&params.variant,&params.billing).await; preview_from_comparison(&c,&params).to_string()} Err(e)=>json!({"error":"invalid_parameters","message":e}).to_string() }
                 }
                 "quote_challenge" => json!({"x402Version":2,"scheme":"exact","network":NETWORK,"asset":USDC_ASSET,"amount":state.cfg.price_atomic,"priceUsdc":"0.02","payTo":state.cfg.pay_to,"resource":"https://rackcite.sieralabs.com/api/quote","note":"Call GET /api/quote unpaid for HTTP 402 PAYMENT-REQUIRED, then retry with PAYMENT-SIGNATURE."}).to_string(),
+                "rackcite_fixing" | "fixing" => {
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
+                    match state.fixings.list().await {
+                        Ok(entries) => {
+                            let chain_valid = fixing::verify_chain(&entries);
+                            let start = entries.len().saturating_sub(limit);
+                            json!({"chainValid": chain_valid, "count": entries.len(), "historyBeginsAt": entries.first().map(|e| e.recorded_at.clone()), "recent": &entries[start..], "latest": entries.last()}).to_string()
+                        }
+                        Err(err) => json!({"error":"fixing_unavailable","message":err}).to_string(),
+                    }
+                }
+                "rackcite_live" | "live_feed" => live::build_live_feed(&state.quote_cache, &state.fixings, &state.store, &state.activity).await.to_string(),
                 _ => json!({"error":"unknown_tool","name":name}).to_string(),
             };
             json!({"content":[{"type":"text","text":text}],"isError":text.starts_with("{\"error\"")})
@@ -431,7 +1469,15 @@ async fn not_found() -> impl IntoResponse {
     )
 }
 
-async fn preview(RawQuery(raw_query): RawQuery) -> Response {
+async fn preview(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_query): RawQuery,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let uid = match request_user_id(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let params = match parse_quote_params(raw_query.as_deref()) {
         Ok(p) => p,
         Err(msg) => {
@@ -443,13 +1489,11 @@ async fn preview(RawQuery(raw_query): RawQuery) -> Response {
         }
     };
     analytics::capture("quote_preview", json!({"$lib": "rackcite-rust"}));
-    let comparison = crate::compare::compare_quotes(
-        &params.gpu,
-        params.hours,
-        &params.variant,
-        &params.billing,
-    )
-    .await;
+    let comparison = state
+        .quote_cache
+        .compare(&params.gpu, &params.variant, params.hours)
+        .await;
+    record_preview_side_effects(&state, uid.as_deref(), &params, &comparison).await;
     Json(preview_from_comparison(&comparison, &params)).into_response()
 }
 
@@ -666,11 +1710,13 @@ async fn receipts_list(
     } else {
         match state.store.list().await {
             Ok(receipts) => {
-                Html(ui::receipts_page(&receipts, &state.cfg.price_atomic)).into_response()
+                let (viewer, _) = page_viewer(&state, &headers).await;
+                Html(ui::receipts_page(&receipts, &state.cfg.price_atomic, viewer.as_ref())).into_response()
             }
             Err(err) => {
                 eprintln!("failed to read receipts: {err}");
-                (StatusCode::INTERNAL_SERVER_ERROR, Html(ui::receipts_error_page()))
+                let (viewer, _) = page_viewer(&state, &headers).await;
+                (StatusCode::INTERNAL_SERVER_ERROR, Html(ui::receipts_error_page(viewer.as_ref())))
                     .into_response()
             }
         }
@@ -702,6 +1748,10 @@ async fn quote(
     uri: Uri,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    let uid = match request_user_id(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let params = match parse_quote_params(raw_query.as_deref()) {
         Ok(p) => p,
         Err(msg) => {
@@ -738,6 +1788,10 @@ async fn quote(
         .and_then(|v| v.to_str().ok());
     let Some(signature_header) = signature_header else {
         analytics::capture("quote_challenge_402", json!({"gpu": params.gpu, "variant": params.variant, "billing": params.billing, "hours": params.hours}));
+        if let Some(uid) = &uid {
+            state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
+        }
+        state.activity.record("quote-challenge", Some(&params.gpu), Some(&params.variant)).await;
         return payment_required_response(challenge);
     };
 
@@ -759,6 +1813,9 @@ async fn quote(
         Ok(v) => v,
         Err(err) => {
             eprintln!("facilitator verify error: {err}");
+            if let Some(uid) = &uid {
+                state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
+            }
             let denied = state.cfg.challenge(
                 &resource_url,
                 "Payment verification unavailable; payment required",
@@ -768,6 +1825,9 @@ async fn quote(
     };
     if !x402::verify_succeeded(&verify_result) {
         let reason = x402::verify_failure_reason(&verify_result);
+        if let Some(uid) = &uid {
+            state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
+        }
         let denied = state.cfg.challenge(&resource_url, &reason);
         return payment_required_response(denied);
     }
@@ -793,6 +1853,8 @@ async fn quote(
     };
     if let Err(err) = state.store.add(attempt).await {
         eprintln!("failed to record settlement attempt {attempt_id}: {err}");
+    } else if let Some(uid) = &uid {
+        state.accounts.link_receipt(&attempt_id, uid).await;
     }
 
     // Step 2: settle via facilitator. Fail closed on any error or non-success.
@@ -862,6 +1924,15 @@ async fn quote(
     if let Err(err) = state.store.add(receipt.clone()).await {
         // Settlement already succeeded on-chain; still deliver paid data to the payer.
         eprintln!("failed to persist receipt {}: {err}", receipt.id);
+    } else if let Some(uid) = &uid {
+        state.accounts.link_receipt(&receipt.id, uid).await;
+    }
+    if let Some(uid) = &uid {
+        let first = comparison.get("quotes").and_then(Value::as_array).and_then(|q| q.first());
+        let prov = first.and_then(|r| r.get("provider")).and_then(Value::as_str).map(str::to_string);
+        let price = first.and_then(|r| r.get("pricePerHourUsd")).and_then(Value::as_f64);
+        let total = first.and_then(|r| r.get("totalUsd")).and_then(Value::as_f64);
+        state.accounts.record_usage(uid, accounts::UsageKind::QuotePaid, &params.gpu, &params.variant, params.hours, prov, price, total).await;
     }
 
     let mut body = match comparison {
@@ -1065,6 +2136,80 @@ fn html_asset_response(mime: &str) -> Value {
 }
 
 fn build_openapi() -> Value {
+    let mut spec = build_openapi_base();
+    apply_dashboard_openapi(&mut spec);
+    spec
+}
+
+fn apply_dashboard_openapi(spec: &mut Value) {
+    spec["paths"]["/dashboard"] = json!({
+        "get": {
+            "summary": "Authenticated account dashboard (HTML)",
+            "description": "Requires a rackcite_session cookie. Unauthenticated requests redirect 303 to /login?next=/dashboard. Shows email, member since, usage counters (preview, quote challenge 402, paid quote), API key create (full rc_live_... key shown once, only SHA-256 stored) and revoke, watchlist with current cheapest verdict and target delta, quote history, and account-linked receipts. Live market board included.",
+            "responses": {
+                "200": html_response("Authenticated account dashboard HTML"),
+                "303": { "description": "Redirect to /login?next=/dashboard when unauthenticated" }
+            }
+        }
+    });
+    spec["paths"]["/console"] = json!({
+        "get": {
+            "summary": "Public limited preview console (no login needed)",
+            "description": "Public preview console form GET target. Runs the same comparison engine as paid /api/quote and renders the real cheapest comparable verdict (limited:true): cheapest provider, hourly price, total, savings vs most expensive, comparable and rejected counts, checkedAt, and sourceType, while full ranking, other provider prices, source URLs, passages, and hashes stay locked. Includes the live market board. HTTP 400 with rendered error panel on invalid parameters.",
+            "parameters": quote_parameters_schema(),
+            "responses": {
+                "200": html_response("HTML console with the real limited cheapest verdict and locked items list"),
+                "400": html_response("HTML console with rendered invalid_parameters error panel")
+            }
+        }
+    });
+    if let Some(paths) = spec["paths"].as_object_mut() {
+        paths.remove("/perks");
+        paths.insert("/login".to_string(), json!({
+            "get": { "summary": "Login form (sets rackcite_csrf cookie)", "parameters": [{"name":"next","in":"query","required":false,"schema":{"type":"string"}}], "responses": { "200": html_response("HTML login form") } },
+            "post": { "summary": "Authenticate email + password", "description": "Requires _csrf double-submit token matching rackcite_csrf cookie. Generic 401 message for wrong password and unknown email alike. Rate limit: 10 failed attempts per email+IP in 15 min -> 429 (in-memory per instance).", "responses": { "303": { "description": "Sets HttpOnly rackcite_session cookie and redirects to next (default /dashboard)" }, "401": html_response("Generic invalid credentials page"), "403": html_response("Missing or invalid CSRF token"), "429": html_response("Rate limited") } }
+        }));
+        paths.insert("/signup".to_string(), json!({
+            "get": { "summary": "Signup form (sets rackcite_csrf cookie)", "responses": { "200": html_response("HTML signup form") } },
+            "post": { "summary": "Create account (Argon2 password hash) and start session", "description": "Email shape validation, password >= 10 chars. Duplicate emails return a generic 409 message. In-memory IP rate limit (20 attempts/hour) -> 429.", "responses": { "303": { "description": "Creates session and redirects to dashboard" }, "400": html_response("Validation error"), "403": html_response("CSRF failure"), "409": html_response("Duplicate/generic conflict"), "429": html_response("Rate limited") } }
+        }));
+        paths.insert("/logout".to_string(), json!({
+            "post": { "summary": "Delete server-side session and clear cookie", "responses": { "303": { "description": "Redirect to /" }, "403": html_response("CSRF failure") } },
+            "get": { "summary": "Safe redirect without mutating session state", "responses": { "303": { "description": "Redirect to /" } } }
+        }));
+        let csrf_post = |summary: &str| json!({
+            "post": { "summary": summary, "security": [{"sessionCookie": []}], "responses": { "200": html_response("Dashboard result page"), "303": { "description": "Redirect to /dashboard" }, "400": html_response("Validation or confirmation error"), "403": html_response("Missing/bad CSRF or unauthenticated") } }
+        });
+        paths.insert("/dashboard/api-keys".to_string(), csrf_post("Create named API key (rc_live_... shown once on returned page)"));
+        paths.insert("/dashboard/api-keys/revoke".to_string(), csrf_post("Revoke own API key (requires confirm=yes)"));
+        paths.insert("/dashboard/watchlist".to_string(), csrf_post("Add watchlist item (gpu, variant, target_price > 0 USD/hour)"));
+        paths.insert("/dashboard/watchlist/remove".to_string(), csrf_post("Remove own watchlist item by item_id"));
+        paths.insert("/fixing".to_string(), json!({
+            "get": { "summary": "Hash-chained fixing history HTML page", "responses": { "200": html_response("Dated fixing rows, hash/prevHash, H100 SXM sparkline, history-begins note") } }
+        }));
+        paths.insert("/api/fixing".to_string(), json!({
+            "get": { "summary": "Latest fixing snapshot and SHA-256 chain verification", "responses": { "200": { "description": "{latest, chainValid, count, historyBeginsAt, intervalSecs, hashAlgorithm}" } } }
+        }));
+        paths.insert("/api/fixing/history".to_string(), json!({
+            "get": { "summary": "Dated fixing history entries", "parameters": [{"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":500,"default":50}}], "responses": { "200": { "description": "{fixings, count, totalEntries, chainValid, historyBeginsAt}" } } }
+        }));
+        paths.insert("/api/live/feed".to_string(), json!({
+            "get": { "summary": "Live market board JSON feed (15s client polling)", "description": "generatedAt, ticker[] (real cheapest comparable verdict per top variant with nullable deltaVsPrevFixingPct), counters{catalogModels,catalogVariants,comparableQuotes,providers,rejected}, real-only activity[] (no PII), fixing summary and H100 SXM fixingSparkline. Comparison results cached up to 60s so polling never hammers providers. Clients poll every 15s while visible/on screen rather than SSE so Traefik never holds idle streams.", "responses": { "200": { "description": "Live feed JSON" } } }
+        }));
+    }
+    if let Some(comp) = spec["components"].as_object_mut() {
+        comp.insert("securitySchemes".to_string(), json!({
+            "apiKey": { "type": "apiKey", "in": "header", "name": "X-API-Key", "description": "Account API key (rc_live_...). Also accepted as Authorization: Bearer rc_... . Optional on /api/preview and /api/quote: identifies the account for usage/history/receipt linking. Never bypasses x402 payment. Presented invalid/revoked key returns 401." },
+            "bearerApiKey": { "type": "http", "scheme": "bearer", "bearerFormat": "rc_live_...", "description": "Alternative Authorization: Bearer rc_live_... API key header" },
+            "sessionCookie": { "type": "apiKey", "in": "cookie", "name": "rackcite_session", "description": "HttpOnly session cookie (7-day TTL, SHA-256 hash stored server-side only)" }
+        }));
+    }
+    for p in ["/api/preview", "/api/quote"] {
+        spec["paths"][p]["get"]["security"] = json!([{"apiKey": []}, {"bearerApiKey": []}, {}]);
+    }
+}
+
+fn build_openapi_base() -> Value {
     let error_content = json!({
         "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
     });
@@ -1311,6 +2456,36 @@ fn build_openapi() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_ip_only_trusts_forwarded_for_from_private_or_loopback_proxy() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.9, 10.0.0.2"),
+        );
+        let loopback_proxy: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        assert_eq!(client_ip(&headers, loopback_proxy), "203.0.113.9");
+        let docker_proxy: SocketAddr = "172.18.0.2:4000".parse().unwrap();
+        assert_eq!(client_ip(&headers, docker_proxy), "203.0.113.9");
+        let public_peer: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        assert_eq!(client_ip(&headers, public_peer), "198.51.100.7");
+        let mut bad = axum::http::HeaderMap::new();
+        bad.insert("x-forwarded-for", axum::http::HeaderValue::from_static("not-an-ip"));
+        assert_eq!(client_ip(&bad, loopback_proxy), "127.0.0.1");
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        for value in ["Bearer rc_live_abc", "bearer rc_live_abc", "BEARER rc_live_abc"] {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(AUTHORIZATION, value.parse().unwrap());
+            assert_eq!(presented_api_key(&h).as_deref(), Some("rc_live_abc"), "value={value}");
+        }
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(AUTHORIZATION, "Bearer RC_LIVE_ABC".parse().unwrap());
+        assert_eq!(presented_api_key(&h), None);
+    }
 
     #[test]
     fn quote_params_defaults_and_validation() {
@@ -1665,7 +2840,7 @@ mod tests {
             "RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52."
         ));
         let docs_html =
-            ui::docs_page(&inference::accuracy_report_with_keys(None, None), "20000");
+            ui::docs_page(&inference::accuracy_report_with_keys(None, None), "20000", None);
         assert!(docs_html
             .contains("0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c"));
         assert!(docs_html.contains("This is not a mainnet payment."));
@@ -1700,7 +2875,7 @@ mod tests {
         assert!(!preview_text.contains("redacted sample"));
         assert!(!preview_text.contains("sample-provider"));
 
-        for path in ["/dashboard", "/partials/preview"] {
+        for path in ["/console", "/partials/preview"] {
             let get = &spec["paths"][path]["get"];
             let text = format!(
                 "{} {} {}",
@@ -1726,7 +2901,7 @@ mod tests {
         assert!(spec["components"]["schemas"]["Preview"]["properties"]["quotes"]
             .is_object());
         let docs_html =
-            ui::docs_page(&inference::accuracy_report_with_keys(None, None), "20000");
+            ui::docs_page(&inference::accuracy_report_with_keys(None, None), "20000", None);
         assert!(!docs_html.to_lowercase().contains("redacted"));
     }
 
@@ -1776,9 +2951,16 @@ mod tests {
         let spec = build_openapi();
         for path in [
             "/",
+            "/console",
             "/dashboard",
+            "/login",
+            "/signup",
+            "/logout",
+            "/fixing",
+            "/api/fixing",
+            "/api/fixing/history",
+            "/api/live/feed",
             "/partials/preview",
-            "/perks",
             "/docs",
             "/receipts",
             "/api/receipts",
@@ -1790,6 +2972,799 @@ mod tests {
             assert!(spec["paths"][path].is_object(), "missing OpenAPI path {path}");
         }
         assert!(spec["components"]["schemas"]["Receipt"]["properties"]["status"].is_object());
+    }
+
+    struct TestServer {
+        base: String,
+        state: Arc<AppState>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn spawn_test_server() -> TestServer {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rackcite-http-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(AppState {
+            cfg: X402Config::from_env(),
+            http_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            store: ReceiptStore::new(dir.join("receipts.json")),
+            gateway_cfg: Arc::new(gateway::GatewayConfig::from_env()),
+            snapshot_store: gateway::SnapshotStore::new(dir.join("snapshot.json")),
+            accounts: accounts::AccountStore::new(dir.join("accounts.json")).unwrap(),
+            fixings: fixing::FixingStore::new(dir.join("fixing.json")),
+            quote_cache: live::QuoteCache::default(),
+            activity: live::ActivityLog::default(),
+            login_limiter: accounts::RateLimiter::default(),
+            signup_limiter: accounts::RateLimiter::default(),
+        });
+        let app = build_app(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        TestServer {
+            base: format!("http://{addr}"),
+            state,
+            dir,
+        }
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    fn url_encode_form(value: &str) -> String {
+        let mut out = String::new();
+        for b in value.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn set_cookie_value(resp: &reqwest::Response, name: &str) -> Option<String> {
+        for raw in resp.headers().get_all("set-cookie").iter() {
+            let line = raw.to_str().ok()?;
+            let first = line.split(';').next()?.trim();
+            if let Some((k, v)) = first.split_once('=') {
+                if k.trim() == name {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn extract_hidden_csrf(html: &str) -> String {
+        let needle = "name=\"_csrf\" value=\"";
+        let idx = html.find(needle).expect("csrf hidden input present") + needle.len();
+        let rest = &html[idx..];
+        let end = rest.find('"').expect("csrf value closed");
+        rest[..end].to_string()
+    }
+
+    fn extract_session_key(html: &str) -> String {
+        let idx = html.find("rc_live_").expect("full api key shown once");
+        let rest = &html[idx..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    }
+
+    async fn signup_and_session(
+        client: &reqwest::Client,
+        base: &str,
+        email: &str,
+        password: &str,
+    ) -> (String, String) {
+        let resp = client.get(format!("{base}/signup")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let csrf = set_cookie_value(&resp, accounts::CSRF_COOKIE).expect("anon csrf cookie");
+        let body = resp.text().await.unwrap();
+        assert_eq!(extract_hidden_csrf(&body), csrf);
+        let form = format!(
+            "_csrf={csrf}&email={}&password={}&next=%2Fdashboard",
+            url_encode_form(email),
+            url_encode_form(password)
+        );
+        let post = client
+            .post(format!("{base}/signup"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .body(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), 303);
+        let session = set_cookie_value(&post, accounts::SESSION_COOKIE).expect("session cookie");
+        (csrf, session)
+    }
+
+    async fn dashboard_csrf(
+        client: &reqwest::Client,
+        base: &str,
+        session: &str,
+    ) -> String {
+        let resp = client
+            .get(format!("{base}/dashboard"))
+            .header("cookie", format!("{}={session}", accounts::SESSION_COOKIE))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        extract_hidden_csrf(&body)
+    }
+
+    #[tokio::test]
+    async fn http_auth_csrf_session_rate_limit_and_logout_flow() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+
+        // Unauthenticated dashboard redirects to login with safe next.
+        let unauth = client.get(format!("{}/dashboard", srv.base)).send().await.unwrap();
+        assert_eq!(unauth.status(), 303);
+        assert_eq!(
+            unauth.headers().get("location").unwrap().to_str().unwrap(),
+            "/login?next=%2Fdashboard"
+        );
+
+        // Signup GET sets anon CSRF cookie; form token matches.
+        let get = client.get(format!("{}/signup", srv.base)).send().await.unwrap();
+        assert_eq!(get.status(), 200);
+        let csrf = set_cookie_value(&get, accounts::CSRF_COOKIE).expect("csrf cookie");
+        let signup_html = get.text().await.unwrap();
+        assert_eq!(extract_hidden_csrf(&signup_html), csrf);
+        assert!(signup_html.contains("Console"));
+        assert!(!signup_html.contains("href=\"/perks\""));
+
+        // Missing / bad CSRF -> 403.
+        let no_csrf = client
+            .post(format!("{}/signup", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .body("email=a%40example.com&password=correct-horse-battery")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), 403);
+        let bad_csrf = client
+            .post(format!("{}/signup", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .body("_csrf=deadbeef&email=a%40example.com&password=correct-horse-battery")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_csrf.status(), 403);
+
+        // Validation: bad email / short password -> 400.
+        let bad_email = client
+            .post(format!("{}/signup", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .body(format!("_csrf={csrf}&email=not-an-email&password=correct-horse-battery"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_email.status(), 400);
+        let short_pw = client
+            .post(format!("{}/signup", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .body(format!("_csrf={csrf}&email=short%40example.com&password=short"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(short_pw.status(), 400);
+
+        // Valid signup -> 303 /dashboard with HttpOnly SameSite=Lax cookie.
+        let form = format!(
+            "_csrf={csrf}&email={}&password={}&next=%2Fdashboard",
+            url_encode_form("User@Example.com"),
+            url_encode_form("correct-horse-battery-9")
+        );
+        let post = client
+            .post(format!("{}/signup", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .body(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), 303);
+        assert_eq!(
+            post.headers().get("location").unwrap().to_str().unwrap(),
+            "/dashboard"
+        );
+        let session_cookie_header = post
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .find(|v| v.starts_with("rackcite_session="))
+            .unwrap();
+        assert!(session_cookie_header.contains("HttpOnly"));
+        assert!(session_cookie_header.contains("SameSite=Lax"));
+        assert!(session_cookie_header.contains("Path=/"));
+        assert!(session_cookie_header.contains("Max-Age=604800"));
+        assert!(!session_cookie_header.contains("Secure"));
+        let session = set_cookie_value(&post, accounts::SESSION_COOKIE).unwrap();
+
+        // Duplicate signup -> generic 409.
+        let dup = client
+            .post(format!("{}/signup", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .body(format!(
+                "_csrf={csrf}&email=user%40example.com&password=correct-horse-battery-9"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), 409);
+        let dup_body = dup.text().await.unwrap();
+        assert!(dup_body.contains("could not create a new account"));
+
+        // Authenticated dashboard shows email, no password hash, and session CSRF token.
+        let dash = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", format!("{}={session}", accounts::SESSION_COOKIE))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dash.status(), 200);
+        let dash_html = dash.text().await.unwrap();
+        assert!(dash_html.contains("user@example.com"));
+        assert!(!dash_html.contains("$argon2"));
+        assert!(dash_html.contains("No mainnet receipts yet for this account"));
+        assert!(!dash_html.contains("href=\"/perks\""));
+        let session_csrf = extract_hidden_csrf(&dash_html);
+
+        // Logout without CSRF -> 403; with CSRF -> 303 and session invalidated.
+        let logout_bad = client
+            .post(format!("{}/logout", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={session}", accounts::SESSION_COOKIE))
+            .body("")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_bad.status(), 403);
+        let logout_ok = client
+            .post(format!("{}/logout", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={session}", accounts::SESSION_COOKIE))
+            .body(format!("_csrf={session_csrf}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_ok.status(), 303);
+        assert_eq!(
+            logout_ok.headers().get("location").unwrap().to_str().unwrap(),
+            "/"
+        );
+        let after_logout = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", format!("{}={session}", accounts::SESSION_COOKIE))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), 303);
+
+        // Login: wrong password and unknown email share the same generic message.
+        let login_get = client.get(format!("{}/login?next=https%3A%2F%2Fevil.test", srv.base)).send().await.unwrap();
+        assert_eq!(login_get.status(), 200);
+        let login_csrf = set_cookie_value(&login_get, accounts::CSRF_COOKIE).unwrap();
+        let login_html = login_get.text().await.unwrap();
+        assert!(login_html.contains("value=\"/dashboard\""), "unsafe next must be sanitized");
+        let login_attempt = |email: &str, password: &str| {
+            let client = client.clone();
+            let base = srv.base.clone();
+            let csrf = login_csrf.clone();
+            let body = format!(
+                "_csrf={csrf}&email={}&password={}&next=%2Fdashboard",
+                url_encode_form(email),
+                url_encode_form(password)
+            );
+            async move {
+                client
+                    .post(format!("{base}/login"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let wrong = login_attempt("user@example.com", "wrong-password-123").await;
+        assert_eq!(wrong.status(), 401);
+        let wrong_body = wrong.text().await.unwrap();
+        assert!(wrong_body.contains("Invalid email or password."));
+        let unknown = login_attempt("nobody@example.com", "wrong-password-123").await;
+        assert_eq!(unknown.status(), 401);
+        let unknown_body = unknown.text().await.unwrap();
+        assert!(unknown_body.contains("Invalid email or password."));
+        assert!(!unknown_body.contains("no such user"));
+        assert!(!unknown_body.contains("not found"));
+
+        // Rate limit: 10 failed logins per email+IP / 15 min -> 429 generic.
+        for _ in 0..10 {
+            let r = login_attempt("ratelimit@example.com", "wrong-password-123").await;
+            assert_eq!(r.status(), 401);
+        }
+        let limited = login_attempt("ratelimit@example.com", "wrong-password-123").await;
+        assert_eq!(limited.status(), 429);
+        assert_eq!(limited.headers().get("retry-after").unwrap().to_str().unwrap(), "60");
+        let limited_body = limited.text().await.unwrap();
+        assert!(limited_body.contains("Too many login attempts"));
+
+        // Correct login -> 303 /dashboard with a fresh session cookie.
+        let ok = login_attempt("user@example.com", "correct-horse-battery-9").await;
+        assert_eq!(ok.status(), 303);
+        let ok_cookie = set_cookie_value(&ok, accounts::SESSION_COOKIE).expect("login session");
+        let dash2 = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", format!("{}={ok_cookie}", accounts::SESSION_COOKIE))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dash2.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn http_api_key_watchlist_live_fixing_and_public_console_flow() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+        let email = "apikey@example.com";
+        let (_anon_csrf, session) =
+            signup_and_session(&client, &srv.base, email, "correct-horse-battery-9").await;
+        let csrf = dashboard_csrf(&client, &srv.base, &session).await;
+        let session_cookie = format!("{}={session}", accounts::SESSION_COOKIE);
+        let user = srv.state.accounts.find_user_by_email(email).await.unwrap();
+
+        // API key create: full key shown once, only prefix stored/listed afterwards.
+        let created = client
+            .post(format!("{}/dashboard/api-keys", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", session_cookie.clone())
+            .body(format!("_csrf={csrf}&name={}", url_encode_form("CI <key>")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 200);
+        let created_html = created.text().await.unwrap();
+        assert!(created_html.contains("shown ONCE"));
+        assert!(created_html.contains("CI &lt;key&gt;"));
+        let raw_key = extract_session_key(&created_html);
+        assert!(raw_key.starts_with("rc_live_"));
+        assert!(raw_key.len() > 24);
+        let dash_html = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", session_cookie.clone())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!dash_html.contains(&raw_key), "full key must only appear once");
+        assert!(dash_html.contains(&raw_key[..16]));
+
+        // Invalid presented API key -> 401 generic (only when header is presented).
+        let bad_key = client
+            .get(format!("{}/api/preview?gpu=H100&variant=SXM&hours=168", srv.base))
+            .header("x-api-key", "rc_live_bogus")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_key.status(), 401);
+        let bad_body: Value = bad_key.json().await.unwrap();
+        assert_eq!(bad_body["error"], "invalid_api_key");
+
+        // Valid API key ties unpaid quote challenge usage; x402 payment is never bypassed.
+        let challenge = client
+            .get(format!("{}/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand", srv.base))
+            .header("x-api-key", &raw_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), 402);
+        assert!(challenge.headers().get("payment-required").is_some());
+        let challenge_body: Value = challenge.json().await.unwrap();
+        assert_eq!(challenge_body["x402Version"], 2);
+        assert_eq!(challenge_body["accepts"][0]["network"], "eip155:143");
+        assert_eq!(challenge_body["accepts"][0]["amount"], "20000");
+        assert_eq!(srv.state.accounts.usage_for(&user.id).await.quote_challenge_count, 1);
+        let history = srv.state.accounts.quote_history_for(&user.id).await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].kind, "quote-challenge");
+
+        // Bearer API key also accepted on /api/quote (still 402 unpaid).
+        let bearer = client
+            .get(format!("{}/api/quote?gpu=H100", srv.base))
+            .header("authorization", format!("Bearer {raw_key}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bearer.status(), 402);
+        assert_eq!(srv.state.accounts.usage_for(&user.id).await.quote_challenge_count, 2);
+
+        // Lowercase/mixed-case Bearer scheme is accepted (HTTP auth schemes are case-insensitive).
+        for scheme in ["bearer", "BEARER"] {
+            let mixed = client
+                .get(format!("{}/api/quote?gpu=H100", srv.base))
+                .header("authorization", format!("{scheme} {raw_key}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(mixed.status(), 402, "scheme {scheme}");
+        }
+        assert_eq!(srv.state.accounts.usage_for(&user.id).await.quote_challenge_count, 4);
+
+        // Revoke requires confirm=yes, then the key is rejected with 401.
+        let keys = srv.state.accounts.list_api_keys(&user.id).await;
+        let key_id = keys[0].id.clone();
+        let revoke_no_confirm = client
+            .post(format!("{}/dashboard/api-keys/revoke", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", session_cookie.clone())
+            .body(format!("_csrf={csrf}&key_id={key_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_no_confirm.status(), 400);
+        let revoke_ok = client
+            .post(format!("{}/dashboard/api-keys/revoke", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", session_cookie.clone())
+            .body(format!("_csrf={csrf}&key_id={key_id}&confirm=yes"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_ok.status(), 303);
+        let revoked = client
+            .get(format!("{}/api/quote?gpu=H100", srv.base))
+            .header("x-api-key", &raw_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), 401);
+
+        // Watchlist CRUD validation and HTML escaping.
+        let add = |gpu: &str, variant: &str, target: &str| {
+            let client = client.clone();
+            let base = srv.base.clone();
+            let cookie = session_cookie.clone();
+            let csrf = csrf.clone();
+            let body = format!(
+                "_csrf={csrf}&gpu={}&variant={}&target_price={}",
+                url_encode_form(gpu),
+                url_encode_form(variant),
+                url_encode_form(target)
+            );
+            async move {
+                client
+                    .post(format!("{base}/dashboard/watchlist"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("cookie", cookie)
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(add("H100", "SXM", "2.50").await.status(), 303);
+        assert_eq!(add("H100", "SXM", "2.00").await.status(), 400);
+        assert_eq!(add("H100", "BADVAR", "2.00").await.status(), 400);
+        assert_eq!(add("H100", "SXM", "-1").await.status(), 400);
+        assert_eq!(add("NOPE", "SXM", "2.00").await.status(), 400);
+        let wl = srv.state.accounts.watchlist_for(&user.id).await;
+        assert_eq!(wl.len(), 1);
+        let item_id = wl[0].id.clone();
+        let dash_wl = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", session_cookie.clone())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(dash_wl.contains("H100"));
+        assert!(dash_wl.contains("SXM"));
+        assert!(dash_wl.contains("$2.50"));
+        let remove = client
+            .post(format!("{}/dashboard/watchlist/remove", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", session_cookie.clone())
+            .body(format!("_csrf={csrf}&item_id={item_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remove.status(), 303);
+        assert!(srv.state.accounts.watchlist_for(&user.id).await.is_empty());
+
+        // Public console works without login and keeps locked fields locked.
+        let console = client.get(format!("{}/console", srv.base)).send().await.unwrap();
+        assert_eq!(console.status(), 200);
+        let console_html = console.text().await.unwrap();
+        assert!(console_html.contains("Public preview console"));
+        assert!(console_html.contains("no login needed"));
+        assert!(console_html.contains("What stays locked"));
+        assert!(!console_html.contains("href=\"/perks\""));
+
+        let preview = client
+            .get(format!("{}/api/preview?gpu=H100&variant=SXM&hours=168", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), 200);
+        let preview_json: Value = preview.json().await.unwrap();
+        assert_eq!(preview_json["limited"], true);
+        assert_eq!(preview_json["redacted"], false);
+        assert!(preview_json["quotes"].as_array().unwrap().len() <= 1);
+        assert_no_locked_keys(&preview_json);
+        assert_eq!(preview_json["locked"], json!(PREVIEW_LOCKED));
+
+        // Record a real fixing from the cached comparison, then verify live feed/fixing APIs.
+        let rows = live::compute_fixing_rows(&srv.state.quote_cache).await;
+        assert!(!rows.is_empty(), "real curated/live rows should produce a fixing");
+        let recorded = srv
+            .state
+            .fixings
+            .record_if_due(rows, accounts::now_unix(), 3600)
+            .await
+            .unwrap();
+        assert!(recorded.is_some());
+        let feed = client
+            .get(format!("{}/api/live/feed", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(feed.status(), 200);
+        let feed_json: Value = feed.json().await.unwrap();
+        assert!(feed_json["generatedAt"].as_str().is_some());
+        let ticker = feed_json["ticker"].as_array().unwrap();
+        assert!(!ticker.is_empty());
+        for row in ticker {
+            assert!(row["gpu"].as_str().is_some());
+            assert!(row["variant"].as_str().is_some());
+            assert!(row["provider"].as_str().is_some());
+            assert!(row["pricePerHourUsd"].as_f64().unwrap() > 0.0);
+            assert!(row.get("deltaVsPrevFixingPct").is_some());
+        }
+        assert_eq!(feed_json["counters"]["catalogModels"], 39);
+        assert_eq!(feed_json["counters"]["catalogVariants"], 50);
+        assert!(feed_json["activity"].is_array());
+        assert_eq!(feed_json["fixing"]["chainValid"], true);
+        assert!(!feed_json["fixingSparkline"]["points"].as_array().unwrap().is_empty());
+        // Public activity never contains PII.
+        let activity_str = feed_json["activity"].to_string();
+        assert!(!activity_str.contains(email));
+        assert!(!activity_str.contains("127.0.0.1"));
+        // Each persisted fixing appears exactly once (no duplicate session event).
+        let fixing_events = feed_json["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "fixing")
+            .count();
+        assert_eq!(fixing_events, 1, "fixing activity must be published once");
+
+        let fixing = client.get(format!("{}/api/fixing", srv.base)).send().await.unwrap();
+        assert_eq!(fixing.status(), 200);
+        let fixing_json: Value = fixing.json().await.unwrap();
+        assert_eq!(fixing_json["chainValid"], true);
+        assert!(fixing_json["latest"].is_object());
+        assert!(fixing_json["historyBeginsAt"].as_str().is_some());
+        let history = client
+            .get(format!("{}/api/fixing/history?limit=1", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(history.status(), 200);
+        let history_json: Value = history.json().await.unwrap();
+        assert_eq!(history_json["fixings"].as_array().unwrap().len(), 1);
+        assert_eq!(history_json["chainValid"], true);
+        let fixing_page = client.get(format!("{}/fixing", srv.base)).send().await.unwrap();
+        assert_eq!(fixing_page.status(), 200);
+        let fixing_html = fixing_page.text().await.unwrap();
+        assert!(fixing_html.contains("hash chain verified"));
+        assert!(fixing_html.contains("History begins"));
+
+        // MCP tools list/call include fixing and live.
+        let list = client
+            .post(format!("{}/mcp", srv.base))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"rackcite_fixing"));
+        assert!(names.contains(&"rackcite_live"));
+        let call = client
+            .post(format!("{}/mcp", srv.base))
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rackcite_fixing","arguments":{"limit":1}}}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let text = call["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["chainValid"], true);
+
+        // OpenAPI/llms include the new surface and keep unpaid quote terms.
+        let openapi = client
+            .get(format!("{}/openapi.json", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        for path in ["/login", "/signup", "/dashboard", "/console", "/fixing", "/api/live/feed", "/api/fixing", "/api/fixing/history"] {
+            assert!(openapi["paths"][path].is_object(), "OpenAPI missing {path}");
+        }
+        assert!(openapi["components"]["securitySchemes"]["apiKey"].is_object());
+        let llms = client
+            .get(format!("{}/llms.txt", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for needle in ["/console", "/fixing", "/api/live/feed", "clients/typescript", "clients/python"] {
+            assert!(llms.contains(needle), "llms.txt missing {needle}");
+        }
+
+        // Fixing read failure is an explicit unavailable state across UI, live feed, and MCP.
+        std::fs::write(srv.state.fixings.path(), "{broken").unwrap();
+        let bad_page = client.get(format!("{}/fixing", srv.base)).send().await.unwrap();
+        assert_eq!(bad_page.status(), 500);
+        let bad_html = bad_page.text().await.unwrap();
+        assert!(bad_html.contains("Fixing history unavailable"));
+        assert!(bad_html.contains("fixing_unavailable"));
+        let bad_feed = client
+            .get(format!("{}/api/live/feed", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(bad_feed["fixingAvailable"], false);
+        assert!(bad_feed["fixingError"].as_str().is_some());
+        let bad_mcp = client
+            .post(format!("{}/mcp", srv.base))
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rackcite_fixing","arguments":{}}}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(bad_mcp["result"]["isError"], true);
+        let bad_text = bad_mcp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(bad_text.contains("fixing_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn session_rotation_and_logout_fail_closed_on_persist_failure() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+        let email = "rotate@example.com";
+        let password = "correct-horse-battery-9";
+        let (_anon, old_session) =
+            signup_and_session(&client, &srv.base, email, password).await;
+        let csrf = dashboard_csrf(&client, &srv.base, &old_session).await;
+        let cookie = format!("{}={old_session}", accounts::SESSION_COOKIE);
+        let body = format!(
+            "_csrf={csrf}&email={}&password={}&next=%2Fdashboard",
+            url_encode_form(email),
+            url_encode_form(password)
+        );
+
+        // Login rotation creates the replacement first. Let creation succeed and
+        // fail old-session deletion: must not report success, must keep old session.
+        srv.state.accounts.inject_persist_failure_after(1);
+        let failed_rotation = client
+            .post(format!("{}/login", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", cookie.clone())
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_rotation.status(), 500);
+        assert_eq!(
+            failed_rotation.headers().get_all("set-cookie").iter().count(),
+            0,
+            "failed rotation must not send a new session cookie"
+        );
+        let failed_html = failed_rotation.text().await.unwrap();
+        assert!(failed_html.contains("could not rotate"));
+        let still_dash = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", cookie.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(still_dash.status(), 200, "old session stays valid after failed rotation");
+
+        // Logout must fail closed when the session deletion cannot be persisted.
+        srv.state.accounts.inject_persist_failure_after(0);
+        let failed_logout = client
+            .post(format!("{}/logout", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", cookie.clone())
+            .body(format!("_csrf={csrf}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_logout.status(), 500);
+        assert_eq!(
+            failed_logout.headers().get_all("set-cookie").iter().count(),
+            0,
+            "failed logout must not clear the cookie as if revoked"
+        );
+        let after_failed_logout = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", cookie.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_failed_logout.status(), 200);
+
+        // Retry succeeds once persistence recovers.
+        let logout_ok = client
+            .post(format!("{}/logout", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", cookie.clone())
+            .body(format!("_csrf={csrf}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_ok.status(), 303);
     }
 
     #[tokio::test]

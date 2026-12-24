@@ -1,3 +1,5 @@
 target/
 data/receipts.json
 .env*
+data/accounts.json
+data/fixing.json
