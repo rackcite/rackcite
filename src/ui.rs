@@ -489,6 +489,7 @@ pub(crate) fn landing_page(
 
 <section class="section-block" aria-labelledby="evidence-title">
   <div class="section-heading"><div><span class="eyebrow">Research gateway evidence</span><h2 id="evidence-title">Refreshed provider snapshots</h2></div><a class="text-link" href="/perks">Gateway status</a></div>
+  <p class="muted">Context only — not ranked. A typical marketplace rate (Vast.ai) is not a bookable comparable on-demand quote, and a per-GPU node price (Lambda) is not a single-GPU rental; neither enters the ranking above until it carries a verbatim source passage with matching variant and billing mode. That is why a lower evidence number never silently beats the verdict.</p>
   {evidence_strip}
 </section>
 
