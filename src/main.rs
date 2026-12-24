@@ -2890,7 +2890,7 @@ fn build_openapi_base() -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuoteResponse" } } },
                         },
                         "400": { "description": "Invalid query parameters (invalid_parameters), malformed PAYMENT-SIGNATURE (invalid_payment_signature), unsupported_network, or payment_requirements_mismatch (wrong network/asset/amount/payTo); no verify/settle is attempted on mismatch", "content": error_content },
-                        "409": { "description": "payment_replay_detected: the same payment payload was already used (or is currently being settled) on this network; no second settlement is attempted. Body reports settlementAttempted and charged from the recorded state", "content": error_content },
+                        "409": { "description": "payment_replay_detected: the same payment payload was already recorded on this network; no second settlement is attempted. Body settlementAttempted/charged describe this rejected request; check /receipts for the earlier record", "content": error_content },
                         "402": {
                             "description": "x402 payment required (or payment failed verification/settlement; fails closed)",
                             "headers": { "PAYMENT-REQUIRED": { "description": "Base64-encoded payment requirements", "schema": { "type": "string" } } },
@@ -2997,7 +2997,7 @@ fn build_openapi_base() -> Value {
                 },
                 "QuoteResponse": {
                     "type": "object",
-                    "description": "Paid GET /api/quote 200 response body: the full sourced comparison plus the persisted settlement receipt. Field-for-field match with compare::compare_quotes() plus the inserted receipt key.",
+                    "description": "Paid GET /api/quote 200 response body: the full sourced comparison plus the settlement receipt returned with the response. The receipt is normally also written to /receipts, but delivery of paid data is not contingent on that write. Field-for-field match with compare::compare_quotes() plus the inserted receipt key.",
                     "properties": {
                         "gpu": { "type": "string", "example": "H100" },
                         "hours": { "type": "integer", "minimum": 1, "maximum": 8760, "example": 168 },

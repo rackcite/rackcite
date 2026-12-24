@@ -92,7 +92,7 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 | Default facilitators | Monad `https://x402-facilitator.molandak.org`; Base keyless `https://facilitator.payai.network` |
 
 1. Unpaid `GET /api/quote` returns HTTP `402` with a `PAYMENT-REQUIRED` header containing base64-encoded JSON (the body carries the same JSON). Each entry in `accepts` specifies `scheme: "exact"`, `network` (`eip155:143` first, `eip155:8453` second), `amount`, `asset`, `payTo`, `maxTimeoutSeconds: 300`, and `extra` (`{ "name": "USDC", "version": "2" }` on Monad; `{ "name": "USD Coin", "version": "2" }` on Base).
-2. The client pays and retries with `PAYMENT-SIGNATURE: <base64(paymentPayload)>` (legacy `X-PAYMENT` is accepted as a fallback).
+2. The client pays and retries with `PAYMENT-SIGNATURE: <base64(paymentPayload)>`.
 3. The server posts `{ x402Version: 2, paymentPayload, paymentRequirements }` to the facilitator's `/verify` and `/settle` endpoints.
 4. On successful settlement, RackCite stores a receipt (`id`, `txHash`, `payer`, `amount`, `network`, `asset`, `resource`, `settledAt`), returns the comparison plus receipt, and sets `PAYMENT-RESPONSE` to base64-encoded settlement JSON.
 5. On any facilitator failure or verification failure, the server fails closed with HTTP `402` and no paid quote data.
