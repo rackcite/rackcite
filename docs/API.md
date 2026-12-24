@@ -225,8 +225,8 @@ Snapshots are recorded on startup and every `FIXING_INTERVAL_SECS` (default 3600
 
 ## SDK clients and MCP
 
-- `clients/typescript`: typed dependency-free client (`catalog`, `preview`, `replay`, `fixing`, `fixingHistory`, `liveFeed`, `quoteChallenge`, `mcp`). `quoteChallenge()` returns the parsed HTTP 402 x402 challenge; payment is done with an x402 client of your choice, then retry `GET /api/quote` with `PAYMENT-SIGNATURE`.
-- `clients/python`: stdlib-only (`urllib.request`) client with the same methods and unit tests (`python3 -m unittest`).
+- `clients/typescript` (`npm install rackcite`): typed dependency-free client (`catalog`, `preview`, `replay`, `fixing`, `fixingHistory`, `liveFeed`, `quoteChallenge`, `mcp`). `quoteChallenge()` returns the parsed HTTP 402 x402 challenge; payment is done with an x402 client of your choice, then retry `GET /api/quote` with `PAYMENT-SIGNATURE`.
+- `clients/python` (`pip install rackcite`): stdlib-only (`urllib.request`) client with the same methods and unit tests (`python3 -m unittest`).
 - `POST /mcp`: JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call`; tools: `gpu_catalog`, `preview_verdict`, `replay_example`, `quote_challenge`, `rackcite_fixing`, `rackcite_live`.
 
 ## Comparable-only ranking
@@ -321,18 +321,34 @@ events contain no email or PII and are only sent when the placeholder is set.
 ## Accuracy honesty
 
 `GET /api/accuracy` reports a deterministic string-parser baseline over
-8 human-labelled lines (`isModelAccuracy: false`). Fortytwo/Z.ai model
+8 human-labelled lines (`isModelAccuracy: false`). Fortytwo and Z.ai model
 accuracy is `null` with `status: "pending-approval"` until keys exist and
-real model outputs are scored. Model numbers are never fabricated, and
-inference passes are not wired into quote pricing.
+real model outputs are scored. An OpenAI-compatible inference provider
+(`INFERENCE_API_KEY`, default base `https://api.hub.sybil.com/v1`, default
+model `deepseek-ai/DeepSeek-V4.1-Flash-1214`, used independently for both
+passes) is env-gated; its `model.inference.modelAccuracy` also stays `null`
+until `scripts/measure-inference.py` scores outputs into
+`data/model-accuracy.json` (embedded at compile time). Model numbers are
+never fabricated, and inference passes are not wired into quote pricing.
+
+## Inference passes
+
+`GET /status` reports `inference.passes` for the independent extractor and
+exception-transcriber passes: Fortytwo (`FORTYTWO_API_KEY`), Z.ai
+(`ZAI_API_KEY`), and the OpenAI-compatible inference provider
+(`INFERENCE_API_KEY`, `INFERENCE_BASE_URL`, `INFERENCE_MODEL`,
+`INFERENCE_PROVIDER`). A missing key yields `pending-approval` with zero
+network calls; status exposes variable names and defaults only, never key
+values.
 
 ## Perks status honesty
 
 `GET /status` reports environment-presence labels only:
 `configured`, `public-fallback` (QuickNode/Alchemy public Monad RPC),
-`pending-approval` (Fortytwo, Z.ai, Chainstack), `pending-key` (PostHog
-analytics), and research-gateway `configured` with refresh interval and
-latest evidence attempts. No perk credit or approval is claimed active.
+`pending-approval` (Fortytwo, Z.ai, inference provider, Chainstack),
+`pending-key` (PostHog analytics), and research-gateway `configured` with
+refresh interval and latest evidence attempts. No perk credit or approval is
+claimed active.
 
 ## Error codes
 

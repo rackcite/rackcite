@@ -146,6 +146,8 @@ export interface LiveFeedResponse {
     entryCount: number;
     chainValid: boolean;
   } | null;
+  fixingAvailable: boolean;
+  fixingError: string | null;
   fixingSparkline: {
     gpu: string;
     variant: string;

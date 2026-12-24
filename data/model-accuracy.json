@@ -1,0 +1,33 @@
+{
+  "status": "measured",
+  "provider": "openrouter",
+  "model": "nvidia/nemotron-3.5-lightning:free",
+  "measuredAtUtc": "2026-12-24T18:16:13Z",
+  "dataset": "rackcite-h100-curated-pricing-lines-v1",
+  "caseCount": 8,
+  "metrics": {
+    "caseCount": 8,
+    "perField": {
+      "provider": 0.875,
+      "gpu": 0.875,
+      "variant": 0.875,
+      "pricePerHourUsd": 0.875,
+      "unit": 0.875,
+      "billing": 0.875,
+      "sourceSpan": 0.875
+    },
+    "overallFieldAccuracy": 0.875,
+    "caseExactMatchRate": 0.875,
+    "exceptions": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    }
+  },
+  "usage": {
+    "promptTokens": 2344,
+    "completionTokens": 20109,
+    "calls": 16
+  },
+  "note": "Measured offline with the shipped extractor/exception prompts over the 8-case labeled set; one extractor call returned no content and scored as a miss. This measures the named provider/model only; the env-gated default provider (Sybil DeepSeek) is unmeasured until scripts/measure-inference.py is run against it."
+}

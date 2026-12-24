@@ -1,17 +1,52 @@
 {
-  "name": "rackcite-client",
+  "name": "rackcite",
   "version": "0.1.0",
-  "private": true,
   "description": "Typed TypeScript client for the RackCite GPU rental quote API (catalog, preview, fixing, live feed, x402 quote challenge).",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "keywords": [
+    "rackcite",
+    "gpu",
+    "pricing",
+    "quotes",
+    "h100",
+    "x402",
+    "mcp"
+  ],
+  "homepage": "https://rackcite.sieralabs.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rackcite/rackcite.git",
+    "directory": "clients/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/rackcite/rackcite/issues"
+  },
+  "license": "MIT",
+  "author": "RackCite",
   "engines": {
     "node": ">=18"
   },
-  "license": "MIT"
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

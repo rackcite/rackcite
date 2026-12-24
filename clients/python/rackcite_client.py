@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 DEFAULT_BASE_URL = "https://rackcite.sieralabs.com"
+__version__ = "0.1.0"
 
 
 class RackCiteError(Exception):
@@ -28,6 +29,38 @@ class RackCiteError(Exception):
         super().__init__(message)
         self.status = status
         self.body = body
+
+
+def _origin(url: str):
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return (scheme, host, port)
+
+
+class _OriginAwareRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip credentials on cross-origin redirects and block HTTPS downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
+        old_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        new_scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+        if old_scheme == "https" and new_scheme == "http":
+            raise urllib.error.HTTPError(
+                newurl, code, "refusing redirect from HTTPS to HTTP", headers, fp
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if _origin(req.full_url) != _origin(newurl):
+            for header_store in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(header_store):
+                    if key.lower() in ("x-api-key", "authorization"):
+                        header_store.pop(key, None)
+        return new_req
 
 
 class RackCiteClient:
@@ -41,10 +74,15 @@ class RackCiteClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
-        self._opener = opener or urllib.request.urlopen
+        if opener is not None:
+            self._opener = opener
+        else:
+            self._opener = urllib.request.build_opener(
+                _OriginAwareRedirectHandler()
+            ).open
 
     def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        headers = {"Accept": "application/json", "User-Agent": "rackcite-python-client/0.1"}
+        headers = {"Accept": "application/json", "User-Agent": "rackcite-python-client/0.1.0"}
         if self.api_key:
             headers["X-API-Key"] = self.api_key
         if extra:

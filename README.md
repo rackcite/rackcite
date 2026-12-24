@@ -220,7 +220,13 @@ Returns `{generatedAt, pollIntervalSecs, ticker[], counters{catalogModels, catal
 ## SDK clients and MCP
 
 - **TypeScript:** [`clients/typescript`](clients/typescript) — typed, dependency-free client (`catalog`, `preview`, `replay`, `fixing`, `fixingHistory`, `liveFeed`, `quoteChallenge`, `mcp`). `quoteChallenge()` parses the unpaid HTTP 402 challenge; payment is performed with an x402 client of your choice. Typechecked/built with `tsc`.
+  ```bash
+  npm install rackcite
+  ```
 - **Python:** [`clients/python`](clients/python) — stdlib-only (`urllib.request`) client with the same methods plus unit tests (`python3 -m unittest`).
+  ```bash
+  pip install rackcite
+  ```
 - **MCP (`POST /mcp`):** JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call` with `gpu_catalog`, `preview_verdict`, `replay_example`, `quote_challenge`, `rackcite_fixing`, and `rackcite_live`. `GET /mcp` returns endpoint info (or `405` for `Accept: text/event-stream`).
 
 ## curl examples
@@ -285,8 +291,11 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `CHAINSTACK_RPC_URL` | unset | No | Chainstack RPC endpoint (pending-approval perk) |
 | `FORTYTWO_API_KEY` | unset | No | Fortytwo API key for pass 1 (structured pricing extractor); independent of `ZAI_API_KEY` |
 | `ZAI_API_KEY` | unset | No | Z.ai API key for pass 2 (verbatim exception/caveat transcriber); independent of `FORTYTWO_API_KEY` |
-
 | `FORTYTWO_MODEL` | `meta-llama/Llama-3.1-8B-Instruct` | No | Fortytwo model ID override |
+| `INFERENCE_API_KEY` | unset | No | OpenAI-compatible inference provider key; runs both passes independently (no key → `pending-approval`, no network) |
+| `INFERENCE_BASE_URL` | `https://api.hub.sybil.com/v1` | No | Inference provider base URL |
+| `INFERENCE_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | No | Inference provider model ID |
+| `INFERENCE_PROVIDER` | `sybil` | No | Inference provider label reported in status/results |
 | `POSTHOG_API_KEY` | unset (analytics no-op, `pending-key`) | No | PostHog server-side analytics key placeholder; current deployment has no PostHog key, so no analytics events are sent |
 | `POSTHOG_HOST` | `https://us.i.posthog.com` | No | PostHog host override |
 | `RESEARCH_GATEWAY_URL` / `RESEARCH_GATEWAY_KEY` / `RESEARCH_GATEWAY_KEY_FILE` | see Snapshot refresh | No | Research-gateway snapshot refresh |
@@ -360,7 +369,9 @@ curl -s http://localhost:4020/status
 1. **Pass 1 — Fortytwo extractor (`FORTYTWO_API_KEY`, model `FORTYTWO_MODEL` default `meta-llama/Llama-3.1-8B-Instruct`):** returns JSON `{provider, gpu, variant, pricePerHourUsd, unit, billing, sourceSpan}`. Validated strictly: `sourceSpan` must be an exact substring of the input text, `pricePerHourUsd` finite and `> 0`, and `unit`/`billing` non-empty. Invalid output is reported as `error`, never silently repaired.
 2. **Pass 2 — Z.ai exception transcriber (`ZAI_API_KEY`, model `glm-4.6`):** its prompt receives only the original source text and returns `{exceptions: [...]}`. Every exception must be an exact substring of the source text, otherwise the pass reports `error`.
 
-Each pass reports its own status: `pending-approval` (key unset; no network call), `configured` (key present, not called), or `ok`/`error` after a call. A failure in one pass never blocks or substitutes for the other. Per-pass calls use an 8-second timeout and fail soft.
+Both passes can also run through an OpenAI-compatible inference provider, independently of each other and with the same prompts (`INFERENCE_API_KEY`, `INFERENCE_BASE_URL` default `https://api.hub.sybil.com/v1`, `INFERENCE_MODEL` default `deepseek-ai/DeepSeek-V4.1-Flash-1214`, `INFERENCE_PROVIDER` default `sybil`). `run_inference` returns `fortytwo`, `zai`, and `inference: {provider, model, extractor, exceptionTranscriber}`. Without `INFERENCE_API_KEY` both inference passes report `pending-approval` and make zero network calls.
+
+Each pass reports its own status: `pending-approval` (key unset; no network call), `configured` (key present, not called), or `ok`/`error` after a call. A failure in one pass never blocks or substitutes for the other. Fortytwo/Z.ai calls use an 8-second timeout; the inference provider uses a 30-second timeout, and all passes fail soft.
 
 ## Accuracy
 
@@ -372,7 +383,7 @@ Each pass reports its own status: `pending-approval` (key unset; no network call
   - Overall field accuracy: **1.0**; case exact-match rate: **1.0**.
   - Exception set-overlap precision / recall / F1: **1.0 / 1.0 / 1.0** (micro-averaged over verbatim strings).
   - Because these lines follow a fixed template, 1.0 baseline scores only show the parser matches the transcription format — they say nothing about Fortytwo or Z.ai accuracy.
-- **Model accuracy:** **not yet measured** pending perk approval. For Fortytwo and Z.ai, `model` reports `status` (`pending-approval` without a key, `configured` with one), `modelAccuracy: null`, and `reason: "no API key yet; model accuracy not measured"` when the key is absent. Model numbers are never fabricated. Once keys exist, model outputs are scored with the same `score_predictions` function (merge pass 1 `output` with pass 2's `exceptions` per case).
+- **Model accuracy:** **not yet measured** pending approval/measurement. For Fortytwo and Z.ai, `model` reports `status` (`pending-approval` without a key, `configured` with one), `modelAccuracy: null`, and `reason: "no API key yet; model accuracy not measured"` when the key is absent. The env-gated OpenAI-compatible inference provider has its own `model.inference` entry backed by the embedded `data/model-accuracy.json`: `modelAccuracy` stays `null` with an honest reason while that file says `not-measured`, and exposes the full metrics object (plus `measuredAtUtc`/`model`/`provider`) only after `scripts/measure-inference.py` scores real outputs into it (requiring `INFERENCE_API_KEY`; `--dry-run` prints the plan without network). Model numbers are never fabricated. Once keys exist, model outputs are scored with the same `score_predictions` function (merge pass 1 `output` with pass 2's `exceptions` per case).
 
 To re-measure the baseline metrics locally (no network or keys required):
 
@@ -381,6 +392,10 @@ cargo test inference
 # or run the server and query GET /api/accuracy
 curl -s http://localhost:4020/api/accuracy
 ```
+
+## Store backup and restore
+
+Back up the file-backed JSON stores (`accounts.json`, `fixing.json`, `snapshot.json`) with `scripts/backup-store.sh` and restore them with `scripts/restore-store.sh`. See [docs/STORE-BACKUP.md](docs/STORE-BACKUP.md) for backup/restore commands, systemd timer units, restore-drill steps, and retention.
 
 ## Running locally and with Docker
 

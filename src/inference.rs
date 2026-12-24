@@ -1,14 +1,20 @@
-//! Two independent, env-gated inference passes over a pricing source text:
-//! - Pass 1 (Fortytwo extractor): extracts `{provider, gpu, variant, pricePerHourUsd, unit, billing, sourceSpan}`.
-//! - Pass 2 (Z.ai exception transcriber): transcribes `{exceptions: [...]}` verbatim caveats.
+//! Inference passes over a pricing source text:
+//! - Pass 1 (extractor): extracts `{provider, gpu, variant, pricePerHourUsd, unit, billing, sourceSpan}`.
+//! - Pass 2 (exception transcriber): transcribes `{exceptions: [...]}` verbatim caveats.
+//!
+//! Two provider setups are supported, both running the same independent passes:
+//! - Fortytwo (pass 1) and Z.ai (pass 2), each with its own key.
+//! - An OpenAI-compatible provider used for BOTH passes independently
+//!   (`INFERENCE_API_KEY`, `INFERENCE_BASE_URL`, `INFERENCE_MODEL`, `INFERENCE_PROVIDER`).
 //!
 //! Neither pass is a fallback for the other, and pass 2 never sees pass 1 output
 //! (its request is built solely from `source_text`). Each pass fails soft into
 //! its own `error` status; a missing key yields `pending-approval` with no network call.
 //!
 //! `accuracy_report` scores a deterministic string-parsing baseline against human
-//! labels. That baseline is NOT Fortytwo/Z.ai model accuracy; model metrics stay
-//! `null` until real model outputs are scored with `score_predictions`.
+//! labels. That baseline is NOT model accuracy; model metrics stay `null` until
+//! real model outputs are scored with `score_predictions` and recorded in
+//! `data/model-accuracy.json`.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -21,8 +27,14 @@ const FORTYTWO_URL: &str = "https://api.fortytwo.network/v1/chat/completions";
 const ZAI_URL: &str = "https://api.z.ai/api/paas/v4/chat/completions";
 const ZAI_MODEL: &str = "glm-4.6";
 const DEFAULT_FORTYTWO_MODEL: &str = "meta-llama/Llama-3.1-8B-Instruct";
+const DEFAULT_INFERENCE_BASE_URL: &str = "https://api.hub.sybil.com/v1";
+const DEFAULT_INFERENCE_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+const DEFAULT_INFERENCE_PROVIDER: &str = "sybil";
+const PASS_TIMEOUT_SECS: u64 = 8;
+const INFERENCE_TIMEOUT_SECS: u64 = 30;
 
 const LABELS_JSON: &str = include_str!("../data/labels.json");
+const MODEL_ACCURACY_JSON: &str = include_str!("../data/model-accuracy.json");
 const PRICE_TOLERANCE: f64 = 0.005;
 const EXTRACTOR_FIELDS: [&str; 7] = [
     "provider",
@@ -34,9 +46,9 @@ const EXTRACTOR_FIELDS: [&str; 7] = [
     "sourceSpan",
 ];
 
-const FORTYTWO_SYSTEM_PROMPT: &str = "Extract a single H100 GPU pricing record from the user's pricing text. Reply with JSON only, no prose: {\"provider\": string, \"gpu\": string, \"variant\": string, \"pricePerHourUsd\": number, \"unit\": string, \"billing\": string, \"sourceSpan\": string}. sourceSpan must be an exact verbatim substring of the source text containing the price. Never invent values.";
+const FORTYTWO_SYSTEM_PROMPT: &str = "Extract a single GPU pricing record from the user pricing text. Reply with JSON only, no prose: {\"provider\": string, \"gpu\": string, \"variant\": string, \"pricePerHourUsd\": number, \"unit\": string, \"billing\": string, \"sourceSpan\": string}. Rules: provider is every word before the GPU name exactly as written (for example a two-word provider stays two words). variant is the word right after the GPU name. billing is the word(s) between variant and the price. unit is the exact unit phrase after the price including the word per (for example per GPU-hour). sourceSpan is exactly the dollar price plus the unit phrase and nothing else (for example $4.39 per GPU-hour), an exact verbatim substring. Never invent values.";
 
-const ZAI_SYSTEM_PROMPT: &str = "List the verbatim caveat or exception phrases in the user's pricing text. Reply with JSON only, no prose: {\"exceptions\": [string]}. Every array item must be an exact verbatim substring of the user's text. If there are no caveats or exceptions, return an empty array.";
+const ZAI_SYSTEM_PROMPT: &str = "List the caveat or exception phrases in the user pricing text. Reply with JSON only, no prose: {\"exceptions\": [string]}. Caveats appear after a semicolon, separated by commas: return each comma-separated phrase trimmed, exactly as written, one array item per phrase. If there is no semicolon caveat section, return an empty array.";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,15 +100,49 @@ fn fortytwo_model() -> String {
     non_empty_env("FORTYTWO_MODEL").unwrap_or_else(|| DEFAULT_FORTYTWO_MODEL.to_string())
 }
 
-/// Public `/status` fragment describing the two independent passes.
+#[derive(Debug, Clone)]
+pub struct InferenceConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+impl InferenceConfig {
+    fn from_env() -> Self {
+        Self {
+            provider: non_empty_env("INFERENCE_PROVIDER")
+                .unwrap_or_else(|| DEFAULT_INFERENCE_PROVIDER.to_string()),
+            base_url: non_empty_env("INFERENCE_BASE_URL")
+                .unwrap_or_else(|| DEFAULT_INFERENCE_BASE_URL.to_string()),
+            model: non_empty_env("INFERENCE_MODEL")
+                .unwrap_or_else(|| DEFAULT_INFERENCE_MODEL.to_string()),
+        }
+    }
+
+    fn chat_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+}
+
+/// Public `/status` fragment describing the independent passes.
 pub fn status_json() -> Value {
-    status_json_with_keys(
+    status_json_with_keys_and_inference(
         non_empty_env("FORTYTWO_API_KEY").as_deref(),
         non_empty_env("ZAI_API_KEY").as_deref(),
+        non_empty_env("INFERENCE_API_KEY").as_deref(),
     )
 }
 
+#[allow(dead_code)]
 pub fn status_json_with_keys(fortytwo_key: Option<&str>, zai_key: Option<&str>) -> Value {
+    status_json_with_keys_and_inference(fortytwo_key, zai_key, None)
+}
+
+pub fn status_json_with_keys_and_inference(
+    fortytwo_key: Option<&str>,
+    zai_key: Option<&str>,
+    inference_key: Option<&str>,
+) -> Value {
     json!({
         "mode": "two-independent-passes",
         "fallback": false,
@@ -113,6 +159,14 @@ pub fn status_json_with_keys(fortytwo_key: Option<&str>, zai_key: Option<&str>) 
                 "env": "ZAI_API_KEY",
                 "model": ZAI_MODEL,
                 "status": status_for_key(zai_key),
+            },
+            "inference": {
+                "role": "extractor+exception-transcriber",
+                "env": "INFERENCE_API_KEY",
+                "baseUrlEnv": "INFERENCE_BASE_URL",
+                "modelEnv": "INFERENCE_MODEL",
+                "defaultModel": DEFAULT_INFERENCE_MODEL,
+                "status": status_for_key(inference_key),
             },
         },
         "accuracyEndpoint": "/api/accuracy",
@@ -158,9 +212,14 @@ fn extract_content(body: &Value) -> Option<&str> {
     }
 }
 
-async fn post_chat(url: &str, api_key: &str, request: &Value) -> Result<Value, String> {
+async fn post_chat(
+    url: &str,
+    api_key: &str,
+    request: &Value,
+    timeout_secs: u64,
+) -> Result<Value, String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(3))
         .build()
         .map_err(|_| "failed to build HTTP client".to_string())?;
@@ -270,7 +329,17 @@ async fn fetch_fortytwo_extraction(
     request: &Value,
     source_text: &str,
 ) -> Result<Value, String> {
-    let body = post_chat(FORTYTWO_URL, key, request).await?;
+    fetch_extraction(FORTYTWO_URL, key, request, source_text, PASS_TIMEOUT_SECS).await
+}
+
+async fn fetch_extraction(
+    url: &str,
+    key: &str,
+    request: &Value,
+    source_text: &str,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    let body = post_chat(url, key, request, timeout_secs).await?;
     let content =
         extract_content(&body).ok_or_else(|| "extractor response missing content".to_string())?;
     let value: Value = serde_json::from_str(content)
@@ -314,7 +383,17 @@ async fn fetch_zai_exceptions(
     request: &Value,
     source_text: &str,
 ) -> Result<Vec<String>, String> {
-    let body = post_chat(ZAI_URL, key, request).await?;
+    fetch_exceptions(ZAI_URL, key, request, source_text, PASS_TIMEOUT_SECS).await
+}
+
+async fn fetch_exceptions(
+    url: &str,
+    key: &str,
+    request: &Value,
+    source_text: &str,
+    timeout_secs: u64,
+) -> Result<Vec<String>, String> {
+    let body = post_chat(url, key, request, timeout_secs).await?;
     let content = extract_content(&body)
         .ok_or_else(|| "exception transcriber response missing content".to_string())?;
     let value: Value = serde_json::from_str(content)
@@ -322,32 +401,152 @@ async fn fetch_zai_exceptions(
     validate_exceptions(&value, source_text)
 }
 
+async fn run_inference_extractor_pass(
+    source_text: &str,
+    api_key: Option<String>,
+    config: &InferenceConfig,
+) -> Value {
+    let Some(key) = api_key else {
+        return json!({
+            "provider": config.provider,
+            "role": "extractor",
+            "status": "pending-approval",
+            "output": null,
+            "error": null,
+        });
+    };
+    let request = chat_request_body(&config.model, FORTYTWO_SYSTEM_PROMPT, source_text);
+    let result = fetch_extraction(
+        &config.chat_url(),
+        &key,
+        &request,
+        source_text,
+        INFERENCE_TIMEOUT_SECS,
+    )
+    .await;
+    match result {
+        Ok(value) => json!({
+            "provider": config.provider,
+            "role": "extractor",
+            "status": "ok",
+            "output": value,
+            "error": null,
+        }),
+        Err(message) => json!({
+            "provider": config.provider,
+            "role": "extractor",
+            "status": "error",
+            "output": null,
+            "error": message,
+        }),
+    }
+}
+
+async fn run_inference_exception_pass(
+    source_text: &str,
+    api_key: Option<String>,
+    config: &InferenceConfig,
+) -> Value {
+    let Some(key) = api_key else {
+        return json!({
+            "provider": config.provider,
+            "role": "exception-transcriber",
+            "status": "pending-approval",
+            "output": null,
+            "error": null,
+        });
+    };
+    // Pass 2 request is built solely from the original source text.
+    let request = chat_request_body(&config.model, ZAI_SYSTEM_PROMPT, source_text);
+    let result = fetch_exceptions(
+        &config.chat_url(),
+        &key,
+        &request,
+        source_text,
+        INFERENCE_TIMEOUT_SECS,
+    )
+    .await;
+    match result {
+        Ok(exceptions) => json!({
+            "provider": config.provider,
+            "role": "exception-transcriber",
+            "status": "ok",
+            "output": { "exceptions": exceptions },
+            "error": null,
+        }),
+        Err(message) => json!({
+            "provider": config.provider,
+            "role": "exception-transcriber",
+            "status": "error",
+            "output": null,
+            "error": message,
+        }),
+    }
+}
+
 /// Runs both passes independently and concurrently and returns them side by side.
-/// With no keys, both passes report `pending-approval` and no network call is made.
+/// With no keys, every pass reports `pending-approval` and no network call is made.
 /// Public programmatic entry point; not yet wired to an HTTP route.
 #[allow(dead_code)]
 pub async fn run_inference(source_text: &str) -> Value {
-    run_inference_with_keys(
+    run_inference_with_inference_key(
         source_text,
         non_empty_env("FORTYTWO_API_KEY"),
         non_empty_env("ZAI_API_KEY"),
+        non_empty_env("INFERENCE_API_KEY"),
     )
     .await
 }
 
 /// Status-injection seam so tests never read or mutate process environment keys.
+#[allow(dead_code)]
 pub async fn run_inference_with_keys(
     source_text: &str,
     fortytwo_key: Option<String>,
     zai_key: Option<String>,
 ) -> Value {
-    let (fortytwo, zai) = tokio::join!(
+    run_inference_with_inference_key(source_text, fortytwo_key, zai_key, None).await
+}
+
+/// Injection seam including the OpenAI-compatible inference provider key.
+pub async fn run_inference_with_inference_key(
+    source_text: &str,
+    fortytwo_key: Option<String>,
+    zai_key: Option<String>,
+    inference_key: Option<String>,
+) -> Value {
+    let config = InferenceConfig::from_env();
+    run_inference_with_config(source_text, fortytwo_key, zai_key, inference_key, &config).await
+}
+
+/// Injection seam for the inference provider config (provider, base URL, model).
+pub async fn run_inference_with_config(
+    source_text: &str,
+    fortytwo_key: Option<String>,
+    zai_key: Option<String>,
+    inference_key: Option<String>,
+    config: &InferenceConfig,
+) -> Value {
+    let (fortytwo, zai, (extractor, exception_transcriber)) = tokio::join!(
         run_fortytwo_pass(source_text, fortytwo_key),
         run_zai_pass(source_text, zai_key),
+        async {
+            let (extractor, exception_transcriber) = tokio::join!(
+                run_inference_extractor_pass(source_text, inference_key.clone(), config),
+                run_inference_exception_pass(source_text, inference_key, config),
+            );
+            (extractor, exception_transcriber)
+        },
     );
     json!({
         "fortytwo": fortytwo,
         "zai": zai,
+        "inference": {
+            "provider": config.provider,
+            "model": config.model,
+            "extractor": extractor,
+            "exceptionTranscriber": exception_transcriber,
+        },
     })
 }
 
@@ -521,6 +720,77 @@ fn load_labels() -> LabelDataset {
     serde_json::from_str(LABELS_JSON).expect("embedded data/labels.json must parse")
 }
 
+/// Parses embedded model-accuracy measurements (pure seam, no I/O).
+/// Only a `"measured"` file with a numeric `metrics.overallFieldAccuracy` and
+/// non-empty model/provider/measuredAtUtc/dataset plus caseCount exposes
+/// `modelAccuracy` as the full metrics object; anything else stays `null`
+/// with an honest reason.
+pub fn parse_model_accuracy(raw: &str) -> Value {
+    let not_measured = |reason: &str, doc: Option<&Value>| {
+        json!({
+            "status": "not-measured",
+            "modelAccuracy": Value::Null,
+            "measuredAtUtc": Value::Null,
+            "model": Value::Null,
+            "provider": Value::Null,
+            "dataset": doc.and_then(|d| d.get("dataset")).cloned().unwrap_or(Value::Null),
+            "caseCount": doc.and_then(|d| d.get("caseCount")).cloned().unwrap_or(json!(0)),
+            "reason": reason,
+        })
+    };
+
+    let doc: Value = match serde_json::from_str(raw) {
+        Ok(value) => value,
+        Err(_) => {
+            return not_measured(
+                "embedded model-accuracy.json is invalid JSON; model accuracy not measured",
+                None,
+            )
+        }
+    };
+
+    let non_empty = |field: &str| {
+        doc.get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let measured = doc.get("status").and_then(Value::as_str) == Some("measured");
+    let metrics = doc.get("metrics").filter(|m| m.is_object());
+    let overall = metrics
+        .and_then(|m| m.get("overallFieldAccuracy"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let case_count = doc.get("caseCount").and_then(Value::as_u64);
+    let model = non_empty("model");
+    let provider = non_empty("provider");
+    let measured_at = non_empty("measuredAtUtc");
+    let dataset = non_empty("dataset");
+
+    match (measured, metrics, overall, case_count, model, provider, measured_at, dataset) {
+        (true, Some(metrics), Some(_), Some(case_count), Some(model), Some(provider), Some(measured_at), Some(dataset)) => {
+            json!({
+                "status": "measured",
+                "modelAccuracy": metrics.clone(),
+                "measuredAtUtc": measured_at,
+                "model": model,
+                "provider": provider,
+                "dataset": dataset,
+                "caseCount": case_count,
+                "reason": Value::Null,
+            })
+        }
+        _ if !measured => not_measured(
+            "inference provider accuracy not measured yet (data/model-accuracy.json status is not-measured)",
+            Some(&doc),
+        ),
+        _ => not_measured(
+            "data/model-accuracy.json is missing required measured fields; model accuracy not measured",
+            Some(&doc),
+        ),
+    }
+}
+
 pub fn accuracy_report() -> Value {
     accuracy_report_with_keys(
         non_empty_env("FORTYTWO_API_KEY").as_deref(),
@@ -566,6 +836,7 @@ pub fn accuracy_report_with_keys(
         "model": {
             "fortytwo": model_entry(fortytwo_key),
             "zai": model_entry(zai_key),
+            "inference": parse_model_accuracy(MODEL_ACCURACY_JSON),
         },
     })
 }
@@ -655,11 +926,68 @@ mod tests {
                 "no API key yet; model accuracy not measured"
             );
         }
+        let inference = &report["model"]["inference"];
+        assert!(inference["status"] == "not-measured" || inference["status"] == "measured");
+        if inference["status"] == "measured" { assert!(inference["modelAccuracy"]["overallFieldAccuracy"].is_number()); }
+        if inference["status"] == "not-measured" { assert!(inference["modelAccuracy"].is_null()); }
 
         let configured = accuracy_report_with_keys(Some("key-present"), None);
         assert_eq!(configured["model"]["fortytwo"]["status"], "configured");
         assert!(configured["model"]["fortytwo"]["modelAccuracy"].is_null());
         assert_eq!(configured["model"]["zai"]["status"], "pending-approval");
+    }
+
+    #[test]
+    fn parse_model_accuracy_exposes_measured_metrics_or_stays_null() {
+        let measured = json!({
+            "status": "measured",
+            "provider": "sybil",
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "measuredAtUtc": "2026-12-24T12:00:00Z",
+            "dataset": "rackcite-h100-curated-pricing-lines-v1",
+            "caseCount": 8,
+            "metrics": {
+                "caseCount": 8,
+                "overallFieldAccuracy": 0.9643,
+                "exceptions": { "precision": 0.9, "recall": 0.8, "f1": 0.8471 }
+            },
+            "usage": { "promptTokens": 100, "completionTokens": 50, "calls": 16 }
+        });
+        let entry = parse_model_accuracy(&measured.to_string());
+        assert_eq!(entry["status"], "measured");
+        assert_eq!(entry["modelAccuracy"], measured["metrics"]);
+        assert!(entry["modelAccuracy"].is_object());
+        assert_eq!(entry["modelAccuracy"]["overallFieldAccuracy"], 0.9643);
+        assert_eq!(entry["measuredAtUtc"], "2026-12-24T12:00:00Z");
+        assert_eq!(entry["model"], "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert_eq!(entry["provider"], "sybil");
+        assert_eq!(entry["dataset"], "rackcite-h100-curated-pricing-lines-v1");
+        assert_eq!(entry["caseCount"], 8);
+        assert!(entry["reason"].is_null());
+
+        let not_measured = parse_model_accuracy(
+            &json!({ "status": "not-measured", "modelAccuracy": null }).to_string(),
+        );
+        assert_eq!(not_measured["status"], "not-measured");
+        assert!(not_measured["modelAccuracy"].is_null());
+
+        // status says measured but overallFieldAccuracy is not numeric -> stays null
+        let mut invalid = measured.clone();
+        invalid["metrics"]["overallFieldAccuracy"] = json!("high");
+        let invalid_entry = parse_model_accuracy(&invalid.to_string());
+        assert_eq!(invalid_entry["status"], "not-measured");
+        assert!(invalid_entry["modelAccuracy"].is_null());
+        assert!(invalid_entry["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing required measured fields"));
+
+        let malformed = parse_model_accuracy("{not json");
+        assert!(malformed["modelAccuracy"].is_null());
+        assert!(malformed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("invalid JSON"));
     }
 
     #[test]
@@ -760,14 +1088,60 @@ mod tests {
 
     #[tokio::test]
     async fn run_inference_without_keys_returns_pending_approval() {
-        // Explicit None keys via injection seam: never touches env or network.
-        let result = run_inference_with_keys(VAST_SOURCE, None, None).await;
+        // Explicit None keys + default config via injection seam: never touches env or network.
+        let config = InferenceConfig {
+            provider: DEFAULT_INFERENCE_PROVIDER.to_string(),
+            base_url: DEFAULT_INFERENCE_BASE_URL.to_string(),
+            model: DEFAULT_INFERENCE_MODEL.to_string(),
+        };
+        let result =
+            run_inference_with_config(VAST_SOURCE, None, None, None, &config).await;
         assert_eq!(result["fortytwo"]["status"], "pending-approval");
         assert_eq!(result["zai"]["status"], "pending-approval");
         assert!(result["fortytwo"]["output"].is_null());
         assert!(result["zai"]["output"].is_null());
         assert!(result["fortytwo"]["error"].is_null());
         assert!(result["zai"]["error"].is_null());
+        // Inference provider is included and also pending without a key.
+        assert_eq!(result["inference"]["provider"], DEFAULT_INFERENCE_PROVIDER);
+        assert_eq!(result["inference"]["model"], DEFAULT_INFERENCE_MODEL);
+        assert_eq!(
+            result["inference"]["extractor"]["status"],
+            "pending-approval"
+        );
+        assert_eq!(
+            result["inference"]["exceptionTranscriber"]["status"],
+            "pending-approval"
+        );
+        assert!(result["inference"]["extractor"]["output"].is_null());
+        assert!(result["inference"]["exceptionTranscriber"]["output"].is_null());
+        assert_eq!(
+            result["inference"]["extractor"]["role"],
+            "extractor"
+        );
+        assert_eq!(
+            result["inference"]["exceptionTranscriber"]["role"],
+            "exception-transcriber"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_inference_with_inference_key_pending_when_key_none() {
+        let config = InferenceConfig {
+            provider: DEFAULT_INFERENCE_PROVIDER.to_string(),
+            base_url: DEFAULT_INFERENCE_BASE_URL.to_string(),
+            model: DEFAULT_INFERENCE_MODEL.to_string(),
+        };
+        let result =
+            run_inference_with_config(VAST_SOURCE, None, None, None, &config).await;
+        assert_eq!(
+            result["inference"]["extractor"]["status"],
+            "pending-approval"
+        );
+        assert_eq!(
+            result["inference"]["exceptionTranscriber"]["status"],
+            "pending-approval"
+        );
     }
 
     #[test]
@@ -779,8 +1153,25 @@ mod tests {
         let status = status_json_with_keys(None, Some("secret"));
         assert_eq!(status["passes"]["fortytwo"]["status"], "pending-approval");
         assert_eq!(status["passes"]["zai"]["status"], "configured");
+        assert_eq!(status["passes"]["inference"]["status"], "pending-approval");
         assert_eq!(status["accuracyEndpoint"], "/api/accuracy");
         assert!(!status.to_string().contains("secret"));
+
+        let with_inference =
+            status_json_with_keys_and_inference(None, None, Some("inference-secret"));
+        let inference = &with_inference["passes"]["inference"];
+        assert_eq!(
+            inference["role"],
+            "extractor+exception-transcriber"
+        );
+        assert_eq!(inference["env"], "INFERENCE_API_KEY");
+        assert_eq!(inference["baseUrlEnv"], "INFERENCE_BASE_URL");
+        assert_eq!(inference["modelEnv"], "INFERENCE_MODEL");
+        assert_eq!(inference["defaultModel"], DEFAULT_INFERENCE_MODEL);
+        assert_eq!(inference["status"], "configured");
+        assert!(!with_inference
+            .to_string()
+            .contains("inference-secret"));
     }
 
     #[test]
