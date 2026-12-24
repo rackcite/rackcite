@@ -203,10 +203,40 @@ async fn dashboard(
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let status = combined_status_json(&state.gateway_cfg, &state.snapshot_store).await;
-    let query = raw_query.unwrap_or_default();
+    let query = normalize_dashboard_query(raw_query.as_deref());
     let fragment = preview_fragment(Some(&query), &state.cfg.price_atomic).await;
     let (code, html) = ui::dashboard_page(Some(&query), &status, fragment);
     (code, Html(html)).into_response()
+}
+
+fn normalize_dashboard_query(raw_query: Option<&str>) -> String {
+    let query = raw_query.unwrap_or("");
+    let mut pairs: Vec<String> = query.split('&').map(str::to_string).collect();
+    let mut gpu_param: Option<String> = None;
+    let mut variant_idx: Option<usize> = None;
+    for (i, pair) in pairs.iter().enumerate() {
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        match form_decode(key).as_str() {
+            "gpu" if gpu_param.is_none() => gpu_param = Some(form_decode(val)),
+            "variant" if variant_idx.is_none() => variant_idx = Some(i),
+            _ => {}
+        }
+    }
+    if let (Some(gpu), Some(idx)) = (gpu_param, variant_idx) {
+        if let Some(canonical) = catalog::lookup_gpu(&gpu) {
+            let (key, val) = pairs[idx]
+                .split_once('=')
+                .unwrap_or((pairs[idx].as_str(), ""));
+            let key = key.to_string();
+            let variant_raw = form_decode(val);
+            if catalog::lookup_variant(canonical, &variant_raw).is_none() {
+                if let Some(default) = catalog::default_variant(canonical) {
+                    pairs[idx] = format!("{key}={}", default.variant);
+                }
+            }
+        }
+    }
+    pairs.join("&")
 }
 
 async fn preview_partial(
@@ -1304,6 +1334,37 @@ mod tests {
         assert!(parse_quote_params(Some("variant=unknown")).is_err());
         assert!(parse_quote_params(Some("billing=yearly")).is_err());
         assert!(parse_quote_params(Some("hours=1&hours=2")).is_err());
+    }
+
+    #[test]
+    fn dashboard_query_normalizes_stale_variant_only() {
+        let normalized =
+            normalize_dashboard_query(Some("gpu=RTX4090&variant=SXM&hours=72&billing=on-demand"));
+        assert_eq!(
+            normalized,
+            "gpu=RTX4090&variant=standard&hours=72&billing=on-demand"
+        );
+        let params = parse_quote_params(Some(&normalized)).unwrap();
+        assert_eq!(params.gpu, "RTX4090");
+        assert_eq!(params.variant, "standard");
+        assert_eq!(params.hours, 72);
+        assert_eq!(params.billing, "on-demand");
+
+        let a100 = normalize_dashboard_query(Some("gpu=A100&variant=SXM&hours=12"));
+        assert_eq!(a100, "gpu=A100&variant=PCIe-80GB&hours=12");
+
+        let valid = "gpu=H100&variant=SXM&hours=24&billing=on-demand";
+        assert_eq!(normalize_dashboard_query(Some(valid)), valid);
+        let no_variant = "gpu=RTX4090&hours=24";
+        assert_eq!(normalize_dashboard_query(Some(no_variant)), no_variant);
+        let bad_gpu = "gpu=NOPE&variant=SXM&hours=24";
+        assert_eq!(normalize_dashboard_query(Some(bad_gpu)), bad_gpu);
+
+        let bad_hours = normalize_dashboard_query(Some("gpu=RTX4090&variant=SXM&hours=0"));
+        assert!(parse_quote_params(Some(&bad_hours)).is_err());
+        let bad_billing = normalize_dashboard_query(Some("gpu=RTX4090&variant=SXM&billing=spot"));
+        assert!(parse_quote_params(Some(&bad_billing)).is_err());
+        assert_eq!(normalize_dashboard_query(None), "");
     }
 
     fn fixture_comparison() -> Value {
