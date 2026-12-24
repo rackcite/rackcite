@@ -19,7 +19,7 @@ axum router (src/main.rs)  -- security headers on every response
   |-- free API      /health  /api/preview  /api/replay  /api/receipts
   |                 /api/catalog  /api/live/feed  /api/fixing[/history]
   |                 /status  /api/accuracy  /openapi.json
-  |-- paid API      /api/quote  (x402 v2 exact, 0.02 USDC, eip155:143)
+  |-- paid API      /api/quote  (x402 v2 exact, 0.02 USDC, eip155:143 primary / eip155:8453 second)
   |-- admin         POST /admin/refresh-snapshot (token, fail-soft)
   |
   +-- accounts.rs   Argon2id accounts, SHA-256 session/API-key hashes,

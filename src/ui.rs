@@ -807,7 +807,7 @@ pub(crate) fn landing_page(
   <div class="hero-copy">
     <div class="eyebrow-row"><span class="eyebrow">GPU rental intelligence for agents</span><span class="monad-badge mono">Monad · eip155:143</span></div>
     <h1>Know the cheapest <span class="lime-text">comparable</span> GPU quote before you rent.</h1>
-    <p class="hero-wedge">Before an agent rents an H100, H200, B200, A100, RTX 4090, or any of the {gpu_count} GPU models ({variant_count} variants) in the RackCite catalog, it tells you which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad (primary rail; Base eip155:8453 is the second rail). Explore the <a class="text-link" href="/api/catalog">full catalog JSON</a>, the public <a class="text-link" href="/console">preview console</a>, or your <a class="text-link" href="/dashboard">account dashboard</a>.</p>
+    <p class="hero-wedge">Before an agent rents an H100, H200, B200, A100, RTX 4090, or any of the {gpu_count} GPU models ({variant_count} variants) in the RackCite catalog, it tells you which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad mainnet (eip155:143, primary rail) or Base mainnet (eip155:8453, second rail). Explore the <a class="text-link" href="/api/catalog">full catalog JSON</a>, the public <a class="text-link" href="/console">preview console</a>, or your <a class="text-link" href="/dashboard">account dashboard</a>.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="/console">Open preview console</a>
       <a class="btn btn-secondary" href="/dashboard">My dashboard</a>
@@ -968,7 +968,7 @@ pub(crate) fn landing_page(
     layout_with_viewer(
         "RackCite — Cheapest comparable GPU quotes, cited",
         "",
-        "Before an agent rents a GPU, RackCite compares only matching GPU variant and billing quotes — every row sourced, timestamped, and settled via x402 on Monad.",
+        "Before an agent rents a GPU, RackCite compares only matching GPU variant and billing quotes — every row sourced, timestamped, and settled via x402 on Monad (eip155:143, primary) or Base (eip155:8453, second rail).",
         "landing-page",
         &content,
         viewer,
@@ -2003,6 +2003,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
   <h1>RackCite API &amp; agent guide</h1>
   <p class="lead">Sourced comparable GPU rental quotes across {gpu_count} catalog GPU models ({variant_count} variants) paid per request via x402 on Monad mainnet (eip155:143, primary rail) or Base mainnet (eip155:8453, second rail). Machine-readable OpenAPI 3.1: <a class="text-link" href="/openapi.json">/openapi.json</a>; GPU catalog JSON: <a class="text-link" href="/api/catalog">/api/catalog</a>.</p>
   <div class="cta-row"><a class="btn btn-primary" href="/console">Public console (no login)</a><a class="btn btn-secondary" href="/dashboard">Account dashboard</a><a class="btn btn-ghost" href="/fixing">Fixing history</a></div>
+  <p class="muted small-note">Contact: <a class="text-link" href="mailto:{contact_email}">{contact_email}</a> · <a class="text-link" href="{contact_url}">{contact_url}</a> · same contact in <a class="text-link" href="/openapi.json">/openapi.json</a> and <a class="text-link" href="/.well-known/x402">/.well-known/x402</a>.</p>
 </section>
 
 <section class="section-block" id="x402-flow" aria-labelledby="flow-title">
@@ -2027,7 +2028,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
       <li><strong>CSRF:</strong> every POST form includes hidden <code>_csrf</code>. Logged-in tokens are bound to the session row server-side; anonymous login/signup forms use a double-submit cookie <code>rackcite_csrf</code> (HttpOnly, SameSite=Lax) plus the hidden field, compared in constant time. Missing or mismatched tokens return HTTP 403.</li>
       <li><strong>Rate limits (honest limitation):</strong> login allows 10 failed attempts per email+IP key in 15 minutes before returning HTTP 429 with a generic message; signup is also rate-limited per IP. The client IP is the first valid <code>X-Forwarded-For</code> hop only when the socket peer is a private/loopback proxy (such as Traefik on the same host or Docker network); direct public peers use their socket IP, so clients cannot choose a fresh limiter key. Counters are held <strong>in memory per process</strong> (not shared across instances and reset on restart).</li>
       <li><strong>API keys:</strong> created from <code>/dashboard</code> with a display name. The full plaintext <code>rc_live_...</code> key is shown <strong>once</strong> in the creation response page and only its SHA-256 hash and prefix are stored. Revoke from the dashboard (requires confirmation checkbox); revoked keys immediately return 401. Never store or log keys in plaintext.</li>
-      <li><strong>API key &amp; session attribution:</strong> send <code>X-API-Key: rc_live_...</code> or <code>Authorization: Bearer rc_live_...</code> on <code>GET /api/preview</code> or <code>GET /api/quote</code>. A presented invalid or revoked key returns HTTP 401 <code>invalid_api_key</code>. A valid key or session cookie attributes preview runs, quote challenges, paid quotes, and (for paid quotes) settlement receipt IDs to your account. <strong>API keys and sessions never bypass x402 payment:</strong> unpaid <code>/api/quote</code> always returns HTTP 402 (0.02 USDC on Monad <code>eip155:143</code>), and requests with no credentials work exactly as before.</li>
+      <li><strong>API key &amp; session attribution:</strong> send <code>X-API-Key: rc_live_...</code> or <code>Authorization: Bearer rc_live_...</code> on <code>GET /api/preview</code> or <code>GET /api/quote</code>. A presented invalid or revoked key returns HTTP 401 <code>invalid_api_key</code>. A valid key or session cookie attributes preview runs, quote challenges, paid quotes, and (for paid quotes) settlement receipt IDs to your account. <strong>API keys and sessions never bypass x402 payment:</strong> unpaid <code>/api/quote</code> always returns HTTP 402 (0.02 USDC on Monad <code>eip155:143</code> primary or Base <code>eip155:8453</code> second rail), and requests with no credentials work exactly as before.</li>
       <li><strong>Account receipts:</strong> global <code>/receipts</code> is unchanged. Your dashboard filters the receipt store to receipt IDs linked to paid quotes made with your session or API key. Until a paid mainnet settlement occurs, it honestly shows no mainnet receipts yet.</li>
     </ul>
   </div>
@@ -2092,7 +2093,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
       <li><strong>Curated-only models / variants:</strong> variants with neither <code>runpod_id</code> nor <code>vast_name</code> (<code>GH200 standard</code>, <code>A10 standard</code>, <code>A100 PCIe-40GB</code>) are curated-only (Lambda snapshot rows above). Variants with no matching live or sourced curated row return an empty ranked <code>quotes</code> array (<code>cheapestProvider: null</code>) rather than an invented price. Prices are never fabricated from catalog memory or GPU names.</li>
     </ul>
     <p><strong>Freshness SLA and <code>freshness</code> field semantics:</strong> every preview verdict/row and paid quote row carries <code>freshness: {{"status", "ageSeconds", "thresholdSeconds", "sourceType", "checkedAt", "checkedDate"}}</code> (curated rows also carry <code>maxAgeSeconds</code>). <code>sourceType</code> is <code>live-api</code> for stored <code>live-api</code>/<code>gateway-evidence</code> rows and <code>curated</code> otherwise. Live-api rows with <code>ageSeconds &lt;= 3600</code> are <code>fresh</code>; older live-api rows are <code>stale</code> and excluded from ranking and verdict (they appear only in <code>rejectedQuotes</code> with the stale reason). Curated rows have <code>status: "curated"</code> and <code>thresholdSeconds: 604800</code> (7 days): rows older than 7 days stay included but are labelled curated with their <code>checkedDate</code> shown in the preview badge; curated rows older than 30 days (<code>maxAgeSeconds: 2592000</code>) are excluded entirely. If a paid <code>/api/quote</code> request has no fresh live-api row, RackCite explicitly refuses with HTTP 503 <code>no_fresh_live_rows</code> (<code>charged:false</code>, <code>settlementAttempted:false</code>). The facilitator signature verify step runs before the refusal, but settlement is never called, so no payment is charged. The free preview still returns labelled curated data when available.</p>
-    <p>Live links: replay <a class="text-link" href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, unpaid mainnet quote challenge <a class="text-link mono wrap-anywhere" href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a> (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143 for 0.02 USDC; no mainnet payment claimed), receipts <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>.</p>
+    <p>Live links: replay <a class="text-link" href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, unpaid mainnet quote challenge <a class="text-link mono wrap-anywhere" href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a> (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143 primary or Base mainnet eip155:8453 second rail for 0.02 USDC; no mainnet payment claimed), receipts <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>.</p>
   </div>
 </section>
 
@@ -2173,6 +2174,8 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
         is_model = baseline["isModelAccuracy"].as_bool().unwrap_or(false),
         tx = TESTNET_TX,
         receipt_id = TESTNET_RECEIPT_ID,
+        contact_email = crate::CONTACT_EMAIL,
+        contact_url = crate::CONTACT_URL,
         explorer = TESTNET_EXPLORER_URL,
     );
 

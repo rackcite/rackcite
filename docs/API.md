@@ -2,12 +2,14 @@
 
 Base URL (live): `https://rackcite.sieralabs.com`
 
+Contact: `hello@sieralabs.com` — https://rackcite.sieralabs.com
+
 Machine-readable spec: [`GET /openapi.json`](https://rackcite.sieralabs.com/openapi.json).
 Human docs page: [`GET /docs`](https://rackcite.sieralabs.com/docs).
 
 Before an agent rents a GPU, RackCite tells it which comparable quote is
 cheapest right now — same GPU, same variant, same billing mode, every row sourced
-and timestamped — for 0.02 USDC via x402 on Monad. The catalog covers **39 GPU
+and timestamped — for 0.02 USDC via x402 on Monad mainnet (eip155:143, primary rail) or Base mainnet (eip155:8453, second rail). The catalog covers **39 GPU
 models and 50 variants** (H100, H200, B200, A100, RTX 4090, and more). "Right now"
 means the latest available sourced rows (live RunPod GraphQL and live Vast.ai
 verified listings where mapped, gateway evidence, or curated Lambda snapshots);
