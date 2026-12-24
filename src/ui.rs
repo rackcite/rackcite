@@ -273,7 +273,7 @@ const HERO_JS: &str = r##"
 const TESTNET_TX: &str = "0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c";
 const TESTNET_RECEIPT_ID: &str = "4e9c929b-e22c-4ac3-b3ea-3721b527d7b4";
 const TESTNET_EXPLORER_URL: &str =
-    "https://testnet.monadexplorer.com/tx/0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c";
+    "https://testnet.monadvision.com/tx/0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c";
 
 /// Escape untrusted text for both HTML text nodes and double-quoted attributes.
 pub(crate) fn esc(input: &str) -> String {
@@ -404,13 +404,7 @@ fn code_block(label: &str, command: &str) -> String {
     )
 }
 
-fn layout(
-    title: &str,
-    active: &str,
-    description: &str,
-    body_class: &str,
-    content: &str,
-) -> String {
+fn layout(title: &str, active: &str, description: &str, body_class: &str, content: &str) -> String {
     let nav = [
         ("/dashboard", "Dashboard"),
         ("/receipts", "Receipts"),
@@ -645,7 +639,7 @@ pub(crate) fn landing_page(
   <td data-label="Billing" class="mono">{billing}</td>
   <td data-label="$/h" class="mono">{rate}<small>/h</small></td>
   <td data-label="Total" class="mono">{total}</td>
-  <td data-label="rejectionReasons"><ul class="reason-list">{reasons}</ul></td>
+  <td data-label="Why rejected" class="reasons-cell"><ul class="reason-list">{reasons}</ul></td>
   <td data-label="Source">{source}</td>
   <td data-label="snapshotHash">{hash}</td>
 </tr>"##,
@@ -792,7 +786,7 @@ pub(crate) fn landing_page(
   <div class="section-heading"><div><span class="eyebrow">GPU catalog</span><h2 id="catalog-title">{gpu_count} GPU models · {variant_count} variants</h2></div><a class="text-link mono" href="/api/catalog">/api/catalog</a></div>
   <p class="muted">Live RunPod and Vast.ai pricing where mapped, plus curated Lambda 1x GPU snapshots. Every comparison stays comparable-only: exact variant and billing match, sourced and timestamped. Pick a model to open it in the console.</p>
   <div class="panel">
-    <div class="cta-row">{catalog_chips}</div>
+    <div class="chip-grid">{catalog_chips}</div>
   </div>
 </section>
 
@@ -944,7 +938,6 @@ pub(crate) fn dashboard_page(
     let gpu_raw = raw_form_value(raw_query, "gpu", "H100");
     let hours_raw = raw_form_value(raw_query, "hours", "168");
     let variant_raw = raw_form_value(raw_query, "variant", "SXM");
-    let billing_raw = raw_form_value(raw_query, "billing", "on-demand");
 
     let selected_gpu = catalog::lookup_gpu(&gpu_raw).unwrap_or("H100");
     let gpu_variants = catalog::variants_for(selected_gpu);
@@ -970,20 +963,38 @@ pub(crate) fn dashboard_page(
         ));
     }
 
+    let hours_valid = !hours_raw.is_empty()
+        && hours_raw.bytes().all(|b| b.is_ascii_digit())
+        && hours_raw
+            .parse::<u64>()
+            .map(|n| (1..=8760).contains(&n))
+            .unwrap_or(false);
+    let hours_error_hidden = if hours_valid { " hidden" } else { "" };
+    let hours_invalid_attr = if hours_valid {
+        ""
+    } else {
+        " aria-invalid=\"true\""
+    };
+    let hours_error_text = if hours_valid {
+        ""
+    } else {
+        "Hours must be an integer between 1 and 8760 (inclusive)."
+    };
+
     let (gpu_count, variant_count) = catalog::catalog_count();
     let form = format!(
-        r##"<form class="panel console-form" method="get" action="/dashboard" data-preview-form>
+        r##"<form class="panel console-form" method="get" action="/dashboard" data-preview-form novalidate>
   <div class="form-head"><div><span class="eyebrow">Limited preview console</span><h2>Shape your quote request</h2></div><span class="badge mono">GET /dashboard</span></div>
   <div class="form-grid">
-    <label class="field"><span>GPU model</span><select name="gpu" onchange="window.location.href='/dashboard?gpu='+encodeURIComponent(this.value)">{gpu_options}</select><small>{gpu_count} catalog GPU models; changing GPU reloads its variants</small></label>
+    <label class="field"><span>GPU model</span><select name="gpu" data-gpu-select>{gpu_options}</select><small>{gpu_count} catalog GPU models; changing GPU loads its default variant and keeps hours and billing</small></label>
     <label class="field"><span>Variant</span><select name="variant">{variant_options}</select><small>Variants for {selected_gpu} (of {variant_count} catalog variants); only matching variants rank together</small></label>
-    <label class="field"><span>Hours</span><input class="mono" type="number" name="hours" min="1" max="8760" step="1" required value="{hours}"><small>Integer 1..=8760, default 168</small></label>
-    <label class="field"><span>Billing mode</span><select name="billing"><option value="on-demand" {billing_sel}>on-demand</option></select><small>on-demand only; spot/reserved are not sourced yet → HTTP 400</small></label>
+    <label class="field"><span>Hours</span><input class="mono" id="hours-input" type="number" name="hours" min="1" max="8760" step="1" required value="{hours}" aria-describedby="hours-help hours-error"{hours_invalid_attr}><small id="hours-help">Integer 1 to 8760 hours inclusive; default 168</small><p class="field-error" id="hours-error" aria-live="polite"{hours_error_hidden}>{hours_error_text}</p></label>
+    <div class="field"><span id="billing-field-label">Billing mode</span><div class="billing-static" aria-labelledby="billing-field-label"><span class="badge mono billing-badge">On-demand</span></div><input type="hidden" name="billing" value="on-demand"><small>On-demand only; spot/reserved are not sourced yet (HTTP 400)</small></div>
   </div>
   <div class="form-actions">
-    <button type="submit" class="btn btn-primary">Run free preview</button>
-    <button type="submit" class="btn" name="action" value="load-variants" formnovalidate>Load variants for selected GPU</button>
+    <button type="submit" class="btn btn-primary" data-label-default="Run free preview">Run free preview</button>
     <span class="muted form-note">Works without JavaScript. Free preview shows the real cheapest verdict; full ranking, other provider prices, and source details stay locked.</span>
+    <p class="preview-status" id="preview-status" role="status" aria-live="polite"></p>
   </div>
 </form>"##,
         gpu_options = gpu_options,
@@ -992,7 +1003,9 @@ pub(crate) fn dashboard_page(
         gpu_count = gpu_count,
         variant_count = variant_count,
         hours = esc(&hours_raw),
-        billing_sel = selected(&billing_raw, "on-demand"),
+        hours_error_hidden = hours_error_hidden,
+        hours_invalid_attr = hours_invalid_attr,
+        hours_error_text = hours_error_text,
     );
 
     let content = format!(
@@ -1058,13 +1071,26 @@ pub(crate) fn render_preview_result(
         })
         .unwrap_or_default();
 
+    let verdict_key = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        params.gpu,
+        params.variant,
+        params.billing,
+        hours,
+        str_at(verdict, "cheapestProvider"),
+        verdict["pricePerHourUsd"],
+        verdict["totalUsd"],
+        verdict["savingsVsMostExpensiveUsd"],
+        quote_count
+    );
+
     let verdict_panel = if quote_count > 0 {
         let cheapest = str_at(verdict, "cheapestProvider");
         let checked_at = str_at(verdict, "checkedAt");
         let source_type = str_at(verdict, "sourceType");
         let generated_at = str_at(preview, "generatedAt");
         format!(
-            r##"<section class="panel preview-panel" aria-labelledby="preview-heading">
+            r##"<section class="panel preview-panel" data-verdict-key="{verdict_key}" aria-labelledby="preview-heading">
     <div class="preview-head">
       <div><span class="eyebrow eyebrow-lime">Free limited preview · Real cheapest verdict</span><h2 id="preview-heading">{cheapest} leads for {gpu} {variant} · {billing}</h2></div>
       <span class="badge mono">{gpu} · {variant} · {hours}h · {billing}</span>
@@ -1089,6 +1115,7 @@ pub(crate) fn render_preview_result(
     <details class="evidence-details"><summary>Preview notes</summary><ul class="passage-list plain-list">{notes}</ul></details>
   </section>"##,
             cheapest = esc(cheapest),
+            verdict_key = esc(&verdict_key),
             gpu = esc(&params.gpu),
             variant = esc(&params.variant),
             hours = hours,
@@ -1105,7 +1132,7 @@ pub(crate) fn render_preview_result(
         )
     } else {
         format!(
-            r##"<section class="panel preview-panel" aria-labelledby="preview-heading">
+            r##"<section class="panel preview-panel" data-verdict-key="{verdict_key}" aria-labelledby="preview-heading">
     <div class="preview-head">
       <div><span class="eyebrow eyebrow-lime">Free limited preview · HTTP 200</span><h2 id="preview-heading">No comparable quote found</h2></div>
       <span class="badge mono">{gpu} · {variant} · {hours}h · {billing}</span>
@@ -1119,6 +1146,7 @@ pub(crate) fn render_preview_result(
     <p class="muted small-note">checkedAt and sourceType are unavailable for an empty verdict. You can still open the unpaid 402 challenge or inspect the free fixed replay example below.</p>
     <details class="evidence-details"><summary>Preview notes</summary><ul class="passage-list plain-list">{notes}</ul></details>
   </section>"##,
+            verdict_key = esc(&verdict_key),
             gpu = esc(&params.gpu),
             variant = esc(&params.variant),
             hours = hours,
@@ -1187,7 +1215,10 @@ pub(crate) fn receipts_page(receipts: &[Receipt], _price_atomic: &str) -> String
         let tx_cell = if r.tx_hash.is_empty() {
             "<span class=\"muted\">Not assigned yet</span>".to_string()
         } else {
-            format!("<span class=\"mono wrap-anywhere\">{}</span>", esc(&r.tx_hash))
+            format!(
+                "<span class=\"mono wrap-anywhere\">{}</span>",
+                esc(&r.tx_hash)
+            )
         };
         rows.push_str(&format!(
             r##"<tr>
@@ -1230,7 +1261,7 @@ pub(crate) fn receipts_page(receipts: &[Receipt], _price_atomic: &str) -> String
   </div>
 </section>
 
-<section class="metric-strip">
+  <section class="metric-strip receipt-stats">
   <div class="panel mini-stat"><span>Settled mainnet receipts</span><strong class="mono">{settled_count}</strong></div>
   <div class="panel mini-stat"><span>Attempt / pending records</span><strong class="mono">{attempt_count}</strong></div>
   <div class="panel mini-stat"><span>Total store records</span><strong class="mono">{total_count}</strong></div>
@@ -1249,7 +1280,7 @@ pub(crate) fn receipts_page(receipts: &[Receipt], _price_atomic: &str) -> String
     <div><dt>Network</dt><dd class="mono">Monad testnet (eip155:10143)</dd></div>
     <div><dt>Amount</dt><dd class="mono">0.02 USDC</dd></div>
   </dl>
-  <p class="muted small-note"><a class="text-link" href="{explorer}" target="_blank" rel="noopener noreferrer">explorer (external testnet link) ↗</a> — external explorer opened in a new tab; this page does not claim independent chain verification on load.</p>
+  <p class="muted small-note"><a class="text-link" href="{explorer}" target="_blank" rel="noopener noreferrer">MonadVision testnet explorer ↗</a> — external explorer (testnet.monadvision.com) opened in a new tab; this page does not claim independent chain verification on load.</p>
 </section>"##,
         settled_count = settled_count,
         attempt_count = attempt_count,
@@ -1304,7 +1335,11 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value) -> String {
   <dl class="perk-meta"><div><dt>Environment variable</dt><dd><code>{env}</code></dd></div></dl>
 </article>"##,
             title = esc(title),
-            pill = status_pill(if state_str.is_empty() { "unknown" } else { state_str }),
+            pill = status_pill(if state_str.is_empty() {
+                "unknown"
+            } else {
+                state_str
+            }),
             role = esc(role),
             env = esc(env_name),
         ));
@@ -1338,7 +1373,10 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value) -> String {
         .filter(|s| !s.is_empty())
         .map(esc)
         .unwrap_or_else(|| "Never updated (null)".to_string());
-    let snapshot_rows = gw.get("snapshotFileRows").and_then(Value::as_u64).unwrap_or(0);
+    let snapshot_rows = gw
+        .get("snapshotFileRows")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let attempts = gw.get("attempts").and_then(Value::as_array);
     let attempts_html = match attempts {
         Some(list) if !list.is_empty() => {
@@ -1423,7 +1461,10 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value) -> String {
         snapshot_rows = snapshot_rows,
         attempts_html = attempts_html,
         method = esc(str_at(baseline, "method")),
-        cases = metrics.get("caseCount").and_then(Value::as_u64).unwrap_or(0),
+        cases = metrics
+            .get("caseCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         overall = esc(&metrics["overallFieldAccuracy"].to_string()),
         exact = esc(&metrics["caseExactMatchRate"].to_string()),
         is_model = baseline["isModelAccuracy"].as_bool().unwrap_or(false),
@@ -1443,7 +1484,7 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value) -> String {
 pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
     let endpoints = [
         ("GET", "/", "Free", "text/html", "Premium landing page with replay verdict, comparable/rejected tables, gateway evidence, and 402 explainer."),
-        ("GET", "/dashboard", "Free", "text/html", "Limited preview console form and server-rendered real cheapest verdict with locked ranking/sources and paid panel (HTTP 400 with rendered error panel on invalid parameters)."),
+        ("GET", "/dashboard", "Free", "text/html", "Limited preview console form (fixed on-demand billing, inline hours validation, GPU change preserving hours) and server-rendered real cheapest verdict with locked ranking/sources and paid panel (HTTP 400 with rendered error panel on invalid parameters)."),
         ("GET", "/partials/preview", "Free", "text/html fragment", "Limited preview verdict fragment for progressive enhancement: real cheapest comparable verdict, locked items list, and paid panel; HTTP 200 on valid params, HTTP 400 with error fragment on invalid params."),
         ("GET", "/receipts", "Free", "text/html or application/json", "Content-negotiated receipts page or unchanged {receipts:[...]} JSON; ?format=html / ?format=json override Accept."),
         ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),        ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
@@ -1523,9 +1564,9 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
     let content = format!(
         r##"<div class="docs-layout">
 <aside class="docs-sidebar" aria-label="Documentation navigation">
-  <div class="docs-search"><span aria-hidden="true">⌕</span><input id="docs-search" type="search" placeholder="Search docs…  ( / )" aria-label="Search documentation" autocomplete="off"><kbd>/</kbd></div>
-  <p class="docs-no-results" id="docs-no-results" hidden>No sections match. <button type="button" id="docs-search-clear">Clear</button></p>
-  <nav class="docs-nav">
+  <div class="docs-search"><span aria-hidden="true">⌕</span><input id="docs-search" type="search" placeholder="Search docs…" aria-label="Search documentation" autocomplete="off"><kbd aria-hidden="true">/</kbd><button type="button" class="docs-search-clear" id="docs-search-clear" aria-label="Clear documentation search" hidden>Clear</button></div>
+  <p class="docs-no-results" id="docs-no-results" role="status" hidden>No sections match your search. Use <strong>Clear</strong> in the search box to show all sections.</p>
+  <nav class="docs-nav" aria-label="Documentation sections">
     <p class="docs-nav-group">Getting Started</p>
     <a href="#overview" data-search="overview introduction guide agent">Overview</a>
     <a href="#curl" data-search="quick start curl terminal replay preview">Quick Start (curl)</a>
@@ -1665,19 +1706,10 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
   <div class="testnet-badge-row"><span class="badge badge-violet">TESTNET-ONLY PROOF</span><span class="mono">eip155:10143 · 0.02 USDC</span></div>
   <h2 id="doc-testnet-title">Testnet settlement proof — not mainnet</h2>
   <p>Testnet only (Monad testnet <code>eip155:10143</code>): one x402 exact settle of <strong>0.02 USDC</strong> proved the paid flow end to end — tx hash <code class="wrap-anywhere">{tx}</code>, receipt <code class="wrap-anywhere">{receipt_id}</code>. <strong>This is not a mainnet payment.</strong></p>
-  <p class="muted"><a class="text-link" href="{explorer}" target="_blank" rel="noopener noreferrer">explorer (external testnet link) ↗</a> · Mainnet receipts URL: <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a> (see also <a class="text-link" href="/receipts">/receipts</a>). No mainnet payment or settlement is claimed on this page.</p>
+  <p class="muted"><a class="text-link" href="{explorer}" target="_blank" rel="noopener noreferrer">MonadVision testnet explorer ↗</a> · Mainnet receipts URL: <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a> (see also <a class="text-link" href="/receipts">/receipts</a>). No mainnet payment or settlement is claimed on this page.</p>
 </section>
 </div>
-</div>
-<script>
-(function(){{var q=document.getElementById('docs-search');if(!q)return;var links=[].slice.call(document.querySelectorAll('.docs-nav a'));var groups=[].slice.call(document.querySelectorAll('.docs-nav-group'));var secs=[].slice.call(document.querySelectorAll('.docs-main section[id]'));var none=document.getElementById('docs-no-results');
-function apply(){{var v=q.value.trim().toLowerCase();var any=false;links.forEach(function(a){{var hit=!v||(a.textContent+' '+(a.getAttribute('data-search')||'')).toLowerCase().indexOf(v)>-1;a.hidden=!hit;if(hit)any=true;}});groups.forEach(function(g){{var n=g.nextElementSibling,show=false;while(n&&!n.classList.contains('docs-nav-group')){{if(n.tagName==='A'&&!n.hidden)show=true;n=n.nextElementSibling;}}g.hidden=!show;}});secs.forEach(function(sec){{sec.hidden=!!v&&sec.textContent.toLowerCase().indexOf(v)===-1;}});none.hidden=any||!v;}}
-q.addEventListener('input',apply);
-document.getElementById('docs-search-clear').addEventListener('click',function(){{q.value='';apply();q.focus();}});
-document.addEventListener('keydown',function(e){{if(e.key==='/'&&document.activeElement!==q&&!/INPUT|TEXTAREA/.test(document.activeElement.tagName)){{e.preventDefault();q.focus();}}if(e.key==='Escape'&&document.activeElement===q){{q.value='';apply();q.blur();}}}});
-if('IntersectionObserver' in window){{var io=new IntersectionObserver(function(es){{es.forEach(function(en){{if(en.isIntersecting){{links.forEach(function(a){{a.classList.toggle('active',a.getAttribute('href')==='#'+en.target.id);}});}}}});}},{{rootMargin:'-20% 0px -70% 0px'}});secs.forEach(function(sec){{io.observe(sec);}});}}
-}})();
-</script>"##,
+</div>"##,
         price_atomic = esc(price_atomic),
         endpoint_rows = endpoint_rows,
         gpu_count = gpu_count,
@@ -1734,6 +1766,7 @@ const CSS: &str = r#"
   --radius: 16px;
 }
 *, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html { background: var(--bg); overflow-x: clip; scroll-behavior: smooth; }
 body {
   margin: 0;
@@ -1753,6 +1786,8 @@ img { max-width: 100%; height: auto; display: block; }
 a { color: inherit; text-decoration: none; }
 p a, li a, dd a { color: var(--lime); text-decoration: underline; text-underline-offset: 3px; }
 a.text-link, a.btn, .nav-links a, .brand { text-decoration: none; }
+.hero-wedge .text-link, .lead .text-link, .prose-panel p .text-link, .prose-panel li .text-link, .step-card p a, .testnet-card p .text-link, .rejected-table p a { display: inline; min-height: 0; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.hero-wedge .text-link:hover, .lead .text-link:hover, .prose-panel .text-link:hover, .testnet-card p .text-link:hover { text-decoration: underline; }
 a.text-link:hover, .nav-links a:hover { color: var(--lime); }
 h1, h2, h3 { margin: 0 0 .5em; font-weight: 700; letter-spacing: -.025em; line-height: 1.12; }
 h1 { font-size: clamp(2.15rem, 5vw, 4.15rem); letter-spacing: -.045em; max-width: 15ch; }
@@ -1770,7 +1805,7 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .small-note { font-size: .84rem; }
 .lime-text, .lime { color: var(--lime); }
 .container { width: min(1180px, calc(100% - 40px)); margin-inline: auto; }
-.main-stack { display: grid; gap: 48px; padding-block: 34px 72px; }
+.main-stack { display: grid; gap: 48px; padding-block: 34px 72px; scroll-margin-top: 96px; }
 .main-stack > *, .section-block, .panel { min-width: 0; }
 .skip-link { position: absolute; left: -9999px; top: 0; background: var(--lime); color: #090B0E; padding: 10px 16px; font-weight: 700; z-index: 100; }
 .skip-link:focus { left: 12px; top: 12px; }
@@ -1793,13 +1828,16 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .btn-ghost { background: transparent; color: var(--text); border-color: var(--line); }
 .btn-ghost:hover { background: rgba(255,255,255,.04); border-color: var(--line-strong); }
 .btn-compact { padding: 8px 13px; font-size: .84rem; flex-shrink: 0; }
-.nav-cta { min-height: 42px; padding-block: 7px; }
+.btn:disabled { opacity: .72; cursor: wait; transform: none; }
+.btn.is-loading::before { content: ""; width: 14px; height: 14px; border: 2px solid rgba(11,16,6,.28); border-top-color: #0B1006; border-radius: 50%; animation: spin .75s linear infinite; flex-shrink: 0; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.nav-cta { min-height: 44px; padding-block: 7px; }
 
 .hero { padding-top: 18px; display: grid; grid-template-columns: minmax(0, 1.04fr) minmax(340px, .96fr); gap: clamp(24px, 4vw, 48px); align-items: center; }
 .eyebrow-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 22px; }
 .eyebrow { display: inline-block; font-family: var(--mono); font-size: .72rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; }
 .eyebrow-lime { color: var(--lime); }
-.monad-badge { display: inline-flex; align-items: center; gap: 6px; background: var(--violet-soft); color: #C4B8FF; border: 1px solid rgba(131,110,249,.36); padding: 4px 10px; border-radius: 999px; font-size: .75rem; font-weight: 600; }
+.monad-badge { display: inline-flex; align-items: center; gap: 6px; width: fit-content; background: var(--violet-soft); color: #C4B8FF; border: 1px solid rgba(131,110,249,.36); padding: 4px 10px; border-radius: 999px; font-size: .75rem; font-weight: 600; }
 .hero h1 { max-width: 17ch; margin-bottom: 24px; }
 .hero-wedge { font-size: clamp(1.04rem, 1.8vw, 1.24rem); line-height: 1.58; color: #D2D8E2; max-width: 880px; margin-bottom: 28px; }
 .cta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
@@ -1851,6 +1889,9 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .verdict-top, .section-heading, .preview-head, .perk-head, .form-head, .evidence-head, .testnet-badge-row { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 14px; }
 .verdict-top h2 { margin-bottom: 0; font-size: clamp(1.3rem, 2.4vw, 1.85rem); }
 .badge { display: inline-flex; align-items: center; border: 1px solid var(--line-strong); border-radius: 999px; padding: 4px 11px; font-size: .75rem; color: #CBD3DF; background: rgba(255,255,255,.035); }
+.chip-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(142px, 1fr)); gap: 8px; }
+.chip-grid .badge { min-height: 44px; justify-content: center; padding: 6px 10px; font-size: .74rem; text-align: center; transition: border-color .16s ease, color .16s ease, background .16s ease; }
+.chip-grid .badge:hover { color: var(--lime); border-color: var(--lime-line); background: var(--lime-soft); }
 .badge-lime { color: var(--lime); border-color: var(--lime-line); background: var(--lime-soft); }
 .badge-violet { color: #CFC5FF; border-color: rgba(131,110,249,.42); background: var(--violet-soft); letter-spacing: .08em; font-weight: 700; }
 .mini-badge { display: inline-flex; font-size: .68rem; color: var(--lime); background: var(--lime-soft); border: 1px solid var(--lime-line); padding: 2px 7px; border-radius: 6px; margin-top: 6px; width: fit-content; }
@@ -1870,7 +1911,7 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .section-note { margin: 0; color: var(--muted); font-family: var(--mono); font-size: .82rem; }
 .muted-section { opacity: .92; }
 .muted-panel { background: #0A0C0F; }
-.table-panel { padding: 0; overflow: hidden; }
+.table-panel { padding: 0; overflow-x: auto; max-width: 100%; }
 .flush-table { background: rgba(5,6,7,.4); border: 1px solid var(--line); border-radius: 12px; }
 .data-table { width: 100%; border-collapse: collapse; text-align: left; table-layout: auto; }
 .data-table th { font-family: var(--mono); font-weight: 600; font-size: .7rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); background: rgba(255,255,255,.025); padding: 13px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -1917,7 +1958,7 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .mini-meta dd { margin: 0; overflow-wrap: anywhere; text-align: right; }
 
 .proof-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
-.proof-item { padding: 20px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.proof-item { padding: 20px; border-right: 1px solid var(--line); display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
 .proof-item:last-child { border-right: 0; }
 .proof-label { font-family: var(--mono); font-size: .7rem; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); }
 .proof-item strong { font-size: 1.12rem; }
@@ -1949,9 +1990,18 @@ html.js .js-only { display: inline-flex !important; }
 .field select, .field input { width: 100%; min-height: 46px; background: #07090C; border: 1px solid var(--line-strong); color: var(--text); border-radius: 9px; padding: 9px 12px; font-size: .95rem; font-family: var(--sans); }
 .field input.mono { font-family: var(--mono); }
 .field select:focus, .field input:focus { border-color: var(--lime); }
+.field input[aria-invalid="true"] { border-color: var(--danger); box-shadow: 0 0 0 3px rgba(252,165,165,.12); }
 .field small { color: var(--muted); font-weight: 400; font-size: .76rem; line-height: 1.4; }
+.field-error { margin: 0; color: var(--danger); font-size: .8rem; font-weight: 600; line-height: 1.4; }
+.billing-static { min-height: 46px; display: flex; align-items: center; padding: 8px 12px; background: rgba(255,255,255,.03); border: 1px dashed var(--line-strong); border-radius: 9px; }
+.billing-badge { font-size: .82rem; padding: 4px 12px; color: var(--text); background: rgba(255,255,255,.06); }
 .form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
 .form-note { font-size: .84rem; }
+.preview-status { flex: 1 0 100%; margin: 0; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--lime-line); background: var(--lime-soft); color: #DDF5C4; font-size: .88rem; font-weight: 600; }
+.preview-status:empty { display: none; }
+.preview-status.is-error { border-color: rgba(252,165,165,.35); background: rgba(252,165,165,.08); color: var(--danger); }
+.preview-result { min-width: 0; transition: opacity .2s ease; }
+.preview-result.is-updating { opacity: .62; }
 .preview-stack { display: grid; gap: 18px; }
 .preview-head h2 { margin-bottom: 0; }
 .preview-panel { display: grid; gap: 16px; }
@@ -2017,29 +2067,32 @@ html.js .js-only { display: inline-flex !important; }
 .docs-hero h1 { max-width: none; }
 /* GitBook-style docs layout (sidebar + search + structured sections) */
 .docs-layout { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 40px; align-items: start; }
-.docs-sidebar { position: sticky; top: 84px; display: grid; gap: 14px; max-height: calc(100vh - 104px); overflow-y: auto; padding-right: 4px; scrollbar-width: thin; }
-.docs-search { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); background: var(--panel); border-radius: 10px; padding: 0 10px; min-height: 44px; color: var(--muted); }
-.docs-search input { flex: 1; min-width: 0; background: transparent; border: 0; outline: 0; color: var(--text, #EDF2F7); font: inherit; font-size: .9rem; }
-.docs-search kbd { border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; font-size: .72rem; color: var(--muted); }
+.docs-sidebar { position: sticky; top: 88px; display: grid; gap: 12px; max-height: calc(100vh - 108px); overflow-y: auto; padding-right: 4px; scrollbar-width: thin; min-width: 0; }
+.docs-search { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 100%; min-width: 0; border: 1px solid var(--line); background: var(--panel); border-radius: 10px; padding: 0 6px 0 12px; min-height: 48px; color: var(--muted); }
+.docs-search input { flex: 1 1 0; width: 100%; min-width: 0; align-self: stretch; min-height: 46px; background: transparent; border: 0; outline: 0; color: var(--text, #EDF2F7); font: inherit; font-size: .9rem; }
+.docs-search input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.docs-search kbd { flex-shrink: 0; margin-right: 4px; border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; font-size: .72rem; color: var(--muted); }
+.docs-search-clear { flex-shrink: 0; min-width: 44px; min-height: 44px; padding: 0 10px; border: 1px solid var(--lime-line); border-radius: 8px; background: var(--lime-soft); color: var(--lime); font: 600 .8rem var(--sans); cursor: pointer; }
+.docs-search-clear:hover { background: rgba(163,230,53,.18); }
 .docs-search:focus-within { border-color: var(--lime-line, rgba(163,230,53,.45)); }
-.docs-no-results { margin: 0; font-size: .85rem; color: var(--muted); }
-.docs-no-results button { background: none; border: 0; color: var(--lime); cursor: pointer; font: inherit; padding: 4px; }
-.docs-nav { display: grid; gap: 2px; }
+.docs-no-results { margin: 0; padding: 10px 12px; border: 1px solid rgba(252,165,165,.22); border-radius: 10px; background: rgba(252,165,165,.06); font-size: .85rem; color: #F3D4D4; }
+.docs-no-results strong { color: var(--lime); }
+.docs-nav { display: grid; gap: 2px; min-width: 0; }
 .docs-nav-group { margin: 16px 0 6px; font-family: var(--mono); font-size: .68rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
 .docs-nav-group:first-child { margin-top: 0; }
-.docs-nav a { display: block; padding: 8px 12px; border-left: 2px solid transparent; border-radius: 0 8px 8px 0; color: #CBD3DF; font-size: .92rem; text-decoration: none; }
+.docs-nav a { display: flex; align-items: center; min-height: 44px; padding: 8px 12px; border-left: 2px solid transparent; border-radius: 0 8px 8px 0; color: #CBD3DF; font-size: .92rem; text-decoration: none; }
 .docs-nav a:hover { background: rgba(255,255,255,.04); color: #fff; }
 .docs-nav a.active { border-left-color: var(--lime); background: rgba(163,230,53,.07); color: var(--lime); font-weight: 600; }
 .docs-side-note { border-top: 1px solid var(--line); padding-top: 12px; font-size: .72rem; color: var(--muted); line-height: 1.7; }
 .docs-main { display: grid; gap: 44px; min-width: 0; }
-.docs-main section { scroll-margin-top: 92px; }
+.docs-main section { scroll-margin-top: 96px; }
 @media (max-width: 980px) {
-  .docs-layout { grid-template-columns: minmax(0, 1fr); gap: 22px; }
-  .docs-sidebar { position: static; max-height: none; overflow: visible; }
-  .docs-nav { display: flex; flex-wrap: wrap; gap: 6px; }
-  .docs-nav-group { width: 100%; margin: 10px 0 2px; }
-  .docs-nav a { border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; min-height: 40px; }
-  .docs-nav a.active { border-color: var(--lime-line, rgba(163,230,53,.45)); }
+  .docs-layout { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .docs-sidebar { position: static; max-height: none; overflow: visible; min-width: 0; }
+  .docs-nav { display: flex; flex-wrap: nowrap; gap: 8px; max-width: 100%; overflow-x: auto; padding: 2px 0 8px; scrollbar-width: thin; }
+  .docs-nav-group { display: none; }
+  .docs-nav a { flex: 0 0 auto; display: inline-flex; align-items: center; min-height: 44px; border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; font-size: .86rem; white-space: nowrap; background: rgba(255,255,255,.025); }
+  .docs-nav a.active { border-color: var(--lime-line, rgba(163,230,53,.45)); background: var(--lime-soft); color: var(--lime); }
   .docs-side-note { display: none; }
 }
 
@@ -2079,37 +2132,70 @@ html.js .js-only { display: inline-flex !important; }
 
 @media (max-width: 760px) {
   .container { width: min(100% - 24px, 1180px); }
-  .main-stack { padding-block: 22px 56px; gap: 36px; }
-  body.landing-page { padding-bottom: 104px; }
-  .nav-inner { justify-content: flex-start; gap: 4px 12px; }
+  .main-stack { padding-block: 20px 56px; gap: 32px; scroll-margin-top: 120px; }
+  body.landing-page { padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px)); }
+  h1 { font-size: clamp(2rem, 8.4vw, 2.3rem); line-height: 1.1; }
+  .page-head h1 { font-size: clamp(1.9rem, 8vw, 2.2rem); line-height: 1.14; }
+  .page-head { padding-top: 4px; }
+  .lead { font-size: 1rem; line-height: 1.6; }
+  .nav-inner { justify-content: flex-start; gap: 6px 12px; padding-block: 8px; }
   .brand { margin-right: auto; }
-  .nav-links { order: 3; width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
-  .nav-links a { justify-content: center; padding: 0 4px; font-size: .86rem; background: rgba(255,255,255,.03); }
+  .nav-links { order: 3; width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .nav-links a { justify-content: center; min-height: 44px; padding: 0 6px; font-size: .86rem; border: 1px solid var(--line); border-radius: 10px; background: rgba(255,255,255,.03); }
+  .nav-links a:hover, .nav-links a[aria-current="page"] { color: var(--lime); background: var(--lime-soft); border-color: var(--lime-line); }
   .nav-cta { min-height: 44px; padding-inline: 12px; }
+  .hero { padding-top: 8px; gap: 22px; }
+  .hero h1 { max-width: none; margin-bottom: 16px; letter-spacing: -.04em; }
+  .eyebrow-row { margin-bottom: 14px; gap: 8px; }
+  .hero-wedge { font-size: 1rem; line-height: 1.6; margin-bottom: 20px; }
+  .hero-microcopy { font-size: .82rem; margin-top: 14px; }
+  .hero-stage { min-height: 268px; border-radius: 16px; }
+  .hero-chip { font-size: .65rem; padding: 5px 9px; }
+  .hero-chip-a { top: 10px; left: 10px; }
+  .hero-chip-b { top: 10px; right: 10px; }
+  .hero-chip-c { bottom: 10px; right: 10px; }
+  .section-block { gap: 14px; }
   .panel { padding: 18px; border-radius: 13px; }
   .table-panel { padding: 0; border: 0; background: transparent; overflow: visible; }
   .flush-table { border: 0; background: transparent; }
-  .data-table, .data-table tbody, .data-table tr, .data-table td { display: block; width: 100%; }
+  .data-table, .data-table tbody, .data-table tr, .data-table td { display: block; width: 100%; max-width: 100%; min-width: 0; }
   .data-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
-  .data-table tbody { display: grid; gap: 12px; }
-  .data-table tr { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 8px 14px; }
+  .data-table tbody { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
+  .data-table tr { min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 8px 14px; }
   .data-table .winner-row { border-color: var(--lime-line); background: rgba(163,230,53,.05); }
-  .data-table td { display: flex; justify-content: space-between; align-items: center; gap: 12px; text-align: right; padding: 10px 0; border-bottom: 1px solid var(--line); min-width: 0; font-size: .88rem; }
+  .data-table td { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 12px; text-align: right; padding: 10px 0; border-bottom: 1px solid var(--line); min-width: 0; font-size: .88rem; overflow-wrap: anywhere; word-break: break-word; }
   .data-table td:last-child { border-bottom: 0; }
-  .data-table td::before { content: attr(data-label); flex: 0 0 36%; max-width: 40%; text-align: left; color: var(--muted); font-family: var(--mono); font-size: .68rem; text-transform: uppercase; letter-spacing: .06em; font-weight: 500; }
-  .data-table td > * { min-width: 0; }
-  .provider-cell { align-items: flex-end; }
+  .data-table td::before { content: attr(data-label); flex: 0 0 36%; max-width: 38%; text-align: left; color: var(--muted); font-family: var(--mono); font-size: .68rem; text-transform: uppercase; letter-spacing: .06em; font-weight: 500; white-space: normal; overflow-wrap: break-word; line-height: 1.35; }
+  .data-table td > * { min-width: 0; max-width: 100%; }
+  .data-table td code { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+  .data-table td.reasons-cell { flex-direction: column; align-items: stretch; text-align: left; gap: 8px; }
+  .data-table td.reasons-cell::before { flex-basis: auto; max-width: 100%; }
+  .provider-cell { align-items: flex-end; max-width: 60%; }
   .price-cell { white-space: normal; }
-  .reason-list { text-align: left; padding-left: 16px; max-width: 60%; }
+  .reason-list { text-align: left; padding-left: 18px; max-width: 100%; }
+  .reasons-cell .reason-list { width: 100%; }
   .table-link { justify-content: flex-end; }
   .verdict-metrics, .metric-strip, .proof-dl, .form-grid, .perk-grid, .curl-grid, .status-chip-grid { grid-template-columns: minmax(0, 1fr); }
+  .metric-strip.receipt-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .metric-strip.receipt-stats .mini-stat { padding: 12px 10px; gap: 6px; }
+  .metric-strip.receipt-stats .mini-stat span { font-size: .74rem; line-height: 1.35; }
+  .metric-strip.receipt-stats .mini-stat strong { font-size: 1.6rem; }
+  .chip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .chip-grid .badge { min-height: 44px; font-size: .74rem; padding: 6px 8px; }
   .proof-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .proof-item { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 14px; }
   .proof-item:nth-child(2n) { border-right: 0; }
   .proof-item:nth-last-child(-n+2) { border-bottom: 0; }
   .steps-grid { grid-template-columns: minmax(0, 1fr); }
   .docs-table td:nth-child(5) { min-width: 0; }
+  .docs-main { gap: 32px; }
+  .docs-main section { scroll-margin-top: 120px; }
+  .form-actions .btn { width: 100%; }
   .error-panel { flex-direction: column; gap: 10px; }
+  .footer-inner { flex-direction: column; align-items: flex-start; gap: 16px; }
+  .footer-brand { align-items: flex-start; }
+  .footer-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; gap: 4px 12px; }
+  .footer-links a { min-height: 44px; padding: 0 4px; }
   .mobile-verdict {
     display: flex;
     align-items: center;
@@ -2119,7 +2205,7 @@ html.js .js-only { display: inline-flex !important; }
     left: 12px;
     right: 12px;
     bottom: calc(10px + env(safe-area-inset-bottom, 0px));
-    z-index: 50;
+    z-index: 35;
     background: rgba(13,15,18,.96);
     backdrop-filter: blur(14px);
     border: 1px solid var(--lime-line);
@@ -2127,13 +2213,13 @@ html.js .js-only { display: inline-flex !important; }
     border-radius: 14px;
     padding: 10px 12px;
   }
+  html.js .mobile-verdict { opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(14px); transition: opacity .2s ease, transform .2s ease; }
+  html.js .mobile-verdict.is-visible { opacity: 1; visibility: visible; pointer-events: auto; transform: none; }
   .mobile-verdict-copy { display: flex; flex-direction: column; line-height: 1.3; min-width: 0; }
   .mobile-verdict-copy > span { font-size: .65rem; color: var(--muted); font-family: var(--mono); }
   .mobile-verdict-copy strong { font-size: .9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .mobile-verdict-copy small { font-size: .72rem; color: #C8D2DF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
-
-@media (max-width: 760px) { .landing-page .main-stack { padding-bottom: 118px; } .hero-stage { min-height: 282px; border-radius: 16px; } .hero-chip { font-size: .66rem; padding: 5px 10px; } .hero-chip-a { top: 12px; left: 12px; } .hero-chip-b { top: 12px; right: 12px; } .hero-chip-c { bottom: 12px; right: 12px; } }
 @media (max-width: 430px) {
   .btn { padding-inline: 14px; }
   .cta-row .btn { width: 100%; }
@@ -2179,32 +2265,282 @@ document.documentElement.classList.add('js');
   });
 
   document.querySelectorAll('form[data-preview-form]').forEach(function (form) {
+    var target = document.getElementById('preview-result');
+    var submit = form.querySelector('button[type="submit"]');
+    var hoursInput = form.querySelector('input[name="hours"]');
+    var hoursError = document.getElementById('hours-error');
+    var statusEl = document.getElementById('preview-status');
+    var gpuSelect = form.querySelector('[data-gpu-select]');
+
+    function setStatus(message, isError) {
+      if (!statusEl) return;
+      statusEl.textContent = message || '';
+      statusEl.classList.toggle('is-error', !!isError);
+    }
+
+    function setHoursError(message) {
+      if (!hoursInput || !hoursError) return;
+      if (message) {
+        hoursError.textContent = message;
+        hoursError.hidden = false;
+        hoursInput.setAttribute('aria-invalid', 'true');
+      } else {
+        hoursError.textContent = '';
+        hoursError.hidden = true;
+        hoursInput.removeAttribute('aria-invalid');
+      }
+    }
+
+    function validateHours() {
+      if (!hoursInput) return true;
+      var raw = hoursInput.value;
+      var msg = '';
+      if (!raw) {
+        msg = 'Hours are required. Enter an integer between 1 and 8760 (inclusive).';
+      } else if (!/^\d+$/.test(raw)) {
+        msg = 'Hours must be a whole number between 1 and 8760 (inclusive).';
+      } else {
+        var n = Number(raw);
+        if (!Number.isFinite(n) || n < 1 || n > 8760) {
+          msg = 'Hours must be an integer between 1 and 8760 (inclusive); you entered ' + raw + '.';
+        }
+      }
+      setHoursError(msg);
+      return !msg;
+    }
+
+    if (hoursInput) {
+      hoursInput.addEventListener('input', function () {
+        if (hoursInput.getAttribute('aria-invalid') === 'true') validateHours();
+      });
+      hoursInput.addEventListener('blur', function () {
+        if (hoursInput.value !== '') validateHours();
+      });
+    }
+
+    if (gpuSelect) {
+      gpuSelect.addEventListener('change', function () {
+        var params = new URLSearchParams(new FormData(form));
+        params.set('gpu', gpuSelect.value);
+        params.delete('variant');
+        params.delete('action');
+        window.location.assign('/dashboard?' + params.toString());
+      });
+    }
+
     form.addEventListener('submit', function (event) {
       event.preventDefault();
-      var target = document.getElementById('preview-result');
-      var submit = form.querySelector('button[type="submit"]');
+      if (!validateHours()) {
+        setStatus('Preview not run: fix the Hours field (integer 1 to 8760 inclusive).', true);
+        if (hoursInput) hoursInput.focus();
+        return;
+      }
       if (!target) { form.submit(); return; }
-      var query = new URLSearchParams(new FormData(form)).toString();
+      var prevKeyEl = target.querySelector('[data-verdict-key]');
+      var prevKey = prevKeyEl ? prevKeyEl.getAttribute('data-verdict-key') : null;
+      var params = new URLSearchParams(new FormData(form));
+      var query = params.toString();
+      var gpuVal = params.get('gpu') || 'H100';
+      var variantVal = params.get('variant') || '';
+      var hoursVal = params.get('hours') || '';
+
       target.setAttribute('aria-busy', 'true');
-      if (submit) submit.setAttribute('aria-disabled', 'true');
+      target.classList.add('is-updating');
+      if (submit) {
+        submit.disabled = true;
+        submit.setAttribute('aria-disabled', 'true');
+        submit.classList.add('is-loading');
+        submit.textContent = 'Running preview…';
+      }
+      setStatus('Running preview for ' + gpuVal + (variantVal ? ' ' + variantVal : '') + ' · ' + hoursVal + 'h…', false);
+
       fetch('/partials/preview?' + query, {
         headers: { 'Accept': 'text/html', 'X-Requested-With': 'fetch' },
         credentials: 'same-origin'
       }).then(function (res) {
-        return res.text().then(function (html) { return { ok: true, html: html }; });
+        return res.text().then(function (html) { return { status: res.status, ok: res.ok, html: html }; });
       }).then(function (result) {
         target.innerHTML = result.html;
         if (window.history && history.replaceState) {
           history.replaceState(null, '', '/dashboard?' + query);
         }
+        if (result.status === 400) {
+          setStatus('Preview parameters were rejected (HTTP 400) — see the error details below.', true);
+        } else if (!result.ok) {
+          setStatus('Preview request failed (HTTP ' + result.status + ') — please retry.', true);
+        } else {
+          var nextKeyEl = target.querySelector('[data-verdict-key]');
+          var nextKey = nextKeyEl ? nextKeyEl.getAttribute('data-verdict-key') : null;
+          if (prevKey && prevKey === nextKey) {
+            setStatus('Preview refreshed — verdict is unchanged for ' + gpuVal + ' ' + variantVal + ' (' + hoursVal + 'h). The result below is up to date.', false);
+          } else {
+            setStatus('Preview updated for ' + gpuVal + ' ' + variantVal + ' (' + hoursVal + 'h) — fresh result shown below.', false);
+          }
+        }
       }).catch(function () {
+        setStatus('Connection interrupted while refreshing — reloading the preview page…', true);
         window.location.assign('/dashboard?' + query);
       }).finally(function () {
         target.setAttribute('aria-busy', 'false');
-        if (submit) submit.removeAttribute('aria-disabled');
+        target.classList.remove('is-updating');
+        if (submit) {
+          submit.disabled = false;
+          submit.removeAttribute('aria-disabled');
+          submit.classList.remove('is-loading');
+          submit.textContent = submit.getAttribute('data-label-default') || 'Run free preview';
+        }
       });
     });
   });
+
+  (function initDocsSearch() {
+    var q = document.getElementById('docs-search');
+    if (!q) return;
+    var clearBtn = document.getElementById('docs-search-clear');
+    var kbd = q.parentElement ? q.parentElement.querySelector('kbd') : null;
+    var links = Array.prototype.slice.call(document.querySelectorAll('.docs-nav a'));
+    var groups = Array.prototype.slice.call(document.querySelectorAll('.docs-nav-group'));
+    var secs = Array.prototype.slice.call(document.querySelectorAll('.docs-main section[id]'));
+    var none = document.getElementById('docs-no-results');
+    var nav = document.querySelector('.docs-nav');
+    var sectionLinks = {};
+    links.forEach(function (a) {
+      var href = a.getAttribute('href') || '';
+      if (href.charAt(0) === '#') sectionLinks[href.slice(1)] = a;
+    });
+
+    function apply() {
+      var v = q.value.trim().toLowerCase();
+      var hasQuery = q.value.length > 0;
+      if (clearBtn) clearBtn.hidden = !hasQuery;
+      if (kbd) kbd.hidden = hasQuery;
+      var matched = 0;
+      var secHit = {};
+      secs.forEach(function (sec) {
+        var link = sectionLinks[sec.id];
+        var kw = link ? link.textContent + ' ' + (link.getAttribute('data-search') || '') : '';
+        var hay = (sec.textContent + ' ' + kw).toLowerCase();
+        var hit = !v || hay.indexOf(v) !== -1;
+        sec.hidden = !hit;
+        if (hit && v) {
+          sec.style.transitionDelay = '0ms';
+          sec.classList.remove('reveal-init');
+          sec.classList.add('reveal-in');
+        }
+        secHit[sec.id] = hit;
+        if (hit) matched++;
+      });
+      var visibleLinks = 0;
+      links.forEach(function (a) {
+        var href = a.getAttribute('href') || '';
+        var hit;
+        if (href.charAt(0) === '#') {
+          hit = !!secHit[href.slice(1)];
+        } else {
+          hit = !v || (a.textContent + ' ' + (a.getAttribute('data-search') || '')).toLowerCase().indexOf(v) !== -1;
+        }
+        a.hidden = !hit;
+        if (hit) visibleLinks++;
+      });
+      groups.forEach(function (g) {
+        var n = g.nextElementSibling, show = false;
+        while (n && !n.classList.contains('docs-nav-group')) {
+          if (n.tagName === 'A' && !n.hidden) show = true;
+          n = n.nextElementSibling;
+        }
+        g.hidden = !show;
+      });
+      if (none) none.hidden = !v || matched > 0;
+      if (nav) nav.hidden = visibleLinks === 0;
+    }
+
+    q.addEventListener('input', apply);
+    if (clearBtn) clearBtn.addEventListener('click', function () {
+      q.value = '';
+      apply();
+      q.focus();
+    });
+    document.addEventListener('keydown', function (e) {
+      var active = document.activeElement;
+      var tag = active && active.tagName ? active.tagName : '';
+      if (e.key === '/' && active !== q && !/INPUT|TEXTAREA|SELECT/.test(tag) && !(active && active.isContentEditable)) {
+        e.preventDefault();
+        q.focus();
+      }
+      if (e.key === 'Escape' && active === q) {
+        q.value = '';
+        apply();
+        q.blur();
+      }
+    });
+    apply();
+
+    if ('IntersectionObserver' in window) {
+      var io = new IntersectionObserver(function (es) {
+        es.forEach(function (en) {
+          if (en.isIntersecting) {
+            links.forEach(function (a) {
+              a.classList.toggle('active', a.getAttribute('href') === '#' + en.target.id);
+            });
+          }
+        });
+      }, { rootMargin: '-20% 0px -70% 0px' });
+      secs.forEach(function (sec) { io.observe(sec); });
+    }
+  })();
+
+  (function initMobileVerdictBar() {
+    var bar = document.querySelector('.mobile-verdict');
+    var hero = document.querySelector('.hero');
+    if (!bar || !hero) return;
+    var ticking = false;
+    function overlapsBar(box, barLeft, barRight, barTop) {
+      return !!box && box.width > 0 && box.height > 0 &&
+        box.bottom > barTop && box.top < window.innerHeight &&
+        box.right > barLeft && box.left < barRight;
+    }
+    function sync() {
+      ticking = false;
+      if (window.innerWidth > 760) {
+        bar.classList.remove('is-visible');
+        return;
+      }
+      var header = document.querySelector('.site-header');
+      var headerBottom = header ? header.getBoundingClientRect().bottom : 0;
+      var heroRect = hero.getBoundingClientRect();
+      var pastHero = heroRect.bottom <= headerBottom + 12;
+      var barRect = bar.getBoundingClientRect();
+      var barHeight = bar.offsetHeight || barRect.height || 74;
+      var bottomGap = parseFloat(window.getComputedStyle(bar).bottom) || 12;
+      var barTop = window.innerHeight - barHeight - bottomGap;
+      var barLeft = barRect.left > 0 ? barRect.left : 12;
+      var barRight = barRect.width > 0 ? barRect.right : window.innerWidth - 12;
+      var show = pastHero;
+      if (show) {
+        var controls = document.querySelectorAll('main a, main button, main input:not([type="hidden"]), main select, main summary, footer a, footer button');
+        for (var i = 0; i < controls.length; i++) {
+          if (bar.contains(controls[i])) continue;
+          var st = window.getComputedStyle(controls[i]);
+          if (st.display === 'none' || st.visibility === 'hidden') continue;
+          if (overlapsBar(controls[i].getBoundingClientRect(), barLeft, barRight, barTop)) {
+            show = false;
+            break;
+          }
+        }
+      }
+      bar.classList.toggle('is-visible', show);
+    }
+    function schedule() {
+      if (!ticking) {
+        ticking = true;
+        window.requestAnimationFrame(sync);
+      }
+    }
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule, { passive: true });
+    sync();
+  })();
+
   // Premium scroll reveal: elements start visible without JS; only armed here.
   try {
     var reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -2447,10 +2783,8 @@ mod tests {
         let empty_preview = crate::preview_from_comparison(&empty_comparison, &params);
         let empty_html = render_preview_result(&params, &empty_preview, "20000");
         assert!(empty_html.contains("No comparable quote found"));
-        assert!(empty_html
-            .contains("(quoteCount)</span><strong class=\"mono\">0</strong>"));
-        assert!(empty_html
-            .contains("(rejectedCount)</span><strong class=\"mono\">1</strong>"));
+        assert!(empty_html.contains("(quoteCount)</span><strong class=\"mono\">0</strong>"));
+        assert!(empty_html.contains("(rejectedCount)</span><strong class=\"mono\">1</strong>"));
         assert!(!empty_html.contains("$0.00"));
         assert!(empty_html.contains("0.02 USDC"));
         assert!(empty_html.contains("What stays locked"));
@@ -2458,13 +2792,17 @@ mod tests {
         let hours_err = crate::parse_quote_params(Some("hours=0")).unwrap_err();
         let (code, bad_partial) = render_preview_error(&hours_err);
         assert_eq!(code, StatusCode::BAD_REQUEST);
-        assert!(bad_partial
-            .contains("Parameter &#39;hours&#39; must be an integer between 1 and 8760"));
+        assert!(
+            bad_partial.contains("Parameter &#39;hours&#39; must be an integer between 1 and 8760")
+        );
 
         let status = json!({});
         let spot_err = crate::parse_quote_params(Some("billing=spot")).unwrap_err();
-        let (dash_code, dash_html) =
-            dashboard_page(Some("billing=spot"), &status, render_preview_error(&spot_err));
+        let (dash_code, dash_html) = dashboard_page(
+            Some("billing=spot"),
+            &status,
+            render_preview_error(&spot_err),
+        );
         assert_eq!(dash_code, StatusCode::BAD_REQUEST);
         assert!(dash_html.contains("spot/reserved quotes are not sourced yet"));
 
@@ -2481,17 +2819,33 @@ mod tests {
         assert!(a100_dash.contains("<option value=\"A100\" selected>A100</option>"));
         assert!(a100_dash.contains("RealCheapProvider"));
         assert!(!a100_dash.to_lowercase().contains("redacted"));
+        assert!(!a100_dash.contains("Load variants for selected GPU"));
+        assert!(!a100_dash.contains("name=\"action\""));
+        assert!(!a100_dash.contains("select name=\"billing\""));
+        assert!(a100_dash.contains("<input type=\"hidden\" name=\"billing\" value=\"on-demand\">"));
+        assert!(a100_dash.contains(">On-demand</span>"));
+        assert!(a100_dash.contains("min=\"1\" max=\"8760\""));
+        assert!(a100_dash.contains("id=\"hours-error\""));
+        assert!(a100_dash.contains("aria-describedby=\"hours-help hours-error\""));
+        assert!(a100_dash.contains("id=\"preview-status\""));
+        assert!(partial.contains("data-verdict-key="));
+        let invalid_hours_dash = dashboard_page(
+            Some("hours=0"),
+            &status,
+            render_preview_error("invalid hours"),
+        );
+        assert!(invalid_hours_dash
+            .1
+            .contains("Hours must be an integer between 1 and 8760 (inclusive).</p>"));
 
-        let mismatch_err =
-            crate::parse_quote_params(Some("gpu=RTX4090&variant=SXM")).unwrap_err();
+        let mismatch_err = crate::parse_quote_params(Some("gpu=RTX4090&variant=SXM")).unwrap_err();
         let (mismatch_code, mismatch_html) = render_preview_error(&mismatch_err);
         assert_eq!(mismatch_code, StatusCode::BAD_REQUEST);
         assert!(mismatch_html.contains("allowed variants for RTX4090"));
 
         let xss_raw = Some("hours=%3Cscript%3Ealert(1)%3C/script%3E");
         let xss_err = crate::parse_quote_params(xss_raw).unwrap_err();
-        let (_, xss_html) =
-            dashboard_page(xss_raw, &status, render_preview_error(&xss_err));
+        let (_, xss_html) = dashboard_page(xss_raw, &status, render_preview_error(&xss_err));
         assert!(!xss_html.contains("<script>alert(1)</script>"));
         assert!(xss_html.contains("&lt;script&gt;"));
     }
@@ -2569,5 +2923,12 @@ mod tests {
         assert!(page.contains("TESTNET-ONLY"));
         assert!(page.contains("This is not a mainnet payment."));
         assert!(page.contains(TESTNET_EXPLORER_URL));
+        assert!(TESTNET_EXPLORER_URL.starts_with("https://testnet.monadvision.com/tx/"));
+        assert!(!page.contains("monadexplorer"));
+        assert!(page.contains("MonadVision testnet explorer"));
+        assert!(!docs.contains("monadexplorer"));
+        assert!(docs.contains("id=\"docs-search-clear\""));
+        assert!(docs.contains("id=\"docs-no-results\""));
+        assert!(CSS.contains("[hidden] { display: none !important; }"));
     }
 }
