@@ -4,18 +4,20 @@ mod gateway;
 mod inference;
 mod perks;
 mod receipts;
+mod ui;
 mod x402;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{RawQuery, State};
-use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE, HOST};
+use axum::extract::{Request, RawQuery, State};
+use axum::http::header::{
+    HeaderName, HeaderValue, ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, VARY,
+};
 use axum::http::{StatusCode, Uri};
-use axum::response::{Html, IntoResponse, Response};
-use axum::extract::Request;
 use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -26,49 +28,6 @@ use x402::{
     USDC_ASSET,
 };
 
-const LANDING_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RackCite</title></head>
-<body>
-<main>
-  <h1>RackCite</h1>
-  <p>Sourced, comparable H100 GPU rental quotes for agents, paid per request via x402.</p>
-  <p>Price: 0.02 USDC (20000 atomic units, 6 decimals) on Monad mainnet (eip155:143). Every paid response settles on-chain and includes source URLs, check timestamps, and a settlement receipt.</p>
-  <ul>
-    <li><a href="/api/preview">GET /api/preview</a> — free redacted sample (no exact prices)</li>
-    <li><a href="/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">GET /api/quote</a> — paid comparison (x402 v2)</li>
-    <li><a href="/receipts">GET /receipts</a> — public receipts (settled plus settlement attempts for reconciliation)</li>
-    <li><a href="/status">GET /status</a> — integration and RPC perk status</li>
-    <li><a href="/docs">GET /docs</a> and <a href="/openapi.json">GET /openapi.json</a> — API documentation</li>
-    <li><a href="/health">GET /health</a> — health check</li>
-  </ul>
-</main>
-</body>
-</html>"#;
-
-const DOCS_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RackCite API Docs</title></head>
-<body>
-<main>
-  <h1>RackCite API</h1>
-  <p>Machine-readable OpenAPI spec: <a href="/openapi.json">/openapi.json</a></p>
-  <p>Endpoint: <code>GET /api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</code></p>
-  <p>Parameters: <code>gpu</code> (H100, default H100), <code>hours</code> (integer 1..=8760, default 168), <code>variant</code> (SXM or PCIe, default SXM), <code>billing</code> (on-demand only; spot/reserved are not sourced yet; default on-demand).</p>
-  <ol>
-    <li>Unpaid requests receive HTTP 402 with a base64 <code>PAYMENT-REQUIRED</code> header and a matching x402 v2 JSON body (scheme <code>exact</code>, network <code>eip155:143</code>, amount <code>20000</code> atomic USDC).</li>
-    <li>Sign the payment requirements with an EIP-712 wallet supporting USDC (name <code>USDC</code>, version <code>2</code>) and retry with header <code>PAYMENT-SIGNATURE: base64(JSON.stringify(paymentPayload))</code>.</li>
-    <li>The server verifies and settles via the configured x402 facilitator. It fails closed: on any verify or settle failure you get another 402 and no quote data.</li>
-    <li>On success, the response body is the comparison JSON plus a <code>receipt</code> object, and the base64 <code>PAYMENT-RESPONSE</code> header carries the facilitator settle result.</li>
-  </ol>
-  <p>Only comparable quotes (same variant and billing model, with a source URL and check time) are ranked. Non-comparable listings are listed under <code>rejectedQuotes</code> (and explained in <code>notes</code>), never mixed into the ranking.</p>
-  <p>RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52. Free example: <a href="/api/replay"><code>GET /api/replay</code></a> — no payment. Returns a deterministic example comparison (Hyperstack $3.84/h = $645.12 vs RunPod Secure $4.39/h = $737.52 for 168h H100 SXM on-demand) with exact <code>sourcePassage</code> text and three cheaper non-comparable rows under <code>rejectedQuotes</code>. Live URLs: <a href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, mainnet quote challenge (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143, 0.02 USDC; no mainnet payment claimed): <a href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a>, receipts: <a href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>. Testnet only (Monad testnet eip155:10143): one x402 exact settle of 0.02 USDC proved the paid flow end to end — tx hash <code>0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c</code>, receipt <code>4e9c929b-e22c-4ac3-b3ea-3721b527d7b4</code>. This is not a mainnet payment. <code>GET /api/preview</code> is a redacted sample: exact prices and <code>sourcePassage</code> are omitted.</p>
-  <p>Every quote row carries <code>sourcePassage</code> (verbatim provider passage, GraphQL field reference, or a clearly labeled <code>curated-snapshot</code> summary), <code>sourcePassageKind</code> (<code>provider-page</code>, <code>live-api-field</code>, <code>curated-snapshot</code>, or <code>redacted</code>), and <code>snapshotHash</code> (<code>snapshotHashAlgorithm: "sha256"</code>). Canonical hash input (UTF-8, <code>|</code>-separated in exact order, where <code>priceCents</code> is rounded integer cents): <code>provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage</code>. Anyone can recompute the lowercase hex SHA-256 of this string and verify the quote snapshot. Gateway-refreshed rows also carry <code>evidenceId</code> and <code>requestId</code> when present.</p>
-  <p>Snapshot refresh: Lambda H100 SXM and Vast.ai typical H100 rates can be refreshed periodically through the configured research gateway, or on demand with <code>POST /admin/refresh-snapshot</code> (requires <code>x-admin-token</code> or <code>Authorization: Bearer</code>). Refreshed rows have <code>sourceType</code> <code>gateway-evidence</code> and include gateway <code>evidenceId</code>/<code>requestId</code> plus content <code>checkedAt</code>; failed or unrefreshed sources keep prior or curated rows. <code>GET /api/accuracy</code> reports label accuracy and the two independent inference passes.</p>
-</main>
-</body>
-</html>"#;
-
 struct AppState {
     cfg: X402Config,
     http_client: reqwest::Client,
@@ -78,11 +37,11 @@ struct AppState {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct QuoteParams {
-    gpu: String,
-    hours: u64,
-    variant: String,
-    billing: String,
+pub(crate) struct QuoteParams {
+    pub(crate) gpu: String,
+    pub(crate) hours: u64,
+    pub(crate) variant: String,
+    pub(crate) billing: String,
 }
 
 #[tokio::main]
@@ -151,15 +110,22 @@ async fn main() {
 
     let app = Router::new()
         .route("/", get(landing))
+        .route("/dashboard", get(dashboard))
+        .route("/partials/preview", get(preview_partial))
+        .route("/perks", get(perks_page))
         .route("/health", get(health))
         .route("/api/preview", get(preview))
         .route("/api/replay", get(replay))
         .route("/api/quote", get(quote))
         .route("/receipts", get(receipts_list))
+        .route("/api/receipts", get(receipts_json))
         .route("/openapi.json", get(openapi))
         .route("/docs", get(docs))
         .route("/status", get(status))
         .route("/api/accuracy", get(accuracy))
+        .route("/assets/logo-mark.png", get(logo_mark_asset))
+        .route("/assets/logo-owner.png", get(logo_owner_asset))
+        .route("/assets/banner.jpg", get(banner_asset))
         .route("/admin/refresh-snapshot", post(refresh_snapshot_admin))
         .fallback(not_found)
         .layer(middleware::from_fn(security_headers))
@@ -187,12 +153,75 @@ async fn security_headers(req: Request, next: Next) -> Response {
     resp
 }
 
-async fn landing() -> Html<&'static str> {
-    Html(LANDING_HTML)
+async fn landing(State(state): State<Arc<AppState>>) -> Html<String> {
+    let snapshot = state.snapshot_store.load().await;
+    Html(ui::landing_page(
+        &compare::replay_example(),
+        &snapshot.rows,
+        &state.cfg.price_atomic,
+    ))
 }
 
-async fn docs() -> Html<&'static str> {
-    Html(DOCS_HTML)
+async fn docs(State(state): State<Arc<AppState>>) -> Html<String> {
+    Html(ui::docs_page(
+        &inference::accuracy_report(),
+        &state.cfg.price_atomic,
+    ))
+}
+
+async fn dashboard(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let status = combined_status_json(&state.gateway_cfg, &state.snapshot_store).await;
+    let (code, html) = ui::dashboard_page(
+        raw_query.as_deref(),
+        &rfc3339_now(),
+        &status,
+        &state.cfg.price_atomic,
+    );
+    (code, Html(html)).into_response()
+}
+
+async fn preview_partial(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let (code, html) = ui::preview_partial(
+        raw_query.as_deref(),
+        &rfc3339_now(),
+        &state.cfg.price_atomic,
+    );
+    (code, Html(html)).into_response()
+}
+
+async fn perks_page(State(state): State<Arc<AppState>>) -> Html<String> {
+    let status = combined_status_json(&state.gateway_cfg, &state.snapshot_store).await;
+    let accuracy = inference::accuracy_report();
+    Html(ui::perks_page(&status, &accuracy))
+}
+
+fn embedded_asset_response(bytes: &'static [u8], mime: &'static str) -> Response {
+    let mut resp = bytes.into_response();
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400, immutable"),
+    );
+    resp
+}
+
+async fn logo_mark_asset() -> Response {
+    embedded_asset_response(ui::LOGO_MARK_PNG, "image/png")
+}
+
+async fn logo_owner_asset() -> Response {
+    embedded_asset_response(ui::LOGO_OWNER_PNG, "image/png")
+}
+
+async fn banner_asset() -> Response {
+    embedded_asset_response(ui::BANNER_JPG, "image/jpeg")
 }
 
 async fn health() -> impl IntoResponse {
@@ -301,7 +330,7 @@ async fn replay() -> impl IntoResponse {
     Json(compare::replay_example())
 }
 
-fn preview_json(now: &str, params: &QuoteParams) -> Value {
+pub(crate) fn preview_json(now: &str, params: &QuoteParams) -> Value {
     let samples = [
         "sample-provider-a (redacted)",
         "sample-provider-b (redacted)",
@@ -358,8 +387,34 @@ fn preview_json(now: &str, params: &QuoteParams) -> Value {
     })
 }
 
-async fn receipts_list(State(state): State<Arc<AppState>>) -> Response {
-    match state.store.list().await {
+/// Pure content-negotiation decision for GET /receipts.
+/// Explicit ?format=html / ?format=json win; otherwise HTML requires Accept to
+/// contain text/html and not application/json. All other clients get JSON.
+fn receipts_wants_html(raw_query: Option<&str>, accept: Option<&str>) -> bool {
+    if let Some(q) = raw_query {
+        for pair in q.split('&').filter(|p| !p.is_empty()) {
+            let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+            if form_decode(raw_key) == "format" {
+                let format = form_decode(raw_val);
+                if format.eq_ignore_ascii_case("json") {
+                    return false;
+                }
+                if format.eq_ignore_ascii_case("html") {
+                    return true;
+                }
+            }
+        }
+    }
+    accept
+        .map(|value| {
+            let lower = value.to_ascii_lowercase();
+            lower.contains("text/html") && !lower.contains("application/json")
+        })
+        .unwrap_or(false)
+}
+
+async fn receipts_json_response(store: &ReceiptStore) -> Response {
+    match store.list().await {
         Ok(receipts) => Json(json!({ "receipts": receipts })).into_response(),
         Err(err) => {
             eprintln!("failed to read receipts: {err}");
@@ -370,6 +425,37 @@ async fn receipts_list(State(state): State<Arc<AppState>>) -> Response {
                 .into_response()
         }
     }
+}
+
+async fn receipts_list(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw_query): RawQuery,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let accept = headers.get(ACCEPT).and_then(|v| v.to_str().ok());
+    let mut resp = if !receipts_wants_html(raw_query.as_deref(), accept) {
+        receipts_json_response(&state.store).await
+    } else {
+        match state.store.list().await {
+            Ok(receipts) => {
+                Html(ui::receipts_page(&receipts, &state.cfg.price_atomic)).into_response()
+            }
+            Err(err) => {
+                eprintln!("failed to read receipts: {err}");
+                (StatusCode::INTERNAL_SERVER_ERROR, Html(ui::receipts_error_page()))
+                    .into_response()
+            }
+        }
+    };
+    // Representation depends on Accept; keep shared caches from cross-serving
+    // HTML to JSON clients (or vice versa). ?format= is part of the URL.
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept"));
+    resp
+}
+
+async fn receipts_json(State(state): State<Arc<AppState>>) -> Response {
+    receipts_json_response(&state.store).await
 }
 
 fn payment_required_response(challenge: Value) -> Response {
@@ -572,7 +658,7 @@ async fn quote(
     resp
 }
 
-fn parse_quote_params(raw_query: Option<&str>) -> Result<QuoteParams, String> {
+pub(crate) fn parse_quote_params(raw_query: Option<&str>) -> Result<QuoteParams, String> {
     let mut found: HashMap<String, String> = HashMap::new();
     if let Some(q) = raw_query {
         for pair in q.split('&').filter(|p| !p.is_empty()) {
@@ -646,7 +732,7 @@ fn parse_quote_params(raw_query: Option<&str>) -> Result<QuoteParams, String> {
     })
 }
 
-fn form_decode(input: &str) -> String {
+pub(crate) fn form_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -676,50 +762,159 @@ fn form_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn quote_parameters_schema() -> Value {
+    json!([
+        { "name": "gpu", "in": "query", "schema": { "type": "string", "enum": ["H100"], "default": "H100" } },
+        { "name": "hours", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 168 } },
+        { "name": "variant", "in": "query", "schema": { "type": "string", "enum": ["SXM", "PCIe"], "default": "SXM" } },
+        { "name": "billing", "in": "query", "schema": { "type": "string", "enum": ["on-demand"], "default": "on-demand" } }
+    ])
+}
+
+fn receipts_json_content() -> Value {
+    json!({
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "receipts": { "type": "array", "items": { "$ref": "#/components/schemas/Receipt" } }
+                },
+                "required": ["receipts"]
+            }
+        }
+    })
+}
+
+fn html_response(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": { "text/html": { "schema": { "type": "string" } } }
+    })
+}
+
+fn html_asset_response(mime: &str) -> Value {
+    json!({
+        "200": {
+            "description": "Embedded asset",
+            "headers": {
+                "Cache-Control": { "description": "Public immutable caching", "schema": { "type": "string" } }
+            },
+            "content": { mime: { "schema": { "type": "string", "format": "binary" } } }
+        }
+    })
+}
+
 fn build_openapi() -> Value {
+    let error_content = json!({
+        "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+    });
     json!({
         "openapi": "3.1.0",
         "info": {
             "title": "RackCite API",
             "version": "1.0.0",
-            "description": "Sourced, comparable H100 GPU rental quotes paid via x402 (0.02 USDC on Monad mainnet eip155:143).",
+            "description": "Sourced, comparable H100 GPU rental quotes paid via x402 (0.02 USDC on Monad mainnet eip155:143), plus server-rendered HTML UI routes.",
         },
         "paths": {
-            "/": { "get": { "summary": "Landing page", "responses": { "200": { "description": "HTML landing page" } } } },
+            "/": {
+                "get": {
+                    "summary": "Landing page with replay verdict and comparable/rejected tables",
+                    "responses": { "200": html_response("HTML landing page") }
+                }
+            },
+            "/dashboard": {
+                "get": {
+                    "summary": "Server-rendered redacted preview console",
+                    "description": "Form GET target. Renders the redacted preview fragment or, on invalid parameters, a friendly rendered error panel with HTTP 400.",
+                    "parameters": quote_parameters_schema(),
+                    "responses": {
+                        "200": html_response("HTML dashboard with redacted preview result"),
+                        "400": html_response("HTML dashboard with rendered invalid_parameters error panel")
+                    }
+                }
+            },
+            "/partials/preview": {
+                "get": {
+                    "summary": "HTML fragment of the redacted preview result",
+                    "parameters": quote_parameters_schema(),
+                    "responses": {
+                        "200": html_response("HTML fragment of redacted preview rows and paid panel"),
+                        "400": html_response("HTML error fragment with invalid_parameters message")
+                    }
+                }
+            },
+            "/perks": {
+                "get": {
+                    "summary": "Perks, RPC, inference, analytics, and research-gateway status page",
+                    "responses": { "200": html_response("HTML perk status cards using combined_status_json values") }
+                }
+            },
             "/health": { "get": { "summary": "Health check", "responses": { "200": { "description": "Healthy" } } } },
-            "/api/preview": { "get": { "summary": "Free redacted sample comparison", "description": "Redacted sample with no exact prices or passages: rows have sourcePassage: null, sourcePassageKind: \"redacted\", snapshotHash (SHA-256 over redacted sample fields with priceCents 0), and snapshotHashAlgorithm: \"sha256\".", "responses": { "200": { "description": "Redacted sample with sourcePassage null and redacted snapshotHash (no exact prices)" } } } },
+            "/api/preview": {
+                "get": {
+                    "summary": "Free redacted sample comparison",
+                    "description": "Redacted sample with no exact prices or passages: rows have sourcePassage: null, sourcePassageKind: \"redacted\", snapshotHash (SHA-256 over redacted sample fields with priceCents 0), and snapshotHashAlgorithm: \"sha256\".",
+                    "parameters": quote_parameters_schema(),
+                    "responses": {
+                        "200": { "description": "Redacted sample with sourcePassage null and redacted snapshotHash (no exact prices)" },
+                        "400": { "description": "Invalid query parameters", "content": error_content }
+                    }
+                }
+            },
             "/api/replay": { "get": { "summary": "Free deterministic replay example with exact passages and hashes", "description": "RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52. Free fixed example comparison (no payment) with exact sourcePassage, sourcePassageKind, snapshotHash, snapshotHashAlgorithm and rejectedQuotes rows, plus wedge/verdict/proof links (live replay, unpaid mainnet 402 quote challenge with no mainnet payment claimed, receipts, and a testnet-only settlement on eip155:10143).", "responses": { "200": { "description": "Deterministic example comparison with exact passages and verifiable SHA-256 snapshot hashes" } } } },
             "/api/quote": {
                 "get": {
                     "summary": "Comparable sourced H100 quote comparison (x402 v2 paid)",
                     "description": "Current sourced comparison; each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage) and snapshotHashAlgorithm.",
-                    "parameters": [
-                        { "name": "gpu", "in": "query", "schema": { "type": "string", "enum": ["H100"], "default": "H100" } },
-                        { "name": "hours", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 168 } },
-                        { "name": "variant", "in": "query", "schema": { "type": "string", "enum": ["SXM", "PCIe"], "default": "SXM" } },
-                        { "name": "billing", "in": "query", "schema": { "type": "string", "enum": ["on-demand"], "default": "on-demand" } },
-                    ],
+                    "parameters": quote_parameters_schema(),
                     "responses": {
                         "200": {
                             "description": "Paid comparison with sourcePassage, snapshotHash and settlement receipt",
                             "headers": { "PAYMENT-RESPONSE": { "description": "Base64-encoded x402 settle result", "schema": { "type": "string" } } },
                         },
-                        "400": { "description": "Invalid query parameters or malformed PAYMENT-SIGNATURE" },
+                        "400": { "description": "Invalid query parameters (invalid_parameters) or malformed PAYMENT-SIGNATURE (invalid_payment_signature)", "content": error_content },
                         "402": {
                             "description": "x402 payment required (or payment failed verification/settlement; fails closed)",
                             "headers": { "PAYMENT-REQUIRED": { "description": "Base64-encoded payment requirements", "schema": { "type": "string" } } },
+                            "content": { "application/json": { "schema": { "type": "object", "required": ["x402Version", "error", "resource", "accepts"], "properties": { "x402Version": { "type": "integer" }, "error": { "type": "string" }, "resource": { "type": "object" }, "accepts": { "type": "array", "items": { "type": "object" } } } } } },
                         },
                     },
                 },
             },
             "/receipts": {
                 "get": {
-                    "summary": "Public settled receipt list",
-                    "responses": { "200": { "description": "Settled receipts", "content": { "application/json": { "schema": { "type": "object", "properties": { "receipts": { "type": "array", "items": { "$ref": "#/components/schemas/Receipt" } } } } } } } },
+                    "summary": "Public receipts (content-negotiated HTML or JSON)",
+                    "description": "Returns HTML only when Accept contains text/html and not application/json, unless ?format=html or ?format=json forces a representation. Otherwise returns unchanged {receipts:[...]} JSON.",
+                    "parameters": [
+                        { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["html", "json"] }, "description": "Force HTML or JSON output" },
+                        { "name": "Accept", "in": "header", "required": false, "schema": { "type": "string" }, "description": "text/html (without application/json) selects HTML when format is absent" }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Receipt records as JSON or HTML page",
+                            "content": {
+                                "application/json": receipts_json_content()["application/json"].clone(),
+                                "text/html": { "schema": { "type": "string" } }
+                            }
+                        },
+                        "500": { "description": "receipts_unavailable (JSON, or HTML page when HTML was negotiated)" }
+                    }
                 },
             },
+            "/api/receipts": {
+                "get": {
+                    "summary": "Always-JSON public receipts list",
+                    "responses": {
+                        "200": { "description": "Receipt records JSON regardless of Accept", "content": receipts_json_content() },
+                        "500": { "description": "receipts_unavailable", "content": error_content }
+                    }
+                }
+            },
+            "/assets/logo-mark.png": { "get": { "summary": "Embedded nav logo mark PNG", "responses": html_asset_response("image/png") } },
+            "/assets/logo-owner.png": { "get": { "summary": "Embedded full logo PNG", "responses": html_asset_response("image/png") } },
+            "/assets/banner.jpg": { "get": { "summary": "Embedded banner JPEG", "responses": html_asset_response("image/jpeg") } },
             "/openapi.json": { "get": { "summary": "OpenAPI specification", "responses": { "200": { "description": "OpenAPI 3.1 document" } } } },
-            "/docs": { "get": { "summary": "Human-readable API docs", "responses": { "200": { "description": "HTML documentation" } } } },
+            "/docs": { "get": { "summary": "Human-readable API docs", "responses": { "200": html_response("HTML documentation") } } },
             "/status": { "get": { "summary": "Integration, RPC perk, inference, and research-gateway snapshot status", "responses": { "200": { "description": "Honest status from environment configuration (no secrets)" } } } },
             "/api/accuracy": { "get": { "summary": "Label extraction accuracy report (deterministic baseline plus unmeasured model status)", "responses": { "200": { "description": "Baseline metrics and pending-approval/configured model status" } } } },
             "/admin/refresh-snapshot": {
@@ -738,36 +933,53 @@ fn build_openapi() -> Value {
         },
         "components": {
             "schemas": {
-                "Quote": {
+                "Error": {
                     "type": "object",
                     "properties": {
+                        "error": { "type": "string", "example": "invalid_parameters" },
+                        "message": { "type": "string" }
+                    },
+                    "required": ["error"]
+                },
+                "Quote": {
+                    "type": "object",
+                    "description": "Accepted, rejected, or redacted quote row. Preview rows use null for pricePerHourUsd, totalUsd, sourceUrl, and sourcePassage; rejected rows add rejectionReasons and comparable false.",
+                    "properties": {
                         "provider": { "type": "string" },
-                        "pricePerHourUsd": { "type": "number" },
-                        "totalUsd": { "type": "number" },
-                        "sourceUrl": { "type": "string" },
+                        "gpu": { "type": "string", "example": "H100" },
+                        "variant": { "type": "string", "example": "SXM" },
+                        "billing": { "type": "string", "example": "on-demand" },
+                        "pricePerHourUsd": { "type": ["number", "null"] },
+                        "totalUsd": { "type": ["number", "null"] },
+                        "sourceUrl": { "type": ["string", "null"] },
                         "checkedAt": { "type": "string" },
                         "sourceType": { "type": "string" },
                         "sourcePassage": { "type": ["string", "null"] },
-                        "sourcePassageKind": { "type": "string" },
-                        "snapshotHash": { "type": "string" },
-                        "snapshotHashAlgorithm": { "type": "string" },
+                        "sourcePassageKind": { "type": "string", "enum": ["provider-page", "live-api-field", "curated-snapshot", "redacted"] },
+                        "snapshotHash": { "type": "string", "description": "Lowercase hex SHA-256 of canonical snapshot fields" },
+                        "snapshotHashAlgorithm": { "type": "string", "example": "sha256" },
+                        "comparable": { "type": "boolean" },
+                        "redacted": { "type": "boolean", "description": "True only on redacted preview rows" },
+                        "rejectionReasons": { "type": "array", "items": { "type": "string" }, "description": "Present on rejectedQuotes rows only" },
                         "evidenceId": { "type": ["string", "null"], "description": "Research-gateway evidence id when refreshed via gateway" },
                         "requestId": { "type": ["string", "null"], "description": "Research-gateway request id when refreshed via gateway" }
-                    }
+                    },
+                    "required": ["provider", "gpu", "variant", "billing", "pricePerHourUsd", "totalUsd", "sourceUrl", "checkedAt", "sourceType", "sourcePassage", "sourcePassageKind", "snapshotHash", "snapshotHashAlgorithm"]
                 },
                 "Receipt": {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string" },
-                        "txHash": { "type": "string" },
+                        "txHash": { "type": "string", "description": "Transaction hash, or empty string until a transaction is known" },
                         "payer": { "type": ["string", "null"] },
                         "amount": { "type": "string", "example": DEFAULT_PRICE_ATOMIC },
                         "network": { "type": "string", "example": NETWORK },
                         "asset": { "type": "string", "example": USDC_ASSET },
                         "resource": { "type": "string" },
                         "settledAt": { "type": "string", "format": "date-time" },
+                        "status": { "type": "string", "example": "settled", "description": "Lifecycle status: settled, settlement_attempted, settlement_unknown:<attemptId>, or settlement_pending:<attemptId>" }
                     },
-                    "required": ["id", "txHash", "payer", "amount", "network", "asset", "resource", "settledAt"],
+                    "required": ["id", "txHash", "payer", "amount", "network", "asset", "resource", "settledAt", "status"],
                 },
             },
         },
@@ -865,10 +1077,12 @@ mod tests {
         assert!(replay_desc.starts_with(
             "RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52."
         ));
-        assert!(DOCS_HTML
+        let docs_html =
+            ui::docs_page(&inference::accuracy_report_with_keys(None, None), "20000");
+        assert!(docs_html
             .contains("0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c"));
-        assert!(DOCS_HTML.contains("This is not a mainnet payment."));
-        assert!(DOCS_HTML.contains("https://rackcite.sieralabs.com/receipts"));
+        assert!(docs_html.contains("This is not a mainnet payment."));
+        assert!(docs_html.contains("https://rackcite.sieralabs.com/receipts"));
         assert!(spec["paths"]["/api/preview"]["get"]["description"]
             .as_str()
             .unwrap()
@@ -877,8 +1091,46 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("snapshotHash"));
-        assert!(DOCS_HTML.contains("/api/replay"));
-        assert!(DOCS_HTML.contains("priceCents"));
+        assert!(docs_html.contains("/api/replay"));
+        assert!(docs_html.contains("priceCents"));
+    }
+
+    #[test]
+    fn receipts_negotiation_preserves_json_contract() {
+        // API clients (curl default, JSON accept, no accept) keep JSON.
+        assert!(!receipts_wants_html(None, Some("*/*")));
+        assert!(!receipts_wants_html(None, Some("application/json")));
+        assert!(!receipts_wants_html(None, None));
+        assert!(!receipts_wants_html(
+            None,
+            Some("text/html, application/json")
+        ));
+        // Browsers get HTML; explicit format wins over Accept.
+        assert!(receipts_wants_html(
+            None,
+            Some("text/html,application/xhtml+xml")
+        ));
+        assert!(receipts_wants_html(Some("format=html"), Some("*/*")));
+        assert!(!receipts_wants_html(
+            Some("format=json"),
+            Some("text/html")
+        ));
+        let spec = build_openapi();
+        for path in [
+            "/",
+            "/dashboard",
+            "/partials/preview",
+            "/perks",
+            "/docs",
+            "/receipts",
+            "/api/receipts",
+            "/assets/logo-mark.png",
+            "/assets/logo-owner.png",
+            "/assets/banner.jpg",
+        ] {
+            assert!(spec["paths"][path].is_object(), "missing OpenAPI path {path}");
+        }
+        assert!(spec["components"]["schemas"]["Receipt"]["properties"]["status"].is_object());
     }
 
     #[tokio::test]

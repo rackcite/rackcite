@@ -3,6 +3,7 @@ WORKDIR /app
 
 COPY Cargo.toml ./
 COPY src ./src
+COPY assets ./assets
 COPY data/quotes.json ./data/quotes.json
 COPY data/labels.json ./data/labels.json
 
