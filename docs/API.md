@@ -18,14 +18,14 @@ check each row's `checkedAt` before renting.
 | Method | Path | Payment | Description |
 | --- | --- | --- | --- |
 | `GET` | `/` | Free | Landing page with the example verdict and cited price table |
-| `GET` | `/dashboard` | Free | Preview console (redacted preview, paid-quote panel, status summary) |
-| `GET` | `/partials/preview` | Free | HTML fragment of the redacted preview result (used by the dashboard) |
+| `GET` | `/dashboard` | Free | Preview console (real cheapest limited verdict, locked items list, paid-quote panel, status summary) |
+| `GET` | `/partials/preview` | Free | HTML fragment of the real limited verdict (cheapest row only), locked list, and paid panel (used by the dashboard) |
 | `GET` | `/receipts` | Free | Receipts page for browsers; JSON for API clients (see negotiation below) |
 | `GET` | `/api/receipts` | Free | Always JSON: `{"receipts":[...]}` |
 | `GET` | `/perks` | Free | Provider/perk status page (honest pending/fallback labels) |
 | `GET` | `/docs` | Free | Human-readable API documentation |
 | `GET` | `/health` | Free | `{"ok":true,"service":"rackcite"}` |
-| `GET` | `/api/preview` | Free | Redacted sample comparison (no exact prices or passages) |
+| `GET` | `/api/preview` | Free | Limited preview (`limited: true`): real cheapest comparable verdict and cheapest row only; full ranking, other prices, and source details locked |
 | `GET` | `/api/replay` | Free | Deterministic H100 SXM example with exact passages, hashes, rejected rows |
 | `GET` | `/api/catalog` | Free | GPU/variant catalog with memoryGb and mapped live providers (`{gpus, count, variantCount, notes}`) |
 | `GET` | `/api/quote` | x402 0.02 USDC | Current sourced comparable comparison + settlement receipt |
@@ -113,6 +113,7 @@ Constants: network `eip155:143`, USDC asset
 ```bash
 BASE=https://rackcite.sieralabs.com
 
+# Free limited preview: real cheapest verdict; other provider prices and sources locked
 curl -s "$BASE/api/preview?gpu=H100&hours=168&variant=SXM&billing=on-demand"
 curl -s "$BASE/api/catalog"
 curl -s "$BASE/api/preview?gpu=RTX4090"   # variant defaults to standard
@@ -123,6 +124,40 @@ curl -s "$BASE/status"
 curl -s "$BASE/api/accuracy"
 ```
 
+## Free limited preview (`GET /api/preview`)
+
+`/api/preview` runs the same comparison engine as paid `GET /api/quote`
+and returns a limited projection for the exact requested `gpu`, `variant`,
+`hours`, and `billing`:
+
+- Top-level flags and metadata: `limited: true`, `redacted: false`, `gpu`,
+  `variant`, `hours`, `billing`, `generatedAt`.
+- `verdict`: `cheapestProvider`, `pricePerHourUsd`, `totalUsd`,
+  `savingsVsMostExpensiveUsd`, `quoteCount` (comparable quotes checked),
+  `rejectedCount` (rejected as non-comparable), `checkedAt`, and `sourceType`
+  from the real cheapest comparable row. `cheapestProvider` and
+  `savingsVsMostExpensiveUsd` are also mirrored at the top level.
+- `quotes`: an array of **at most one** row — only the real cheapest comparable
+  row — with only the keys `provider`, `pricePerHourUsd`, `totalUsd`,
+  `checkedAt`, `sourceType`, and `comparable`. Keys such as `sourceUrl`,
+  `sourcePassage`, `sourcePassageKind`, `snapshotHash`,
+  `snapshotHashAlgorithm`, `evidenceId`, `requestId`, and repeated
+  `gpu`/`variant`/`billing` are omitted from preview rows.
+- `locked`: `["full ranking", "other provider prices", "sourceUrl",
+  "sourcePassage", "snapshotHash", "rejectedQuotes detail"]`.
+- `notes`: honest preview notes (the full comparison's `notes` are never
+  passed through, since they can mention other providers or prices).
+- Zero-quote case: when no comparable quote exists right now, `quotes` is
+  `[]`, `quoteCount` is `0`, the verdict price/provider/`checkedAt`/`sourceType`
+  fields and `savingsVsMostExpensiveUsd` are `null`, and `notes` state honestly
+  that no comparable quote was found and nothing was invented.
+
+Paid `GET /api/quote` unlocks the full ranking, other provider prices, exact
+source URLs and passages, and verifiable snapshot hashes for **0.02 USDC**
+(`20000` atomic units) on `eip155:143` via x402 v2. Free `GET /api/replay` is
+a fixed example with exact passages and hashes. `/dashboard` and
+`/partials/preview` render this same limited verdict in HTML.
+
 ## Comparable-only ranking
 
 Only rows matching the requested GPU, variant, and billing mode — with a
@@ -132,11 +167,12 @@ Cheaper non-comparable rows appear only in `rejectedQuotes` with
 the ranking. `cheapestProvider` and `savingsVsMostExpensiveUsd` describe
 the ranked set only.
 
-Every row carries `sourceUrl`, `checkedAt`, `sourceType`, `sourcePassage`,
-`sourcePassageKind` (`provider-page`, `live-api-field`, `curated-snapshot`,
-or `redacted` in preview), `snapshotHash`, and `snapshotHashAlgorithm:
-"sha256"`. The hash is the lowercase hex SHA-256 of the UTF-8 canonical
-string:
+Every row from `/api/quote` and `/api/replay` carries `sourceUrl`,
+`checkedAt`, `sourceType`, `sourcePassage`, `sourcePassageKind`
+(`provider-page`, `live-api-field`, or `curated-snapshot`), `snapshotHash`,
+and `snapshotHashAlgorithm: "sha256"`. (`/api/preview` omits source/hash keys
+and returns only the reduced cheapest row described above.) The hash is
+the lowercase hex SHA-256 of the UTF-8 canonical string:
 
 ```text
 provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage
