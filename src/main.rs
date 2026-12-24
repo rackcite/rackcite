@@ -124,7 +124,7 @@ async fn main() {
         .route("/openapi.json", get(openapi))
         .route("/llms.txt", get(llms_txt))
         .route("/.well-known/x402", get(well_known_x402))
-        .route("/mcp", post(mcp))
+        .route("/mcp", get(mcp_info).post(mcp))
         .route("/docs", get(docs))
         .route("/status", get(status))
         .route("/api/accuracy", get(accuracy))
@@ -363,6 +363,28 @@ async fn llms_txt() -> impl IntoResponse {
 }
 async fn well_known_x402(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({"x402Version":2,"service":"RackCite","description":"Cheapest comparable GPU quote, cited","resources":[{"resource":"https://rackcite.sieralabs.com/api/quote","method":"GET","scheme":"exact","network":NETWORK,"asset":USDC_ASSET,"amount":state.cfg.price_atomic,"priceUsdc":"0.02","payTo":state.cfg.pay_to}],"free":["/api/preview","/api/replay","/api/catalog","/llms.txt","/openapi.json"],"mcp":"https://rackcite.sieralabs.com/mcp"}))
+}
+async fn mcp_info(headers: axum::http::HeaderMap) -> Response {
+    // Streamable HTTP clients probe GET for an event stream; this server
+    // does not offer one, so say so instead of returning JSON they cannot use.
+    let wants_event_stream = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.contains("text/event-stream"))
+        .unwrap_or(false);
+    if wants_event_stream {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    Json(json!({
+        "service": "RackCite MCP",
+        "transport": "JSON-RPC 2.0 over HTTP POST",
+        "endpoint": "/mcp",
+        "methods": ["initialize", "tools/list", "tools/call"],
+        "tools": ["gpu_catalog", "preview_verdict", "replay_example", "quote_challenge"],
+        "note": "Send JSON-RPC requests with POST; this GET response only describes the endpoint.",
+        "docs": "/docs"
+    }))
+    .into_response()
 }
 async fn mcp(State(state): State<Arc<AppState>>, Json(req): Json<Value>) -> impl IntoResponse {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -1165,7 +1187,7 @@ fn build_openapi() -> Value {
             "/assets/three.module.min.js": { "get": { "summary": "Vendored Three.js 0.170.0 module for the landing hero", "responses": html_asset_response("text/javascript") } },
             "/llms.txt": { "get": { "summary": "Agent-readable service summary", "responses": { "200": { "description": "text/plain llms.txt" } } } },
             "/.well-known/x402": { "get": { "summary": "x402 discovery document", "responses": { "200": { "description": "Paid resource terms" } } } },
-            "/mcp": { "post": { "summary": "MCP JSON-RPC tools/list and tools/call (catalog, preview, replay, quote challenge)", "responses": { "200": { "description": "JSON-RPC response" } } } },
+            "/mcp": { "get": { "summary": "MCP endpoint description (JSON-RPC itself is POST)", "responses": { "200": { "description": "Endpoint, methods, and tools" } } }, "post": { "summary": "MCP JSON-RPC tools/list and tools/call (catalog, preview, replay, quote challenge)", "responses": { "200": { "description": "JSON-RPC response" } } } },
             "/openapi.json": { "get": { "summary": "OpenAPI specification", "responses": { "200": { "description": "OpenAPI 3.1 document" } } } },
             "/docs": { "get": { "summary": "Human-readable API docs", "responses": { "200": html_response("HTML documentation") } } },
             "/status": { "get": { "summary": "Integration, RPC perk, inference, and research-gateway snapshot status", "responses": { "200": { "description": "Honest status from environment configuration (no secrets)" } } } },
