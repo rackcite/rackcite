@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const RUNPOD_GRAPHQL_URL: &str = "https://api.runpod.io/graphql";
@@ -20,6 +21,10 @@ pub struct QuoteRow {
     pub checked_at: String,
     #[serde(default = "default_source_type")]
     pub source_type: String,
+    #[serde(default)]
+    pub source_passage: String,
+    #[serde(default)]
+    pub source_passage_kind: String,
 }
 
 fn default_source_type() -> String {
@@ -33,11 +38,95 @@ struct CuratedFile {
 
 struct ScoredQuote {
     provider: String,
+    gpu: String,
+    variant: String,
+    billing: String,
     price_cents: i64,
     total_cents: i64,
     source_url: String,
     checked_at: String,
     source_type: String,
+    source_passage: String,
+    source_passage_kind: String,
+}
+
+/// Effective source passage and its kind. When `source_passage` is empty we
+/// synthesize a clearly labeled deterministic snapshot description so callers
+/// never mistake generated text for a verbatim provider quote.
+fn effective_passage(row: &QuoteRow) -> (String, String) {
+    if row.source_passage.is_empty() {
+        (
+            format!(
+                "{} {} {} {}: ${:.2} per GPU-hour (checked {}, source {})",
+                row.provider,
+                row.gpu,
+                row.variant,
+                row.billing,
+                row.price_per_hour_usd,
+                row.checked_at,
+                row.source_url
+            ),
+            "curated-snapshot".to_string(),
+        )
+    } else {
+        let kind = if row.source_passage_kind.is_empty() {
+            "curated-snapshot".to_string()
+        } else {
+            row.source_passage_kind.clone()
+        };
+        (row.source_passage.clone(), kind)
+    }
+}
+
+/// Canonical snapshot string (UTF-8, `|`-separated in exact order):
+/// `provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage`
+/// where `priceCents` is the rounded integer cents (`(price * 100.0).round() as i64`).
+/// `snapshotHash` is the lowercase hex SHA-256 digest of these exact bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_snapshot_string(
+    provider: &str,
+    gpu: &str,
+    variant: &str,
+    billing: &str,
+    price_cents: i64,
+    source_url: &str,
+    checked_at: &str,
+    source_type: &str,
+    source_passage_kind: &str,
+    source_passage: &str,
+) -> String {
+    format!(
+        "{provider}|{gpu}|{variant}|{billing}|{price_cents}|{source_url}|{checked_at}|{source_type}|{source_passage_kind}|{source_passage}"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_hash(
+    provider: &str,
+    gpu: &str,
+    variant: &str,
+    billing: &str,
+    price_cents: i64,
+    source_url: &str,
+    checked_at: &str,
+    source_type: &str,
+    source_passage_kind: &str,
+    source_passage: &str,
+) -> String {
+    let canonical = canonical_snapshot_string(
+        provider,
+        gpu,
+        variant,
+        billing,
+        price_cents,
+        source_url,
+        checked_at,
+        source_type,
+        source_passage_kind,
+        source_passage,
+    );
+    let digest = Sha256::digest(canonical.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Entry point required by the backend contract.
@@ -48,7 +137,9 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
     let mut candidates = match load_curated_rows() {
         Ok(rows) => rows,
         Err(err) => {
-            notes.push(format!("Could not load curated snapshot data/quotes.json: {err}."));
+            notes.push(format!(
+                "Could not load curated snapshot data/quotes.json: {err}."
+            ));
             Vec::new()
         }
     };
@@ -100,7 +191,15 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
             .to_string(),
     );
 
-    build_comparison(gpu, hours, variant, billing, candidates, notes, &generated_at)
+    build_comparison(
+        gpu,
+        hours,
+        variant,
+        billing,
+        candidates,
+        notes,
+        &generated_at,
+    )
 }
 
 /// Pure filtering, sorting and money math (no network or clock access).
@@ -114,6 +213,7 @@ pub fn build_comparison(
     generated_at: &str,
 ) -> Value {
     let mut comparable: Vec<ScoredQuote> = Vec::new();
+    let mut rejected_quotes: Vec<Value> = Vec::new();
     let mut skipped_other_gpu = 0usize;
 
     for row in candidates {
@@ -134,6 +234,10 @@ pub fn build_comparison(
             reasons.push(format!("invalid price {}", row.price_per_hour_usd));
         }
 
+        let price_cents = (row.price_per_hour_usd * 100.0).round() as i64;
+        let total_cents = (row.price_per_hour_usd * hours as f64 * 100.0).round() as i64;
+        let (source_passage, source_passage_kind) = effective_passage(&row);
+
         if !reasons.is_empty() {
             notes.push(format!(
                 "Rejected {} ({} {} {}, ${:.2}/h, sourceType {}): {}.",
@@ -145,18 +249,50 @@ pub fn build_comparison(
                 row.source_type,
                 reasons.join("; ")
             ));
+            let hash = snapshot_hash(
+                &row.provider,
+                &row.gpu,
+                &row.variant,
+                &row.billing,
+                price_cents,
+                &row.source_url,
+                &row.checked_at,
+                &row.source_type,
+                &source_passage_kind,
+                &source_passage,
+            );
+            rejected_quotes.push(json!({
+                "provider": row.provider,
+                "gpu": row.gpu,
+                "variant": row.variant,
+                "billing": row.billing,
+                "pricePerHourUsd": price_cents as f64 / 100.0,
+                "totalUsd": total_cents as f64 / 100.0,
+                "sourceUrl": row.source_url,
+                "checkedAt": row.checked_at,
+                "sourceType": row.source_type,
+                "sourcePassage": source_passage,
+                "sourcePassageKind": source_passage_kind,
+                "snapshotHash": hash,
+                "snapshotHashAlgorithm": "sha256",
+                "comparable": false,
+                "rejectionReasons": reasons,
+            }));
             continue;
         }
 
-        let price_cents = (row.price_per_hour_usd * 100.0).round() as i64;
-        let total_cents = (row.price_per_hour_usd * hours as f64 * 100.0).round() as i64;
         comparable.push(ScoredQuote {
             provider: row.provider,
+            gpu: row.gpu,
+            variant: row.variant,
+            billing: row.billing,
             price_cents,
             total_cents,
             source_url: row.source_url,
             checked_at: row.checked_at,
             source_type: row.source_type,
+            source_passage,
+            source_passage_kind,
         });
     }
 
@@ -190,13 +326,33 @@ pub fn build_comparison(
     let quotes: Vec<Value> = comparable
         .into_iter()
         .map(|q| {
+            let hash = snapshot_hash(
+                &q.provider,
+                &q.gpu,
+                &q.variant,
+                &q.billing,
+                q.price_cents,
+                &q.source_url,
+                &q.checked_at,
+                &q.source_type,
+                &q.source_passage_kind,
+                &q.source_passage,
+            );
             json!({
                 "provider": q.provider,
+                "gpu": q.gpu,
+                "variant": q.variant,
+                "billing": q.billing,
                 "pricePerHourUsd": q.price_cents as f64 / 100.0,
                 "totalUsd": q.total_cents as f64 / 100.0,
                 "sourceUrl": q.source_url,
                 "checkedAt": q.checked_at,
                 "sourceType": q.source_type,
+                "sourcePassage": q.source_passage,
+                "sourcePassageKind": q.source_passage_kind,
+                "snapshotHash": hash,
+                "snapshotHashAlgorithm": "sha256",
+                "comparable": true,
             })
         })
         .collect();
@@ -208,10 +364,125 @@ pub fn build_comparison(
         "billing": billing,
         "generatedAt": generated_at,
         "quotes": quotes,
+        "rejectedQuotes": rejected_quotes,
         "cheapestProvider": cheapest_provider,
         "savingsVsMostExpensiveUsd": savings_usd,
         "notes": notes,
     })
+}
+
+/// Fixed, deterministic free example for `GET /api/replay` (no clock, no network).
+pub fn replay_example() -> Value {
+    let checked_at = "2026-12-24T00:00:00Z";
+    let hyperstack_url = "https://www.hyperstack.cloud/nvidia-h100-sxm";
+    let candidates = vec![
+        QuoteRow {
+            provider: "Hyperstack".to_string(),
+            gpu: "H100".to_string(),
+            variant: "SXM".to_string(),
+            billing: "on-demand".to_string(),
+            price_per_hour_usd: 3.84,
+            source_url: hyperstack_url.to_string(),
+            checked_at: checked_at.to_string(),
+            source_type: "curated".to_string(),
+            source_passage: "NVIDIA H100 SXM is available on demand from $3.84 per hour.".to_string(),
+            source_passage_kind: "provider-page".to_string(),
+        },
+        QuoteRow {
+            provider: "RunPod Secure".to_string(),
+            gpu: "H100".to_string(),
+            variant: "SXM".to_string(),
+            billing: "on-demand".to_string(),
+            price_per_hour_usd: 4.39,
+            source_url: "https://www.runpod.io/gpu-models/h100-sxm".to_string(),
+            checked_at: checked_at.to_string(),
+            source_type: "curated".to_string(),
+            source_passage: "Rent NVIDIA H100 SXM GPUs from $4.39 /hr".to_string(),
+            source_passage_kind: "provider-page".to_string(),
+        },
+        QuoteRow {
+            provider: "Hyperstack".to_string(),
+            gpu: "H100".to_string(),
+            variant: "PCIe".to_string(),
+            billing: "on-demand".to_string(),
+            price_per_hour_usd: 2.70,
+            source_url: hyperstack_url.to_string(),
+            checked_at: checked_at.to_string(),
+            source_type: "curated".to_string(),
+            source_passage: "On Hyperstack, the NVIDIA H100 costs $2.70/hour for PCIe, $2.80/hour for PCIe with NVLink and $3.84/hour for SXM.".to_string(),
+            source_passage_kind: "provider-page".to_string(),
+        },
+        QuoteRow {
+            provider: "Hyperstack".to_string(),
+            gpu: "H100".to_string(),
+            variant: "SXM".to_string(),
+            billing: "reserved".to_string(),
+            price_per_hour_usd: 2.72,
+            source_url: hyperstack_url.to_string(),
+            checked_at: checked_at.to_string(),
+            source_type: "curated".to_string(),
+            source_passage: "On Hyperstack, reserved NVIDIA H100 SXM is from $2.72 per hour against $3.84 on demand.".to_string(),
+            source_passage_kind: "provider-page".to_string(),
+        },
+        QuoteRow {
+            provider: "RunPod Secure".to_string(),
+            gpu: "H100".to_string(),
+            variant: "PCIe".to_string(),
+            billing: "on-demand".to_string(),
+            price_per_hour_usd: 2.89,
+            source_url: "https://www.runpod.io/pricing".to_string(),
+            checked_at: checked_at.to_string(),
+            source_type: "curated".to_string(),
+            source_passage: String::new(),
+            source_passage_kind: String::new(),
+        },
+    ];
+
+    let notes = vec![
+        "Fixed example snapshot checked 2026-12-24 (generatedAt 2026-12-24T00:00:00Z), not a live quote; confirm current rates and availability on each sourceUrl before renting.".to_string(),
+        "Rejected rows are cheaper but not comparable (different variant or billing) and are never ranked; they appear only in rejectedQuotes with rejectionReasons.".to_string(),
+        "Paid GET /api/quote returns current sourced comparison (with live RunPod pricing where available).".to_string(),
+    ];
+
+    let mut out = build_comparison(
+        "H100",
+        168,
+        "SXM",
+        "on-demand",
+        candidates,
+        notes,
+        "2026-12-24T00:00:00Z",
+    );
+    if let Value::Object(ref mut map) = out {
+        map.insert(
+            "wedge".to_string(),
+            json!("RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price."),
+        );
+        map.insert(
+            "verdict".to_string(),
+            json!("Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52."),
+        );
+        map.insert(
+            "proof".to_string(),
+            json!({
+                "liveReplayUrl": "https://rackcite.sieralabs.com/api/replay",
+                "mainnetQuoteChallengeUrl": "https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand",
+                "mainnetQuoteChallenge": "Unpaid GET returns the live HTTP 402 x402 challenge on Monad mainnet (eip155:143, 0.02 USDC). No mainnet payment or settlement is claimed.",
+                "receiptsUrl": "https://rackcite.sieralabs.com/receipts",
+                "testnetSettlement": {
+                    "label": "Testnet only (Monad testnet eip155:10143): one x402 exact settle of 0.02 USDC proved the paid flow end to end. This is not a mainnet payment.",
+                    "network": "eip155:10143",
+                    "amountUsdc": "0.02",
+                    "txHash": "0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c",
+                    "receiptId": "4e9c929b-e22c-4ac3-b3ea-3721b527d7b4"
+                }
+            }),
+        );
+        map.insert("replay".to_string(), json!(true));
+        map.insert("free".to_string(), json!(true));
+        map.insert("example".to_string(), json!(true));
+    }
+    out
 }
 
 fn load_curated_rows() -> Result<Vec<QuoteRow>, String> {
@@ -237,7 +508,10 @@ fn runpod_gpu_type_id(variant: &str) -> Option<&'static str> {
     }
 }
 
-async fn fetch_live_runpod(client: &reqwest::Client, variant: &str) -> Result<Vec<QuoteRow>, String> {
+async fn fetch_live_runpod(
+    client: &reqwest::Client,
+    variant: &str,
+) -> Result<Vec<QuoteRow>, String> {
     let target_id = runpod_gpu_type_id(variant)
         .ok_or_else(|| format!("no live RunPod mapping for variant '{variant}'"))?;
 
@@ -302,29 +576,39 @@ fn parse_runpod_live(
     let mut rows = Vec::new();
     if let Some(price) = entry.get("securePrice").and_then(Value::as_f64) {
         if price.is_finite() && price > 0.0 {
+            let rounded_price = (price * 100.0).round() / 100.0;
             rows.push(QuoteRow {
                 provider: "RunPod Secure".to_string(),
                 gpu: "H100".to_string(),
                 variant: variant.to_string(),
                 billing: "on-demand".to_string(),
-                price_per_hour_usd: (price * 100.0).round() / 100.0,
+                price_per_hour_usd: rounded_price,
                 source_url: RUNPOD_SOURCE_URL.to_string(),
                 checked_at: checked_at.to_string(),
                 source_type: "live-api".to_string(),
+                source_passage: format!(
+                    "gpuTypes[id=\"{target_id}\"].securePrice = {rounded_price:.2}"
+                ),
+                source_passage_kind: "live-api-field".to_string(),
             });
         }
     }
     if let Some(price) = entry.get("communityPrice").and_then(Value::as_f64) {
         if price.is_finite() && price > 0.0 {
+            let rounded_price = (price * 100.0).round() / 100.0;
             rows.push(QuoteRow {
                 provider: "RunPod Community".to_string(),
                 gpu: "H100".to_string(),
                 variant: variant.to_string(),
                 billing: "on-demand".to_string(),
-                price_per_hour_usd: (price * 100.0).round() / 100.0,
+                price_per_hour_usd: rounded_price,
                 source_url: RUNPOD_SOURCE_URL.to_string(),
                 checked_at: checked_at.to_string(),
                 source_type: "live-api".to_string(),
+                source_passage: format!(
+                    "gpuTypes[id=\"{target_id}\"].communityPrice = {rounded_price:.2}"
+                ),
+                source_passage_kind: "live-api-field".to_string(),
             });
         }
     }
@@ -380,6 +664,8 @@ mod tests {
             source_url: "https://example.test/pricing".to_string(),
             checked_at: "2026-12-24T00:00:00Z".to_string(),
             source_type: "curated".to_string(),
+            source_passage: String::new(),
+            source_passage_kind: String::new(),
         }
     }
 
@@ -409,16 +695,14 @@ mod tests {
         assert_eq!(quotes[1]["provider"], "Lambda");
 
         let notes = out["notes"].as_array().unwrap();
-        assert!(notes.iter().any(|n| n
-            .as_str()
-            .unwrap()
-            .contains("Rejected RunPod Secure")
-            && n.as_str().unwrap().contains("variant PCIe != SXM")));
-        assert!(notes.iter().any(|n| n
-            .as_str()
-            .unwrap()
-            .contains("Rejected SpotHost")
-            && n.as_str().unwrap().contains("billing spot != on-demand")));
+        assert!(notes
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("Rejected RunPod Secure")
+                && n.as_str().unwrap().contains("variant PCIe != SXM")));
+        assert!(notes
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("Rejected SpotHost")
+                && n.as_str().unwrap().contains("billing spot != on-demand")));
         assert!(notes.iter().any(|n| n
             .as_str()
             .unwrap()
@@ -528,6 +812,18 @@ mod tests {
         assert_eq!(rows[0].source_type, "live-api");
         assert_eq!(rows[1].provider, "RunPod Community");
         assert_eq!(rows[1].price_per_hour_usd, 2.69);
+        for r in &rows {
+            assert_eq!(r.source_passage_kind, "live-api-field");
+            assert!(
+                r.source_passage.contains("securePrice")
+                    || r.source_passage.contains("communityPrice")
+            );
+        }
+        assert_eq!(
+            rows[0].source_passage,
+            "gpuTypes[id=\"NVIDIA H100 80GB HBM3\"].securePrice = 4.39"
+        );
+        assert!(rows[1].source_passage.contains("communityPrice"));
 
         let err_body = json!({"errors": [{"message": "rate limited"}]});
         assert!(parse_runpod_live(
@@ -554,12 +850,12 @@ mod tests {
             && !r.source_url.is_empty()
             && r.checked_at.starts_with("2026-12-24")
             && r.price_per_hour_usd > 0.0));
-        assert!(rows
-            .iter()
-            .any(|r| r.provider == "Vast.ai" && r.variant == "SXM" && r.price_per_hour_usd == 2.21));
-        assert!(rows
-            .iter()
-            .any(|r| r.provider == "Lambda" && r.variant == "PCIe" && r.price_per_hour_usd == 3.79));
+        assert!(rows.iter().any(|r| r.provider == "Vast.ai"
+            && r.variant == "SXM"
+            && r.price_per_hour_usd == 2.21));
+        assert!(rows.iter().any(|r| r.provider == "Lambda"
+            && r.variant == "PCIe"
+            && r.price_per_hour_usd == 3.79));
     }
 
     #[test]
@@ -569,5 +865,241 @@ mod tests {
         assert_eq!(rfc3339_from_unix(1_798_070_399), "2026-12-23T23:59:59Z");
         let now = now_rfc3339();
         assert!(now.ends_with('Z') && now.len() == 20 && now.starts_with("20"));
+    }
+
+    fn assert_valid_hash(q: &Value) {
+        let hash = q["snapshotHash"].as_str().unwrap();
+        assert_eq!(hash.len(), 64);
+        assert!(hash
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(q["snapshotHashAlgorithm"], "sha256");
+        assert!(q["sourcePassage"].as_str().unwrap().len() > 0);
+        assert!(!q["sourcePassageKind"].as_str().unwrap().is_empty());
+
+        let price_cents = (q["pricePerHourUsd"].as_f64().unwrap() * 100.0).round() as i64;
+        let recomputed = snapshot_hash(
+            q["provider"].as_str().unwrap(),
+            q["gpu"].as_str().unwrap(),
+            q["variant"].as_str().unwrap(),
+            q["billing"].as_str().unwrap(),
+            price_cents,
+            q["sourceUrl"].as_str().unwrap(),
+            q["checkedAt"].as_str().unwrap(),
+            q["sourceType"].as_str().unwrap(),
+            q["sourcePassageKind"].as_str().unwrap(),
+            q["sourcePassage"].as_str().unwrap(),
+        );
+        assert_eq!(hash, recomputed);
+    }
+
+    #[test]
+    fn provider_page_kind_without_passage_becomes_curated_snapshot() {
+        let mut r = row("Lambda", "H100", "SXM", "on-demand", 4.89);
+        r.source_passage_kind = "provider-page".to_string();
+        let (passage, kind) = effective_passage(&r);
+        assert_eq!(kind, "curated-snapshot");
+        assert!(passage.contains("Lambda H100 SXM on-demand: $4.89 per GPU-hour"));
+    }
+
+    #[test]
+    fn accepted_and_rejected_rows_carry_verifiable_passages_and_hashes() {
+        let mut custom = row("Lambda", "H100", "SXM", "on-demand", 4.89);
+        custom.source_passage = "H100 SXM from $4.89/hr".to_string();
+        custom.source_passage_kind = "provider-page".to_string();
+        let candidates = vec![
+            row("Vast.ai", "H100", "SXM", "on-demand", 2.21),
+            custom,
+            row("RunPod Secure", "H100", "PCIe", "on-demand", 2.89),
+            row("BadZero", "H100", "SXM", "on-demand", 0.0),
+        ];
+        let out = build_comparison(
+            "H100",
+            10,
+            "SXM",
+            "on-demand",
+            candidates,
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+
+        let quotes = out["quotes"].as_array().unwrap();
+        assert_eq!(quotes.len(), 2);
+        assert_eq!(quotes[0]["comparable"], true);
+        assert_eq!(quotes[0]["sourcePassageKind"], "curated-snapshot");
+        assert!(quotes[0]["sourcePassage"]
+            .as_str()
+            .unwrap()
+            .contains("Vast.ai H100 SXM on-demand: $2.21 per GPU-hour"));
+        assert_eq!(quotes[1]["sourcePassage"], "H100 SXM from $4.89/hr");
+        assert_eq!(quotes[1]["sourcePassageKind"], "provider-page");
+        assert_eq!(quotes[1]["gpu"], "H100");
+        assert_eq!(quotes[1]["variant"], "SXM");
+        assert_eq!(quotes[1]["billing"], "on-demand");
+        for q in quotes {
+            assert_valid_hash(q);
+        }
+
+        let rejected = out["rejectedQuotes"].as_array().unwrap();
+        assert_eq!(rejected.len(), 2);
+        for r in rejected {
+            assert_eq!(r["comparable"], false);
+            assert!(r["rejectionReasons"].as_array().unwrap().len() >= 1);
+            assert_valid_hash(r);
+        }
+
+        // Hash changes when price changes.
+        let base = build_comparison(
+            "H100",
+            10,
+            "SXM",
+            "on-demand",
+            vec![row("Vast.ai", "H100", "SXM", "on-demand", 2.21)],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        let higher = build_comparison(
+            "H100",
+            10,
+            "SXM",
+            "on-demand",
+            vec![row("Vast.ai", "H100", "SXM", "on-demand", 2.22)],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert_ne!(
+            base["quotes"][0]["snapshotHash"],
+            higher["quotes"][0]["snapshotHash"]
+        );
+    }
+
+    #[test]
+    fn replay_example_is_deterministic_and_matches_design() {
+        let out = replay_example();
+        assert_eq!(out, replay_example());
+        assert_eq!(out["replay"], true);
+        assert_eq!(out["free"], true);
+        assert_eq!(out["example"], true);
+        assert_eq!(out["generatedAt"], "2026-12-24T00:00:00Z");
+        assert_eq!(out["cheapestProvider"], "Hyperstack");
+        assert_eq!(out["savingsVsMostExpensiveUsd"], 92.4);
+        assert_eq!(
+            out["wedge"],
+            "RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price."
+        );
+        assert_eq!(
+            out["verdict"],
+            "Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52."
+        );
+        let proof = &out["proof"];
+        assert_eq!(
+            proof["liveReplayUrl"],
+            "https://rackcite.sieralabs.com/api/replay"
+        );
+        assert_eq!(
+            proof["mainnetQuoteChallengeUrl"],
+            "https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand"
+        );
+        assert_eq!(
+            proof["receiptsUrl"],
+            "https://rackcite.sieralabs.com/receipts"
+        );
+        assert!(proof["mainnetQuoteChallenge"]
+            .as_str()
+            .unwrap()
+            .contains("No mainnet payment"));
+        let testnet = &proof["testnetSettlement"];
+        let testnet_label = testnet["label"].as_str().unwrap();
+        assert!(testnet_label.contains("Testnet only"));
+        assert!(testnet_label.contains("not a mainnet payment"));
+        assert_eq!(testnet["network"], "eip155:10143");
+        assert_eq!(testnet["amountUsdc"], "0.02");
+        assert_eq!(
+            testnet["txHash"],
+            "0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c"
+        );
+        assert_eq!(testnet["receiptId"], "4e9c929b-e22c-4ac3-b3ea-3721b527d7b4");
+
+        let quotes = out["quotes"].as_array().unwrap();
+        assert_eq!(quotes.len(), 2);
+        assert_eq!(quotes[0]["provider"], "Hyperstack");
+        assert_eq!(quotes[0]["totalUsd"], 645.12);
+        assert_eq!(
+            quotes[0]["sourcePassage"],
+            "NVIDIA H100 SXM is available on demand from $3.84 per hour."
+        );
+        assert_eq!(quotes[1]["provider"], "RunPod Secure");
+        assert_eq!(quotes[1]["totalUsd"], 737.52);
+        assert_eq!(
+            quotes[1]["sourcePassage"],
+            "Rent NVIDIA H100 SXM GPUs from $4.39 /hr"
+        );
+        for q in quotes {
+            assert_eq!(q["comparable"], true);
+            assert_eq!(q["sourcePassageKind"], "provider-page");
+            assert_valid_hash(q);
+        }
+
+        let rejected = out["rejectedQuotes"].as_array().unwrap();
+        assert_eq!(rejected.len(), 3);
+        let reasons: Vec<String> = rejected
+            .iter()
+            .map(|r| {
+                assert_eq!(r["comparable"], false);
+                assert_valid_hash(r);
+                r["rejectionReasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .collect();
+        assert!(reasons.iter().any(|r| r.contains("PCIe")));
+        assert!(reasons.iter().any(|r| r.contains("reserved")));
+        assert_eq!(rejected[2]["sourcePassageKind"], "curated-snapshot");
+
+        let notes = out["notes"].as_array().unwrap();
+        assert!(notes
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("not a live quote")));
+        assert!(notes
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("never ranked")));
+        assert!(notes
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("GET /api/quote")));
+    }
+
+    #[test]
+    fn live_runpod_rows_keep_live_api_field_kind_in_comparison() {
+        let body = json!({
+            "data": {
+                "gpuTypes": [
+                    {"id": "NVIDIA H100 80GB HBM3", "securePrice": 4.39, "communityPrice": 2.69}
+                ]
+            }
+        });
+        let rows = parse_runpod_live(
+            &body,
+            "SXM",
+            "NVIDIA H100 80GB HBM3",
+            "2026-12-24T00:00:00Z",
+        )
+        .unwrap();
+        let out = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            rows,
+            Vec::new(),
+            "2026-12-24T00:00:00Z",
+        );
+        for q in out["quotes"].as_array().unwrap() {
+            assert_eq!(q["sourcePassageKind"], "live-api-field");
+            assert_valid_hash(q);
+        }
     }
 }

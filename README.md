@@ -8,7 +8,26 @@
 
 RackCite is a paid H100 GPU rental quote comparison API built in Rust with [axum](https://github.com/tokio-rs/axum), settled via [x402](https://x402.org/) on **Monad mainnet**.
 
-An agent requests a quote for a specific GPU variant and billing mode, pays **0.02 USDC** through x402, and receives a comparable price comparison. Every quote row carries its own `sourceUrl` and `checkedAt` timestamp. A free redacted preview is available without payment.
+An agent requests a quote for a specific GPU variant and billing mode, pays **0.02 USDC** through x402, and receives a comparable price comparison. Every quote row carries its own `sourceUrl`, `checkedAt` timestamp, exact `sourcePassage`, and a recomputable SHA-256 `snapshotHash`. A free redacted preview and a free fixed replay example with full passages and hashes are available without payment.
+
+## Source passages and snapshot hashes
+
+Each row in `quotes` (and in `rejectedQuotes`) includes:
+
+- `sourcePassage`: the evidence behind the price.
+  - `provider-page` rows carry the verbatim provider passage (e.g. from a curated or replay snapshot).
+  - `live-api-field` rows carry the exact GraphQL field reference, e.g. `gpuTypes[id="NVIDIA H100 80GB HBM3"].securePrice = 4.39` or `...communityPrice = 2.69`.
+  - If a curated row has no stored passage, RackCite synthesizes a deterministic summary (`{provider} {gpu} {variant} {billing}: ${price:.2} per GPU-hour (checked {checked_at}, source {source_url})`) and labels its kind `curated-snapshot` — generated text is never presented as a verbatim provider quote.
+- `sourcePassageKind`: `provider-page`, `live-api-field`, `curated-snapshot`, or `redacted` (preview only).
+- `snapshotHash` and `snapshotHashAlgorithm` (`"sha256"`): lowercase hex SHA-256 of the canonical UTF-8 string below. Anyone can recompute it to verify a quote has not been altered:
+
+```text
+provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage
+```
+
+Fields are joined with `|` in the exact order above, and `priceCents` is the rounded integer cents of the hourly price (`round(pricePerHourUsd * 100)`). In `/api/preview` responses, each row carries `sourcePassage: null`, `sourcePassageKind: "redacted"`, and a `snapshotHash` computed over fixed redacted-sample fields (`priceCents` `0`, empty URL/passage strings) — no exact price or passage is exposed or hashed.
+
+Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Rows rejected for variant mismatch, billing mismatch, or invalid price (and matching the requested GPU) appear in `rejectedQuotes` with `comparable: false` and a `rejectionReasons` array of strings. Rejected rows are never ranked or mixed into `quotes`, and the human-readable `notes` array still explains rejections.
 
 ## How payment works (x402 v2, `exact`)
 
@@ -33,7 +52,8 @@ An agent requests a quote for a specific GPU variant and billing mode, pays **0.
 | --- | --- | --- | --- |
 | `GET` | `/` | Free | Minimal landing HTML page |
 | `GET` | `/health` | Free | Liveness check: `{"ok":true,"service":"rackcite"}` |
-| `GET` | `/api/preview` | Free | Redacted sample quote response |
+| `GET` | `/api/preview` | Free | Redacted sample quote response (`sourcePassage: null`, redacted `snapshotHash`, no exact prices) |
+| `GET` | `/api/replay` | Free | Deterministic fixed example with exact passages, hashes, and rejected rows |
 | `GET` | `/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand` | x402 | `402` challenge unpaid; comparison + receipt once settled |
 | `GET` | `/receipts` | Free | Public list of settled receipts |
 | `GET` | `/openapi.json` | Free | OpenAPI specification |
@@ -47,6 +67,33 @@ Quote parameters:
 - `variant` — GPU variant, e.g. `SXM` or `PCIe` (only matching variants are compared)
 - `billing` — billing type, e.g. `on-demand` (only matching billing modes are compared)
 
+### Free replay example (`GET /api/replay`)
+
+RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price.
+
+Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52.
+
+Proof links (also returned in the response's `proof` field):
+
+- Live replay (free, no payment): https://rackcite.sieralabs.com/api/replay
+- Mainnet quote challenge: https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand — unpaid GET returns the live HTTP 402 x402 challenge on Monad mainnet (`eip155:143`, 0.02 USDC). No mainnet payment or settlement is claimed.
+- Receipts: https://rackcite.sieralabs.com/receipts
+- Testnet settlement — **Testnet only** (Monad testnet `eip155:10143`): one x402 exact settle of 0.02 USDC proved the paid flow end to end. This is not a mainnet payment.
+  - Tx hash: `0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c`
+  - Receipt ID: `4e9c929b-e22c-4ac3-b3ea-3721b527d7b4`
+
+`GET /api/replay` takes no parameters, requires no payment, makes no network calls, and always returns the same fixed example (`generatedAt: "2026-12-24T00:00:00Z"`, `replay: true`, `free: true`, `example: true`) for H100 SXM on-demand over 168 hours:
+
+- Accepted `quotes` (ranked cheapest first, both `sourcePassageKind: "provider-page"`):
+  - **Hyperstack** at **$3.84/h → $645.12 total** — passage `"NVIDIA H100 SXM is available on demand from $3.84 per hour."` (`cheapestProvider: "Hyperstack"`)
+  - **RunPod Secure** at **$4.39/h → $737.52 total** — passage `"Rent NVIDIA H100 SXM GPUs from $4.39 /hr"` (`savingsVsMostExpensiveUsd: 92.4`, i.e. $92.40)
+- Rejected `rejectedQuotes` (3 cheaper rows, never ranked, each with `rejectionReasons`):
+  - Hyperstack PCIe on-demand at $2.70/h (`variant PCIe != SXM`)
+  - Hyperstack SXM reserved at $2.72/h (`billing reserved != on-demand`)
+  - RunPod Secure PCIe on-demand at $2.89/h (`variant PCIe != SXM`; generated `curated-snapshot` passage)
+
+It is a fixed snapshot checked 2026-12-24, not a live quote — confirm rates on each `sourceUrl` before renting. Use paid `GET /api/quote` for the current sourced comparison.
+
 ## curl examples
 
 ```bash
@@ -57,6 +104,9 @@ curl -s "$BASE/health"
 
 # Free redacted preview
 curl -s "$BASE/api/preview"
+
+# Free deterministic replay example (exact passages and snapshot hashes)
+curl -s "$BASE/api/replay"
 
 # Unpaid request: returns HTTP 402 and PAYMENT-REQUIRED header
 curl -i -s "$BASE/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand"
@@ -127,7 +177,7 @@ The Docker image is multi-stage (`rust:1-slim` builder, `debian:bookworm-slim` r
 ## Limitations
 
 - **Quote freshness and availability:** Live RunPod public pricing is attempted with a short timeout. If live pricing fails, RackCite serves a curated snapshot (RunPod Secure/Community, Vast.ai median, Lambda, checked 2026-12-24). Always inspect `sourceType`, `sourceUrl`, and `checkedAt` per quote row.
-- **Comparability:** Rows are compared only when `variant` and `billing` match the request. Non-comparable rows are excluded from the ranking and explained in `notes`.
+- **Comparability:** Rows are compared only when `variant` and `billing` match the request. Non-comparable rows are excluded from the ranking, returned under `rejectedQuotes` with `rejectionReasons`, and explained in `notes`.
 - **Market variance:** Listed prices do not guarantee inventory, regional availability, spot capacity, or identical network/storage terms at deploy time. Vast.ai figures are marketplace medians/typical values and fluctuate.
 - **Settlement dependency:** Paid access requires a reachable facilitator and Monad mainnet settlement. Facilitator outages fail closed; RackCite never serves paid data without settlement.
 - **File-backed receipts:** Receipts are stored in a local JSON file (`RECEIPTS_FILE`), not a replicated database. Use durable storage in production.

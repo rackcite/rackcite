@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 
 use receipts::{new_receipt_id, Receipt, ReceiptStore};
 use x402::{
-    encode_base64_json, rfc3339_now, Facilitator, X402Config, DEFAULT_PRICE_ATOMIC, NETWORK, USDC_ASSET,
+    encode_base64_json, rfc3339_now, Facilitator, X402Config, DEFAULT_PRICE_ATOMIC, NETWORK,
+    USDC_ASSET,
 };
 
 const LANDING_HTML: &str = r#"<!doctype html>
@@ -55,7 +56,9 @@ const DOCS_HTML: &str = r#"<!doctype html>
     <li>The server verifies and settles via the configured x402 facilitator. It fails closed: on any verify or settle failure you get another 402 and no quote data.</li>
     <li>On success, the response body is the comparison JSON plus a <code>receipt</code> object, and the base64 <code>PAYMENT-RESPONSE</code> header carries the facilitator settle result.</li>
   </ol>
-  <p>Only comparable quotes (same variant and billing model, with a source URL and check time) are ranked. Non-comparable listings are listed under <code>notes</code>, never mixed into the ranking.</p>
+  <p>Only comparable quotes (same variant and billing model, with a source URL and check time) are ranked. Non-comparable listings are listed under <code>rejectedQuotes</code> (and explained in <code>notes</code>), never mixed into the ranking.</p>
+  <p>RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52. Free example: <a href="/api/replay"><code>GET /api/replay</code></a> — no payment. Returns a deterministic example comparison (Hyperstack $3.84/h = $645.12 vs RunPod Secure $4.39/h = $737.52 for 168h H100 SXM on-demand) with exact <code>sourcePassage</code> text and three cheaper non-comparable rows under <code>rejectedQuotes</code>. Live URLs: <a href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, mainnet quote challenge (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143, 0.02 USDC; no mainnet payment claimed): <a href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a>, receipts: <a href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>. Testnet only (Monad testnet eip155:10143): one x402 exact settle of 0.02 USDC proved the paid flow end to end — tx hash <code>0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c</code>, receipt <code>4e9c929b-e22c-4ac3-b3ea-3721b527d7b4</code>. This is not a mainnet payment. <code>GET /api/preview</code> is a redacted sample: exact prices and <code>sourcePassage</code> are omitted.</p>
+  <p>Every quote row carries <code>sourcePassage</code> (verbatim provider passage, GraphQL field reference, or a clearly labeled <code>curated-snapshot</code> summary), <code>sourcePassageKind</code> (<code>provider-page</code>, <code>live-api-field</code>, <code>curated-snapshot</code>, or <code>redacted</code>), and <code>snapshotHash</code> (<code>snapshotHashAlgorithm: "sha256"</code>). Canonical hash input (UTF-8, <code>|</code>-separated in exact order, where <code>priceCents</code> is rounded integer cents): <code>provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage</code>. Anyone can recompute the lowercase hex SHA-256 of this string and verify the quote snapshot.</p>
 </main>
 </body>
 </html>"#;
@@ -97,6 +100,7 @@ async fn main() {
         .route("/", get(landing))
         .route("/health", get(health))
         .route("/api/preview", get(preview))
+        .route("/api/replay", get(replay))
         .route("/api/quote", get(quote))
         .route("/receipts", get(receipts_list))
         .route("/openapi.json", get(openapi))
@@ -143,41 +147,68 @@ async fn not_found() -> impl IntoResponse {
 }
 
 async fn preview() -> impl IntoResponse {
-    let now = rfc3339_now();
-    Json(json!({
+    Json(preview_json(&rfc3339_now()))
+}
+
+async fn replay() -> impl IntoResponse {
+    Json(compare::replay_example())
+}
+
+fn preview_json(now: &str) -> Value {
+    let samples = [
+        "sample-provider-a (redacted)",
+        "sample-provider-b (redacted)",
+    ];
+    let quotes: Vec<Value> = samples
+        .iter()
+        .map(|provider| {
+            // Redacted-sample canonical hash: priceCents = 0 and empty URL/passage
+            // placeholders match the null sourceUrl / sourcePassage fields below.
+            let hash = compare::snapshot_hash(
+                provider,
+                "H100",
+                "SXM",
+                "on-demand",
+                0,
+                "",
+                now,
+                "curated",
+                "redacted",
+                "",
+            );
+            json!({
+                "provider": provider,
+                "pricePerHourUsd": null,
+                "totalUsd": null,
+                "sourceUrl": null,
+                "checkedAt": now,
+                "sourceType": "curated",
+                "sourcePassage": null,
+                "sourcePassageKind": "redacted",
+                "snapshotHash": hash,
+                "snapshotHashAlgorithm": "sha256",
+                "comparable": true,
+                "redacted": true,
+            })
+        })
+        .collect();
+
+    json!({
         "redacted": true,
         "gpu": "H100",
         "hours": 168,
         "variant": "SXM",
         "billing": "on-demand",
         "generatedAt": now,
-        "quotes": [
-            {
-                "provider": "sample-provider-a (redacted)",
-                "pricePerHourUsd": null,
-                "totalUsd": null,
-                "sourceUrl": null,
-                "checkedAt": now,
-                "sourceType": "curated",
-                "redacted": true,
-            },
-            {
-                "provider": "sample-provider-b (redacted)",
-                "pricePerHourUsd": null,
-                "totalUsd": null,
-                "sourceUrl": null,
-                "checkedAt": now,
-                "sourceType": "curated",
-                "redacted": true,
-            },
-        ],
+        "quotes": quotes,
         "cheapestProvider": null,
         "savingsVsMostExpensiveUsd": null,
         "notes": [
-            "Redacted free preview: exact prices, rankings, and provider source URLs are omitted.",
-            "Unlock full sourced comparable quotes for 0.02 USDC (20000 atomic units) on eip155:143 via GET /api/quote using x402 v2."
+            "Redacted free preview: exact prices, rankings, passages, and provider source URLs are omitted.",
+            "See the free GET /api/replay example with exact sourcePassage passages and verifiable snapshotHash hashes (no payment required).",
+            "Unlock full sourced comparable quotes with sourcePassage and snapshotHash for 0.02 USDC (20000 atomic units) on eip155:143 via GET /api/quote using x402 v2."
         ],
-    }))
+    })
 }
 
 async fn receipts_list(State(state): State<Arc<AppState>>) -> Response {
@@ -198,10 +229,8 @@ fn payment_required_response(challenge: Value) -> Response {
     let encoded = encode_base64_json(&challenge);
     let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(challenge)).into_response();
     if let Ok(val) = HeaderValue::from_str(&encoded) {
-        resp.headers_mut().insert(
-            HeaderName::from_static("payment-required"),
-            val,
-        );
+        resp.headers_mut()
+            .insert(HeaderName::from_static("payment-required"), val);
     }
     resp
 }
@@ -261,10 +290,7 @@ async fn quote(
         }
     };
 
-    let facilitator = Facilitator::new(
-        state.http_client.clone(),
-        &state.cfg.facilitator_url,
-    );
+    let facilitator = Facilitator::new(state.http_client.clone(), &state.cfg.facilitator_url);
 
     // Step 1: verify via facilitator. Fail closed on any error or rejection.
     let verify_result = match facilitator.verify(&payment_payload, &requirements).await {
@@ -285,13 +311,9 @@ async fn quote(
     }
 
     // Compute comparison before settling so a failure never charges without data.
-    let comparison = crate::compare::compare_quotes(
-        &params.gpu,
-        params.hours,
-        &params.variant,
-        &params.billing,
-    )
-    .await;
+    let comparison =
+        crate::compare::compare_quotes(&params.gpu, params.hours, &params.variant, &params.billing)
+            .await;
 
     // Record a recoverable attempt before settling: a facilitator timeout does
     // not prove payment failed, so the attempt stays on record for reconciliation.
@@ -337,7 +359,10 @@ async fn quote(
     };
     if !x402::settle_succeeded(&settle_result) {
         let reason = x402::settle_failure_reason(&settle_result);
-        let tx = settle_result["transaction"].as_str().unwrap_or_default().to_string();
+        let tx = settle_result["transaction"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         if !tx.is_empty() || reason.contains("pending") {
             let pending = Receipt {
                 id: new_receipt_id(),
@@ -356,7 +381,10 @@ async fn quote(
         return payment_required_response(denied);
     }
 
-    let tx_hash = settle_result["transaction"].as_str().unwrap_or_default().to_string();
+    let tx_hash = settle_result["transaction"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     let receipt = Receipt {
         id: new_receipt_id(),
         tx_hash,
@@ -387,12 +415,11 @@ async fn quote(
 
     let encoded_settle = encode_base64_json(&settle_result);
     let mut resp = (StatusCode::OK, Json(body)).into_response();
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Ok(val) = HeaderValue::from_str(&encoded_settle) {
-        resp.headers_mut().insert(
-            HeaderName::from_static("payment-response"),
-            val,
-        );
+        resp.headers_mut()
+            .insert(HeaderName::from_static("payment-response"), val);
     }
     resp
 }
@@ -426,9 +453,9 @@ fn parse_quote_params(raw_query: Option<&str>) -> Result<QuoteParams, String> {
             if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
                 return Err("Parameter 'hours' must be an integer between 1 and 8760".to_string());
             }
-            let n: u64 = s
-                .parse()
-                .map_err(|_| "Parameter 'hours' must be an integer between 1 and 8760".to_string())?;
+            let n: u64 = s.parse().map_err(|_| {
+                "Parameter 'hours' must be an integer between 1 and 8760".to_string()
+            })?;
             if !(1..=8760).contains(&n) {
                 return Err("Parameter 'hours' must be an integer between 1 and 8760".to_string());
             }
@@ -452,7 +479,9 @@ fn parse_quote_params(raw_query: Option<&str>) -> Result<QuoteParams, String> {
         .to_ascii_lowercase();
     let billing = match billing_raw.as_str() {
         "on-demand" | "spot" | "reserved" => billing_raw,
-        _ => return Err("Parameter 'billing' must be one of: on-demand, spot, reserved".to_string()),
+        _ => {
+            return Err("Parameter 'billing' must be one of: on-demand, spot, reserved".to_string())
+        }
     };
 
     Ok(QuoteParams {
@@ -504,10 +533,12 @@ fn build_openapi() -> Value {
         "paths": {
             "/": { "get": { "summary": "Landing page", "responses": { "200": { "description": "HTML landing page" } } } },
             "/health": { "get": { "summary": "Health check", "responses": { "200": { "description": "Healthy" } } } },
-            "/api/preview": { "get": { "summary": "Free redacted sample comparison", "responses": { "200": { "description": "Redacted sample with no exact prices" } } } },
+            "/api/preview": { "get": { "summary": "Free redacted sample comparison", "description": "Redacted sample with no exact prices or passages: rows have sourcePassage: null, sourcePassageKind: \"redacted\", snapshotHash (SHA-256 over redacted sample fields with priceCents 0), and snapshotHashAlgorithm: \"sha256\".", "responses": { "200": { "description": "Redacted sample with sourcePassage null and redacted snapshotHash (no exact prices)" } } } },
+            "/api/replay": { "get": { "summary": "Free deterministic replay example with exact passages and hashes", "description": "RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52. Free fixed example comparison (no payment) with exact sourcePassage, sourcePassageKind, snapshotHash, snapshotHashAlgorithm and rejectedQuotes rows, plus wedge/verdict/proof links (live replay, unpaid mainnet 402 quote challenge with no mainnet payment claimed, receipts, and a testnet-only settlement on eip155:10143).", "responses": { "200": { "description": "Deterministic example comparison with exact passages and verifiable SHA-256 snapshot hashes" } } } },
             "/api/quote": {
                 "get": {
                     "summary": "Comparable sourced H100 quote comparison (x402 v2 paid)",
+                    "description": "Current sourced comparison; each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage) and snapshotHashAlgorithm.",
                     "parameters": [
                         { "name": "gpu", "in": "query", "schema": { "type": "string", "enum": ["H100"], "default": "H100" } },
                         { "name": "hours", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 168 } },
@@ -516,7 +547,7 @@ fn build_openapi() -> Value {
                     ],
                     "responses": {
                         "200": {
-                            "description": "Paid comparison with settlement receipt",
+                            "description": "Paid comparison with sourcePassage, snapshotHash and settlement receipt",
                             "headers": { "PAYMENT-RESPONSE": { "description": "Base64-encoded x402 settle result", "schema": { "type": "string" } } },
                         },
                         "400": { "description": "Invalid query parameters or malformed PAYMENT-SIGNATURE" },
@@ -575,7 +606,8 @@ mod tests {
             }
         );
 
-        let custom = parse_quote_params(Some("gpu=h100&hours=24&variant=pcie&billing=spot")).unwrap();
+        let custom =
+            parse_quote_params(Some("gpu=h100&hours=24&variant=pcie&billing=spot")).unwrap();
         assert_eq!(custom.variant, "PCIe");
         assert_eq!(custom.hours, 24);
         assert_eq!(custom.billing, "spot");
@@ -587,5 +619,69 @@ mod tests {
         assert!(parse_quote_params(Some("variant=unknown")).is_err());
         assert!(parse_quote_params(Some("billing=yearly")).is_err());
         assert!(parse_quote_params(Some("hours=1&hours=2")).is_err());
+    }
+
+    #[test]
+    fn preview_json_redacts_prices_and_passages_but_includes_hashes() {
+        let out = preview_json("2026-12-24T00:00:00Z");
+        let rows = out["quotes"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(row["sourcePassage"].is_null());
+            assert_eq!(row["sourcePassageKind"], "redacted");
+            assert_eq!(row["snapshotHashAlgorithm"], "sha256");
+            assert_eq!(row["comparable"], true);
+            let hash = row["snapshotHash"].as_str().unwrap();
+            assert_eq!(hash.len(), 64);
+            assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+            let expected = compare::snapshot_hash(
+                row["provider"].as_str().unwrap(),
+                out["gpu"].as_str().unwrap(),
+                out["variant"].as_str().unwrap(),
+                out["billing"].as_str().unwrap(),
+                0,
+                "",
+                row["checkedAt"].as_str().unwrap(),
+                row["sourceType"].as_str().unwrap(),
+                row["sourcePassageKind"].as_str().unwrap(),
+                "",
+            );
+            assert_eq!(hash, expected);
+        }
+
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("3.84"));
+        assert!(!serialized.contains("4.39"));
+        assert!(out["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("GET /api/replay")));
+    }
+
+    #[test]
+    fn openapi_and_docs_describe_replay_and_hashes() {
+        let spec = build_openapi();
+        assert!(spec["paths"]["/api/replay"]["get"].is_object());
+        let replay_desc = spec["paths"]["/api/replay"]["get"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(replay_desc.starts_with(
+            "RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52."
+        ));
+        assert!(DOCS_HTML
+            .contains("0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c"));
+        assert!(DOCS_HTML.contains("This is not a mainnet payment."));
+        assert!(DOCS_HTML.contains("https://rackcite.sieralabs.com/receipts"));
+        assert!(spec["paths"]["/api/preview"]["get"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("sourcePassage"));
+        assert!(spec["paths"]["/api/quote"]["get"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("snapshotHash"));
+        assert!(DOCS_HTML.contains("/api/replay"));
+        assert!(DOCS_HTML.contains("priceCents"));
     }
 }
