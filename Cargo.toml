@@ -2,7 +2,7 @@
 name = "rackcite"
 version = "0.1.0"
 edition = "2021"
-description = "Paid x402 H100 rental quote comparison API on Monad mainnet"
+description = "Paid x402 GPU rental quote comparison API on Monad mainnet (primary) and Base mainnet (second rail)"
 license = "MIT"
 
 [dependencies]
@@ -14,6 +14,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 base64 = "0.22"
 sha2 = "0.10"
 argon2 = "0.5.3"
+
+[dev-dependencies]
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha3 = "0.10"
 
 [profile.release]
 opt-level = 3

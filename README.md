@@ -92,7 +92,7 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 | Default facilitators | Monad `https://x402-facilitator.molandak.org`; Base keyless `https://facilitator.payai.network` |
 
 1. Unpaid `GET /api/quote` returns HTTP `402` with a `PAYMENT-REQUIRED` header containing base64-encoded JSON (the body carries the same JSON). Each entry in `accepts` specifies `scheme: "exact"`, `network` (`eip155:143` first, `eip155:8453` second), `amount`, `asset`, `payTo`, `maxTimeoutSeconds: 300`, and `extra` (`{ "name": "USDC", "version": "2" }` on Monad; `{ "name": "USD Coin", "version": "2" }` on Base).
-2. The client pays and retries with `PAYMENT-SIGNATURE: <base64(paymentPayload)>`.
+2. The client pays and retries with `PAYMENT-SIGNATURE: <base64(paymentPayload)>` (legacy `X-PAYMENT` is accepted as a fallback).
 3. The server posts `{ x402Version: 2, paymentPayload, paymentRequirements }` to the facilitator's `/verify` and `/settle` endpoints.
 4. On successful settlement, RackCite stores a receipt (`id`, `txHash`, `payer`, `amount`, `network`, `asset`, `resource`, `settledAt`), returns the comparison plus receipt, and sets `PAYMENT-RESPONSE` to base64-encoded settlement JSON.
 5. On any facilitator failure or verification failure, the server fails closed with HTTP `402` and no paid quote data.
@@ -289,8 +289,10 @@ curl -s "$BASE/api/fixing/history?limit=5"
 - Monad USDC asset `0x754704Bc059F8C67012fEd69BC8A327a5aafb603`, EIP-712 domain `name: "USDC"`, `version: "2"`.
 - Base USDC asset `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (verified on-chain via `mainnet.base.org` `name()` = "USD Coin", `version()` = "2", `symbol()` = "USDC", `decimals()` = 6), EIP-712 domain `name: "USD Coin"`, `version: "2"`.
 - Per-network facilitator routing (`FACILITATOR_URL` for Monad, `FACILITATOR_URL_BASE` for Base). The default Base facilitator is keyless and its `/supported` endpoint lists `x402Version: 2, scheme: exact, network: eip155:8453`.
-- The quote handler routes by the payment payload's network, validates network/scheme/asset/amount/payTo before any facilitator call, and fails closed on mismatch, unsupported network, facilitator error, or timeout on either rail.
-- Receipts record the settled `network` and `txHash` (plus `asset` and network-scoped `idempotencyKey`). Replay/idempotency keys are network-scoped: reusing the same payload on the same network returns `409 payment_replay_detected` before settlement, while the same signature shape on the other rail is a distinct key.
+- The quote handler routes by the payment payload's network, requires `x402Version: 2` plus a well-typed `accepted` object and exact authorization (string fields, matching Base EIP-712 `name: "USD Coin"`/`version: "2"` when supplied), validates network/scheme/asset/amount/payTo before any facilitator call, and fails closed on mismatch, unsupported network, facilitator error, or timeout on either rail. `PAYMENT-SIGNATURE` is the v2 request header; legacy `X-PAYMENT` is accepted as a fallback.
+- Receipts record the settled `network` and `txHash` (plus `asset` and network-scoped `idempotencyKey`). The replay/idempotency key is reserved atomically before `/settle`: a settled or in-flight duplicate on the same network returns `409 payment_replay_detected` (with accurate `settlementAttempted`/`charged`/`status`) and never triggers a second settlement; the same signature shape on the other rail is a distinct key.
+- A definitive clean settle failure releases the reservation so the same payload can retry. A `settlement_pending` response, timeout, or 5xx keeps a `settlement_pending:<id>`/`settlement_unknown:<id>` record; retrying the identical payload re-submits the identical body (PayAI settle is idempotent per signed payload) to reconcile instead of returning a false 409, and the record is updated in place to `settled` on success.
+- Facilitator calls use `FACILITATOR_TIMEOUT_SECS` (default `60`), and 402 responses carry `Cache-Control: no-store`. `PAYMENT-RESPONSE` always decodes with the selected `network` (added as fallback when the facilitator omits it).
 - No settled Base payment is claimed until one is actually recorded on `/receipts`.
 
 ## Configuration
@@ -303,6 +305,7 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `PAY_TO` | `0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D` | No | USDC recipient address |
 | `FACILITATOR_URL` | `https://x402-facilitator.molandak.org` | No | x402 facilitator base URL for Monad eip155:143 (primary rail) |
 | `FACILITATOR_URL_BASE` | `https://facilitator.payai.network` | No | x402 facilitator base URL for Base eip155:8453 (second rail; keyless, lists eip155:8453 exact in /supported) |
+| `FACILITATOR_TIMEOUT_SECS` | `60` | No | Per-call verify/settle HTTP timeout in seconds (bounded below maxTimeoutSeconds 300) |
 | `PRICE_ATOMIC` | `20000` | No | Price in USDC atomic units (6 decimals) |
 | `RECEIPTS_FILE` | `data/receipts.json` | No | JSON file used to persist settled receipts |
 | `ACCOUNT_STORE_FILE` | `data/accounts.json` | No | JSON file for accounts, sessions (hashed tokens), API keys (hashed), watchlist, usage history |

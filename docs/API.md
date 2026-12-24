@@ -398,8 +398,8 @@ claimed active.
 | `400` | `invalid_parameters` | Bad/duplicate quote parameters (incl. `spot`/`reserved` billing) |
 | `400` | `invalid_payment_signature` | Malformed `PAYMENT-SIGNATURE` header |
 | `400` | `unsupported_network` | Payment payload network is missing or not eip155:143 / eip155:8453 |
-| `400` | `payment_requirements_mismatch` | Payment payload network/scheme/asset/amount/payTo does not match selected rail |
-| `409` | `payment_replay_detected` | Payment payload already recorded on the same network |
+| `400` | `payment_requirements_mismatch` | Payload x402Version/type/network/scheme/asset/amount/payTo/EIP-712 extra does not match selected rail |
+| `409` | `payment_replay_detected` | Payment payload already settled or in flight on the same network (no second settlement) |
 | `401` | `invalid_api_key` | Presented `X-API-Key`/Bearer key is unknown or revoked |
 | `401` | `unauthorized` | Wrong/missing admin token on `POST /admin/refresh-snapshot` |
 | `402` | `Payment required` | x402 challenge, or verify/settle failure (fails closed) |
