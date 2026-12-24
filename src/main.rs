@@ -10,6 +10,7 @@ mod live;
 mod perks;
 mod receipts;
 mod ui;
+mod verdict_accuracy;
 mod waitlist;
 mod x402;
 
@@ -50,6 +51,7 @@ struct AppState {
     login_limiter: accounts::RateLimiter,
     signup_limiter: accounts::RateLimiter,
     waitlist: waitlist::WaitlistStore,
+    verdict_accuracy: verdict_accuracy::VerdictAccuracyStore,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,9 +139,11 @@ async fn main() {
         login_limiter: accounts::RateLimiter::default(),
         signup_limiter: accounts::RateLimiter::default(),
         waitlist: waitlist::WaitlistStore::from_env(),
+        verdict_accuracy: verdict_accuracy::VerdictAccuracyStore::from_env(),
     });
 
     spawn_fixing_loop(state.clone());
+    spawn_verdict_accuracy_loop(state.clone());
 
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
@@ -162,6 +166,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/", get(landing))
         .route("/console", get(console_view))
         .route("/pricing", get(pricing_view))
+        .route("/accuracy", get(accuracy_view))
         .route("/dashboard", get(account_dashboard_view))
         .route("/signup", get(signup_get).post(signup_post))
         .route("/login", get(login_get).post(login_post))
@@ -191,6 +196,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/docs", get(docs))
         .route("/status", get(status))
         .route("/api/accuracy", get(accuracy))
+        .route("/api/verdict-accuracy", get(api_verdict_accuracy))
         .route("/assets/logo-mark.png", get(logo_mark_asset))
         .route("/assets/logo-owner.png", get(logo_owner_asset))
         .route("/assets/banner.jpg", get(banner_asset))
@@ -216,6 +222,62 @@ fn spawn_fixing_loop(state: Arc<AppState>) {
                 Err(err) => eprintln!("fixing snapshot write failed: {err}"),
             }
             tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+        }
+    });
+}
+
+fn spawn_verdict_accuracy_loop(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let interval = verdict_accuracy::interval_secs_from_env();
+        loop {
+            match state.verdict_accuracy.list().await {
+                Ok(entries) => {
+                    for snap in verdict_accuracy::pending_snapshots(&entries) {
+                        let comp = compare::compare_quotes(
+                            &snap.gpu,
+                            snap.hours,
+                            &snap.variant,
+                            &snap.billing,
+                        )
+                        .await;
+                        let current = verdict_accuracy::cheapest_from_comparison(&comp);
+                        if let Err(err) = state
+                            .verdict_accuracy
+                            .record_recheck(&snap.id, current.as_ref(), accounts::now_unix())
+                            .await
+                        {
+                            eprintln!("verdict accuracy recheck write failed: {err}");
+                        }
+                    }
+                }
+                Err(err) => eprintln!("verdict accuracy read failed: {err}"),
+            }
+            let comp = compare::compare_quotes(
+                verdict_accuracy::DEFAULT_QUERY_GPU,
+                verdict_accuracy::DEFAULT_QUERY_HOURS,
+                verdict_accuracy::DEFAULT_QUERY_VARIANT,
+                verdict_accuracy::DEFAULT_QUERY_BILLING,
+            )
+            .await;
+            if let Some(q) = verdict_accuracy::cheapest_from_comparison(&comp) {
+                match state
+                    .verdict_accuracy
+                    .record_snapshot_if_due(
+                        verdict_accuracy::DEFAULT_QUERY_GPU,
+                        verdict_accuracy::DEFAULT_QUERY_VARIANT,
+                        verdict_accuracy::DEFAULT_QUERY_BILLING,
+                        verdict_accuracy::DEFAULT_QUERY_HOURS,
+                        &q,
+                        accounts::now_unix(),
+                        interval,
+                    )
+                    .await
+                {
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(err) => eprintln!("verdict accuracy snapshot write failed: {err}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(interval)).await;
         }
     });
 }
@@ -630,6 +692,40 @@ async fn pricing_view(State(state): State<Arc<AppState>>, headers: axum::http::H
     analytics::capture("pricing_view", json!({"$lib": "rackcite-rust"}));
     let (viewer, _) = page_viewer(&state, &headers).await;
     Html(ui::pricing_page(viewer.as_ref())).into_response()
+}
+
+async fn accuracy_view(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let (viewer, _) = page_viewer(&state, &headers).await;
+    let interval = verdict_accuracy::interval_secs_from_env();
+    match state.verdict_accuracy.list().await {
+        Ok(entries) => {
+            let summary = verdict_accuracy::summary_json(&entries, interval);
+            Html(ui::accuracy_page(&summary, viewer.as_ref())).into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(ui::accuracy_error_page(viewer.as_ref())),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_verdict_accuracy(State(state): State<Arc<AppState>>) -> Response {
+    let interval = verdict_accuracy::interval_secs_from_env();
+    match state.verdict_accuracy.list().await {
+        Ok(entries) => Json(verdict_accuracy::summary_json(&entries, interval)).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "verdict_accuracy_unavailable",
+                "message": "Could not read the verdict accuracy log."
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_waitlist(
@@ -2381,6 +2477,26 @@ fn apply_dashboard_openapi(spec: &mut Value) {
             }
         }
     });
+    spec["paths"]["/accuracy"] = json!({
+        "get": {
+            "summary": "Verdict-accuracy log (HTML)",
+            "description": "Periodic snapshot of the quoted cheapest verdict and later recheck of the same query, shown from real logged records only. Hash-chained append-only log; honest empty state until the first snapshot/recheck pair exists. Distinct from /api/accuracy (inference parser/model accuracy).",
+            "responses": {
+                "200": html_response("Verdict-accuracy log page (empty state or records with counts and accuracy)"),
+                "500": html_response("verdict_accuracy_unavailable error page")
+            }
+        }
+    });
+    spec["paths"]["/api/verdict-accuracy"] = json!({
+        "get": {
+            "summary": "Verdict-accuracy log JSON",
+            "description": "Returns {kind:'verdict_accuracy', distinctFrom, chainAlgorithm:'sha256', chainValid, snapshotCount, recheckCount, holdsCount, accuracy (null until at least one recheck; holdsCount/recheckCount), accuracyPct, historyBeginsAt, intervalSecs, records[], note}. Each record has id, kind (snapshot|recheck), recordedAt, gpu, variant, billing, hours, provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, freshness, snapshotId, stillHolds, recheckProvider, recheckPricePerHourUsd, priceDeltaUsd, prevHash, hash. History starts from zero with no backfill.",
+            "responses": {
+                "200": { "description": "Verdict accuracy summary and hash-chained records" },
+                "500": { "description": "verdict_accuracy_unavailable", "content": error_content }
+            }
+        }
+    });
     spec["paths"]["/pricing"] = json!({
         "get": {
             "summary": "Honest pricing page (HTML)",
@@ -3319,6 +3435,9 @@ mod tests {
             login_limiter: accounts::RateLimiter::default(),
             signup_limiter: accounts::RateLimiter::default(),
             waitlist: waitlist::WaitlistStore::new(dir.join("waitlist.jsonl")),
+            verdict_accuracy: verdict_accuracy::VerdictAccuracyStore::new(
+                dir.join("verdict-accuracy.json"),
+            ),
         });
         let app = build_app(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4271,5 +4390,52 @@ mod tests {
         let spec = build_openapi();
         assert!(spec["paths"]["/pricing"].is_object());
         assert!(spec["paths"]["/api/waitlist"]["post"].is_object());
+    }
+
+    #[tokio::test]
+    async fn verdict_accuracy_endpoint_empty_state_and_page() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+        let resp = client
+            .get(format!("{}/api/verdict-accuracy", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["kind"], "verdict_accuracy");
+        assert_eq!(body["snapshotCount"], 0);
+        assert_eq!(body["recheckCount"], 0);
+        assert!(body["accuracy"].is_null());
+        assert!(body["accuracyPct"].is_null());
+        assert_eq!(body["chainValid"], true);
+        assert!(body["records"].as_array().unwrap().is_empty());
+        assert!(body["distinctFrom"]
+            .as_str()
+            .unwrap()
+            .contains("/api/accuracy"));
+
+        let page = client
+            .get(format!("{}/accuracy", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let html = page.text().await.unwrap();
+        assert!(html.contains("No verdict snapshots recorded yet"));
+        assert!(html.contains("starts from zero"));
+        assert!(html.contains("/api/accuracy"));
+
+        // Existing inference accuracy surface stays intact.
+        let inf = client
+            .get(format!("{}/api/accuracy", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inf.status(), 200);
+
+        let spec = build_openapi();
+        assert!(spec["paths"]["/accuracy"].is_object());
+        assert!(spec["paths"]["/api/verdict-accuracy"].is_object());
     }
 }

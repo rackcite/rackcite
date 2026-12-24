@@ -318,6 +318,20 @@ only; no key is present in the current deployment, so `/status` reports
 `pending-key` and capture is a no-op). `pricing_view` and `waitlist_join`
 events contain no email or PII and are only sent when the placeholder is set.
 
+## Verdict accuracy (`/accuracy`, `GET /api/verdict-accuracy`)
+
+Distinct from `GET /api/accuracy` (inference parser/model accuracy). A periodic
+job (interval `VERDICT_ACCURACY_INTERVAL_SECS`, default 3600, min 60) snapshots
+the quoted cheapest comparable verdict for H100 SXM on-demand 168h and later
+rechecks the same query, recording `stillHolds` (same provider still cheapest
+at the same price) and `priceDeltaUsd` (recheck price minus quoted price).
+Records are append-only and SHA-256 hash-chained (`prevHash` + canonical
+record), persisted to `VERDICT_ACCURACY_FILE` (default
+`data/verdict-accuracy.json`). History starts from zero with no backfill;
+`GET /api/verdict-accuracy` returns `accuracy: null` and an empty `records`
+array until the first real snapshot/recheck pair exists, and `/accuracy` shows
+the same honest empty state. `chainValid` reports hash-chain verification.
+
 ## Accuracy honesty
 
 `GET /api/accuracy` reports a deterministic string-parser baseline over
@@ -354,4 +368,5 @@ latest evidence attempts. No perk credit or approval is claimed active.
 | `400` | `invalid_intent` | `POST /api/waitlist` intent other than `price_alert` |
 | `429` | `rate_limited` | Waitlist per-IP rate limit (5 / 10 min) exceeded |
 | `500` | `waitlist_unavailable` | Waitlist store could not append the record |
+| `500` | `verdict_accuracy_unavailable` | Verdict accuracy log could not be read |
 | `503` | `admin_not_configured` | `SNAPSHOT_ADMIN_TOKEN` is not set |
