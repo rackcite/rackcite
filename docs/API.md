@@ -42,7 +42,7 @@ check each row's `checkedAt` before renting.
 | `GET` | `/api/replay` | Free | Deterministic H100 SXM example with exact passages, hashes, rejected rows |
 | `GET` | `/api/catalog` | Free | GPU/variant catalog with memoryGb, `liveProviders`, `curatedProviders` (`{gpus, count, variantCount, notes}`) |
 | `GET` | `/api/quote` | x402 0.02 USDC | Current sourced comparable comparison + settlement receipt |
-| `GET` | `/status` | Free | Provider, RPC, inference, analytics, and research-gateway status (env presence only) |
+| `GET` | `/status` | Free | Provider, RPC, inference, analytics, research-gateway, and additive per-provider freshness status (`providers` derived at request time from `data/quotes.json`; env presence only for config keys) |
 | `GET` | `/api/accuracy` | Free | Deterministic-baseline accuracy report; model accuracy not measured yet |
 | `GET` | `/openapi.json` | Free | OpenAPI 3.1 document |
 | `POST` | `/admin/refresh-snapshot` | Admin token | Refresh Lambda/Vast.ai snapshot rows via the research gateway (fail-soft) |
@@ -132,9 +132,45 @@ H100 SXM $4.89 / PCIe $3.79, and 1x GPU rows checked `2026-12-24T13:50:00Z` from
 | QuadroRTX6000 | standard | 0.69 | `NVIDIA Quadro RTX 6000 24 GB ... PRICE/GPU/HR $0.69 (1x GPU instance)` |
 
 Catalog variants with no `runpod_id` and no `vast_name` (`GH200 standard`,
-`A10 standard`, `A100 PCIe-40GB`) are curated-only (Lambda rows above).
+`A10 standard`, `A100 PCIe-40GB`) are curated-only (Lambda rows above, plus
+Shadeform for `GH200 standard` and `A10 standard`).
 Variants/models with no sourced curated or live row return an empty `quotes`
 array with `cheapestProvider: null` — RackCite never invents a price.
+
+### Additional curated providers (added 2026-12-24)
+
+- **Hyperstack** (`sourceType: "curated"`, `sourcePassageKind: "provider-page"`,
+  `checkedAt: "2026-12-24T20:06:59Z"`): 9 direct-provider 1x on-demand per-GPU
+  rows from `https://www.hyperstack.cloud/gpu-pricing` and per-GPU pages, each
+  with its own `sourceUrl` and a verbatim provider-page passage. H100 SXM $3.84,
+  H100 PCIe $2.70, H200 SXM $5.00, A100 SXM-80GB $1.75, A100 PCIe-80GB $1.40,
+  L40 $1.00, RTXA4000 $0.15, RTXA6000 $0.50, RTXPRO6000 Server-96GB $2.10.
+  No request-time live fetch.
+- **Shadeform** (`sourceType: "curated"`, `sourcePassageKind: "live-api-field"`,
+  `checkedAt: "2026-12-24T20:07:07Z"`): 15 cheapest available `on_demand` 1x GPU
+  instance-type rows from the public API
+  `https://api.shadeform.ai/v1/instances/types` (`hourly_price` in cents/hr;
+  passage records cloud, instance type, `configuration.num_gpus = 1`, GPU type,
+  VRAM, interconnect, and availability). GH200 standard $2.29, A10 standard
+  $1.29, A100 SXM-40GB $1.36, A100 SXM-80GB $1.43, A100 PCIe-80GB $1.40, A40
+  $1.86, H100 PCIe $3.13, H200 SXM $7.26, L4 $0.95, L40 $0.89, L40S $0.98,
+  RTX4090 $0.60, RTX6000Ada $0.74, RTXA4000 $0.15, RTXA6000 $0.53. Shadeform is
+  a marketplace, so the price reflects the underlying cloud's price; rows are
+  exact variant mappings and multi-GPU node prices are never divided. No
+  request-time live fetch.
+- **Provider freshness:** `GET /status` adds `providers`: `{generatedAt,
+  providerCount, providers:[{provider, sourceType, liveFetch, rowCount,
+  curatedRowCount, variantCount, newestCheckedAt, oldestCheckedAt,
+  labelledCuratedCount, excludedCount, staleLiveRowCount, freshLiveRowCount,
+  freshnessState}], freshnessSla, notes}`. `sourceType` is `live-api` when a
+  request-time live fetch exists (RunPod Secure/Community, Vast.ai) and
+  `curated` otherwise (Lambda, Hyperstack, Shadeform); all counts and dates are
+  derived from `data/quotes.json` at request time. The same table is rendered
+  on `/`, `/docs#freshness`, and `/accuracy`.
+- **Rejected candidates (checked 2026-12-24):** CoreWeave and Crusoe (no
+  unambiguous reachable 1x on-demand per-GPU price table); Nebius (no exact
+  variant/price table reachable); FluidStack (HTTP 429 rate-limited);
+  TensorDock (redirects to Lightning AI, no reachable pricing table).
 
 ## x402 flow (`exact`, two rails: Monad primary, Base second)
 
@@ -313,6 +349,11 @@ Gateway-refreshed rows also carry `evidenceId`/`requestId` when present.
   snapshots (listed above), except Lambda H100 SXM and Vast.ai typical rates can
   also be refreshed via the research gateway every 6 hours when configured
   (`sourceType: "gateway-evidence"`).
+- **Hyperstack / Shadeform:** curated snapshots only (no live fetch), exact 1x
+  on-demand variant rows checked 2026-12-24, overlayable only on matching
+  `provider + gpu + variant + billing`; per-provider freshness counts and dates
+  are derived at request time in `/status` `providers` and on `/`, `/docs`, and
+  `/accuracy`.
 - `/api/replay` is a fixed H100 SXM example snapshot checked 2026-12-24, labelled
   `example: true` — it is not a live quote and is unchanged.
 - Always confirm current rates and availability on each `sourceUrl`
