@@ -180,16 +180,16 @@ pub fn new_record(
     gpu: Option<String>,
     variant: Option<String>,
     provider: Option<String>,
-) -> WaitlistRecord {
-    WaitlistRecord {
-        id: new_receipt_id(),
+) -> Result<WaitlistRecord, String> {
+    Ok(WaitlistRecord {
+        id: new_receipt_id()?,
         email,
         intent,
         gpu,
         variant,
         provider,
         created_at: rfc3339_now(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -216,7 +216,8 @@ mod tests {
             Some("H100".to_string()),
             Some("SXM".to_string()),
             None,
-        );
+        )
+        .unwrap();
         assert!(store.append_if_new(rec.clone()).await.unwrap());
         #[cfg(unix)]
         {
@@ -236,7 +237,8 @@ mod tests {
             Some("H200".to_string()),
             Some("SXM".to_string()),
             None,
-        );
+        )
+        .unwrap();
         assert!(store.append_if_new(other).await.unwrap());
         let raw = std::fs::read_to_string(&path).unwrap();
         assert_eq!(raw.lines().count(), 2);
@@ -271,7 +273,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert!(store.append_if_new(rec).await.unwrap());
         let raw = std::fs::read_to_string(&path).unwrap();
         let last = raw.lines().last().unwrap();

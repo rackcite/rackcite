@@ -132,32 +132,32 @@ impl ReceiptStore {
     }
 }
 
-pub fn new_receipt_id() -> String {
+/// Reads exactly `buf.len()` bytes from `reader` or returns Err without
+/// synthesizing fallback bytes (never derives entropy from time, pid, or counters).
+pub(crate) fn read_random_exact<R: std::io::Read>(
+    reader: std::io::Result<R>,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    let mut r = reader.map_err(|_| "operating system randomness source unavailable".to_string())?;
+    r.read_exact(buf)
+        .map_err(|_| "operating system randomness read failed".to_string())
+}
+
+/// Generates a UUIDv4 from OS CSPRNG bytes. Fails closed with Err when the OS
+/// randomness source cannot be opened or fully read.
+pub fn new_receipt_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    let read_ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
-        .is_ok();
-    if !read_ok {
-        return fallback_id();
-    }
+    let file = std::fs::File::open("/dev/urandom");
+    read_random_exact(file, &mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
+    Ok(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3],
         bytes[4], bytes[5], bytes[6], bytes[7],
         bytes[8], bytes[9], bytes[10], bytes[11],
         bytes[12], bytes[13], bytes[14], bytes[15]
-    )
-}
-
-fn fallback_id() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("rc-{:x}-{:x}-{:x}", nanos, std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    ))
 }
 
 #[cfg(test)]
@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(store.list().await.unwrap(), Vec::<Receipt>::new());
 
         let receipt = Receipt {
-            id: new_receipt_id(),
+            id: new_receipt_id().unwrap(),
             tx_hash: "0x1234567890abcdef".to_string(),
             payer: Some("0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D".to_string()),
             amount: "20000".to_string(),
@@ -196,7 +196,7 @@ mod tests {
         store.add(receipt.clone()).await.unwrap();
         store
             .add(Receipt {
-                id: new_receipt_id(),
+                id: new_receipt_id().unwrap(),
                 tx_hash: "0xsecond".to_string(),
                 payer: None,
                 ..receipt.clone()
@@ -241,10 +241,34 @@ mod tests {
 
     #[test]
     fn receipt_ids_are_unique_and_formatted() {
-        let a = new_receipt_id();
-        let b = new_receipt_id();
+        let a = new_receipt_id().unwrap();
+        let b = new_receipt_id().unwrap();
         assert_ne!(a, b);
         assert_eq!(a.len(), 36);
         assert_eq!(a.chars().nth(14), Some('4'));
+    }
+
+    #[test]
+    fn csprng_reader_fails_closed_without_fallback_bytes() {
+        use std::io::{self, Read};
+        struct BrokenReader;
+        impl Read for BrokenReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("simulated urandom failure"))
+            }
+        }
+        let mut buf = [0u8; 32];
+        assert!(read_random_exact(Ok(BrokenReader), &mut buf).is_err());
+        let open_err: std::io::Result<std::fs::File> =
+            Err(io::Error::from(io::ErrorKind::NotFound));
+        assert!(read_random_exact(open_err, &mut buf).is_err());
+
+        // Short read (truncated entropy source) must not succeed with partial bytes.
+        let mut short_cursor = io::Cursor::new(vec![0xABu8; 5]);
+        assert!(read_random_exact(Ok(&mut short_cursor), &mut buf).is_err());
+
+        let mut exact_cursor = io::Cursor::new(vec![0xCDu8; 32]);
+        assert!(read_random_exact(Ok(&mut exact_cursor), &mut buf).is_ok());
+        assert_eq!(buf, [0xCDu8; 32]);
     }
 }

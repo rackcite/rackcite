@@ -118,14 +118,14 @@ pub fn append_fixing_entry(
     entries: &mut Vec<FixingEntry>,
     rows: Vec<FixingRow>,
     recorded_at: String,
-) -> FixingEntry {
+) -> Result<FixingEntry, String> {
     let prev_hash = entries
         .last()
         .map(|e| e.hash.clone())
         .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
     let hash = compute_hash(&prev_hash, &rows, &recorded_at);
     let entry = FixingEntry {
-        id: new_receipt_id(),
+        id: new_receipt_id()?,
         recorded_at,
         rows,
         prev_hash,
@@ -136,7 +136,7 @@ pub fn append_fixing_entry(
         let excess = entries.len() - MAX_FIXING_ENTRIES;
         entries.drain(..excess);
     }
-    entry
+    Ok(entry)
 }
 
 /// Parse `YYYY-MM-DDTHH:MM:SSZ` (RFC3339 UTC second precision) to Unix seconds.
@@ -232,7 +232,7 @@ impl FixingStore {
         if !should_append(&entries, now, interval_secs) {
             return Ok(None);
         }
-        let entry = append_fixing_entry(&mut entries, rows, rfc3339_from_unix(now));
+        let entry = append_fixing_entry(&mut entries, rows, rfc3339_from_unix(now))?;
         self.write_all(&entries).await?;
         Ok(Some(entry))
     }
@@ -311,7 +311,7 @@ mod tests {
     fn hash_chain_verifies_and_detects_tamper() {
         let mut chain = Vec::new();
         assert!(should_append(&chain, 1000, 3600));
-        let e1 = append_fixing_entry(&mut chain, sample_rows(2.50), "2026-12-24T10:00:00Z".into());
+        let e1 = append_fixing_entry(&mut chain, sample_rows(2.50), "2026-12-24T10:00:00Z".into()).unwrap();
         assert_eq!(e1.prev_hash, GENESIS_PREV_HASH);
         assert!(verify_chain(&chain));
 
@@ -321,7 +321,7 @@ mod tests {
         assert!(!should_append(&chain, t1 + 3599, 3600));
         assert!(should_append(&chain, t1 + 3600, 3600));
 
-        let e2 = append_fixing_entry(&mut chain, sample_rows(2.40), "2026-12-24T11:00:00Z".into());
+        let e2 = append_fixing_entry(&mut chain, sample_rows(2.40), "2026-12-24T11:00:00Z".into()).unwrap();
         assert_eq!(e2.prev_hash, e1.hash);
         assert!(verify_chain(&chain));
 
@@ -346,7 +346,7 @@ mod tests {
         // Cap at MAX_FIXING_ENTRIES while preserving internal chain validity.
         let mut capped = chain.clone();
         for i in 0..(MAX_FIXING_ENTRIES + 5) {
-            append_fixing_entry(&mut capped, sample_rows(2.0 + i as f64 * 0.01), rfc3339_from_unix(1_800_000_000 + i as i64 * 3600));
+            append_fixing_entry(&mut capped, sample_rows(2.0 + i as f64 * 0.01), rfc3339_from_unix(1_800_000_000 + i as i64 * 3600)).unwrap();
         }
         assert_eq!(capped.len(), MAX_FIXING_ENTRIES);
         assert!(verify_chain(&capped));
