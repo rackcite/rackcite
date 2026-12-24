@@ -468,6 +468,7 @@ fn layout_with_viewer(
 ) -> String {
     let nav = [
         ("/console", "Console"),
+        ("/pricing", "Pricing"),
         ("/dashboard", "Dashboard"),
         ("/fixing", "Fixing"),
         ("/receipts", "Receipts"),
@@ -545,6 +546,7 @@ fn layout_with_viewer(
       <div><strong>RackCite</strong><p class="muted">Sourced comparable GPU quotes across the full catalog. Every price cited, paid per query via x402 on Monad.</p></div>
     </div>
     <div class="footer-links">
+      <a href="/pricing">Pricing</a>
       <a href="/fixing">Fixing history</a>
       <a href="/api/live/feed">Live feed JSON</a>
       <a href="/status">Status JSON</a>
@@ -1604,6 +1606,88 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value, viewer: Option<&PageV
     )
 }
 
+pub(crate) fn pricing_page(viewer: Option<&PageViewer>) -> String {
+    let mut gpu_options = String::from("<option value=\"\">Any GPU (optional)</option>");
+    for g in catalog::gpu_list() {
+        gpu_options.push_str(&format!(
+            "<option value=\"{g}\">{g}</option>",
+            g = esc(g)
+        ));
+    }
+    let content = format!(
+        r##"<section class="page-head">
+  <span class="eyebrow">Pricing · honest and pay-per-call</span>
+  <h1>Free preview. 0.02 USDC per paid verdict. No subscriptions.</h1>
+  <p class="lead">RackCite charges per request via x402 on Monad mainnet (eip155:143). There is no checkout, no recurring plan, and no fake buy button — only the free preview, the x402 paid endpoint, and a price-alert waitlist that is not live yet.</p>
+</section>
+
+<section class="section-block" aria-labelledby="tiers-title">
+  <div class="section-heading"><div><span class="eyebrow">Tiers</span><h2 id="tiers-title">What exists today</h2></div><span class="badge mono">no subscription</span></div>
+  <div class="pricing-grid">
+    <div class="panel pricing-card">
+      <span class="badge badge-lime">Free</span>
+      <h3>Limited preview</h3>
+      <p class="pricing-price mono">$0</p>
+      <p class="muted">Real cheapest comparable verdict with the freshness badge, no account needed.</p>
+      <ul>
+        <li>Cheapest provider, hourly rate, total, savings</li>
+        <li>One cheapest row only; full ranking locked</li>
+        <li>Public console and <code>/api/preview</code></li>
+      </ul>
+      <div class="cta-row"><a class="btn btn-primary" href="/console">Open free preview</a><a class="btn btn-ghost" href="/api/preview?gpu=H100&amp;variant=SXM&amp;hours=168">Preview JSON</a></div>
+    </div>
+    <div class="panel pricing-card">
+      <span class="badge badge-violet">Paid · x402</span>
+      <h3>Full cited verdict</h3>
+      <p class="pricing-price mono">0.02 USDC <small>/ call</small></p>
+      <p class="muted">Pay-per-call via x402 v2 exact on Monad mainnet (eip155:143). No subscription, no account required.</p>
+      <ul>
+        <li>Full ranked comparison for the exact variant and billing</li>
+        <li>Source URLs, verbatim passages, snapshot hashes</li>
+        <li>Settlement receipt and freshness metadata</li>
+      </ul>
+      <div class="cta-row"><a class="btn btn-primary" href="/docs">x402 docs</a><a class="btn btn-ghost" href="/api/quote?gpu=H100&amp;variant=SXM&amp;hours=168&amp;billing=on-demand">Unpaid 402 challenge</a></div>
+    </div>
+    <div class="panel pricing-card">
+      <span class="badge">Waitlist</span>
+      <h3>Price alerts</h3>
+      <p class="pricing-price mono">Not live yet</p>
+      <p class="muted">Alerts are not live yet. Join the waitlist and we will only contact you if alerts launch.</p>
+      <form class="waitlist-form" method="post" action="/api/waitlist" data-waitlist-form novalidate>
+        <input type="hidden" name="intent" value="price_alert">
+        <label class="field"><span>Email</span><input type="email" name="email" required maxlength="254" autocomplete="email" placeholder="you@example.com"></label>
+        <label class="field"><span>GPU (optional)</span><select name="gpu">{gpu_options}</select></label>
+        <div class="form-actions"><button type="submit" class="btn btn-primary" data-label-default="Join waitlist">Join waitlist</button></div>
+        <p class="waitlist-status muted small-note" role="status" aria-live="polite">No emails are sent today. Stored append-only with mode 0600; never publicly listed.</p>
+      </form>
+    </div>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="pricing-faq-title">
+  <div class="section-heading"><div><span class="eyebrow">Details</span><h2 id="pricing-faq-title">What you pay and what you get</h2></div></div>
+  <div class="panel">
+    <ul class="plain-list">
+      <li><strong>Paid endpoint:</strong> <code>GET /api/quote?gpu=H100&amp;variant=SXM&amp;hours=168&amp;billing=on-demand</code> returns HTTP 402 with x402 v2 payment requirements until paid (0.02 USDC, 20000 atomic units on Monad eip155:143).</li>
+      <li><strong>No subscription:</strong> there is no recurring billing, no plan checkout, and no stored card. Each paid call settles separately via x402.</li>
+      <li><strong>Freshness SLA:</strong> paid verdicts require a fresh live-api row (60 minutes); curated rows are labelled with their checked date and excluded after 30 days.</li>
+      <li><strong>Alerts:</strong> price alerts are a waitlist only — not a live feature. Joining does not subscribe you to anything yet.</li>
+      <li><strong>Questions or API details:</strong> see <a class="text-link" href="/docs">/docs</a> and <a class="text-link" href="/openapi.json">/openapi.json</a>.</li>
+    </ul>
+  </div>
+</section>"##,
+        gpu_options = gpu_options,
+    );
+    layout_with_viewer(
+        "Pricing — RackCite",
+        "/pricing",
+        "Honest RackCite pricing: free limited preview, 0.02 USDC per paid verdict via x402 (no subscription), and price-alert waitlist (not live yet).",
+        "pricing-page",
+        &content,
+        viewer,
+    )
+}
+
 pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&PageViewer>) -> String {
     let endpoints = [
         ("GET", "/", "Free", "text/html", "Landing page with replay verdict, live market board ticker/activity, comparable/rejected tables, gateway evidence, and 402 explainer."),
@@ -2399,6 +2483,24 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
         format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>GPU</th><th>Variant</th><th>Target $/h</th><th>Current cheapest</th><th>Vs target</th><th>Remove</th></tr></thead><tbody>{wl_rows}</tbody></table></div>")
     };
 
+    let mut wl_waitlist_forms = String::new();
+    if data.watchlist.is_empty() {
+        wl_waitlist_forms.push_str(&format!(
+            "<form class=\"waitlist-form\" method=\"post\" action=\"/api/waitlist\" data-waitlist-form novalidate><input type=\"hidden\" name=\"email\" value=\"{email}\"><input type=\"hidden\" name=\"intent\" value=\"price_alert\"><button type=\"submit\" class=\"btn btn-secondary\" data-label-default=\"Join alert waitlist\">Join alert waitlist</button><p class=\"waitlist-status muted small-note\" role=\"status\" aria-live=\"polite\">Alerts are not live yet — joining only records your interest.</p></form>",
+            email = esc(&data.user.email)
+        ));
+    } else {
+        for row in &data.watchlist {
+            let item = &row.item;
+            wl_waitlist_forms.push_str(&format!(
+                "<form class=\"waitlist-form inline-waitlist-form\" method=\"post\" action=\"/api/waitlist\" data-waitlist-form novalidate><input type=\"hidden\" name=\"email\" value=\"{email}\"><input type=\"hidden\" name=\"intent\" value=\"price_alert\"><input type=\"hidden\" name=\"gpu\" value=\"{gpu}\"><input type=\"hidden\" name=\"variant\" value=\"{variant}\"><button type=\"submit\" class=\"btn btn-secondary\" data-label-default=\"Join alert waitlist\">Join alert waitlist · {gpu} {variant}</button><span class=\"waitlist-status muted small-note\" role=\"status\" aria-live=\"polite\">Alerts are not live yet — joining only records your interest.</span></form>",
+                email = esc(&data.user.email),
+                gpu = esc(&item.gpu),
+                variant = esc(&item.variant),
+            ));
+        }
+    }
+
     let mut hist_rows = String::new();
     for h in data.history.iter().take(100) {
         let prov_price = match (h.cheapest_provider.as_deref(), h.price_per_hour_usd) {
@@ -2477,6 +2579,11 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
     <div class="form-actions"><button type="submit" class="btn btn-primary">Add to watchlist</button><span class="muted form-note">Current cheapest and delta refresh each time you load this page.</span></div>
   </form>
   {wl_table}
+  <div class="panel waitlist-panel">
+    <strong>Price alerts are not live yet</strong>
+    <p class="muted small-note">Join the alert waitlist for your watchlist items. Joining only records your interest — no emails are sent until alerts launch.</p>
+    {wl_waitlist_forms}
+  </div>
 </section>
 
 <section class="section-block" aria-labelledby="hist-title">
@@ -2504,6 +2611,7 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
         variant_options = initial_variant_options,
         keys_table = keys_table,
         wl_table = wl_table,
+        wl_waitlist_forms = wl_waitlist_forms,
         hist_table = hist_table,
         rcpt_html = rcpt_html,
         live_board = live_board,
@@ -2821,6 +2929,21 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .freshness-curated { color: #CFC5FF; border-color: rgba(131,110,249,.42); background: var(--violet-soft); }
 .freshness-stale { color: #FBBF24; border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.1); }
 .freshness-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 4px; }
+.pricing-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; align-items: stretch; }
+.pricing-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.pricing-card h3 { margin: 0; }
+.pricing-card ul { margin: 0; padding-left: 18px; color: var(--muted); }
+.pricing-card li { margin: 4px 0; }
+.pricing-price { font-size: 1.55rem; font-weight: 700; color: var(--lime); margin: 0; }
+.pricing-price small { font-size: .85rem; color: var(--muted); font-weight: 500; }
+.waitlist-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.waitlist-form .field { flex: 1 1 220px; min-width: 0; }
+.waitlist-form .form-actions { margin: 0; }
+.waitlist-status { min-height: 1.2em; margin: 4px 0 0; flex-basis: 100%; overflow-wrap: anywhere; }
+.waitlist-status.is-success { color: #D9F99D; }
+.waitlist-status.is-error { color: #FECACA; }
+.inline-waitlist-form { align-items: center; margin: 8px 0; }
+.waitlist-panel { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
 .badge-violet { color: #CFC5FF; border-color: rgba(131,110,249,.42); background: var(--violet-soft); letter-spacing: .08em; font-weight: 700; }
 .mini-badge { display: inline-flex; font-size: .68rem; color: var(--lime); background: var(--lime-soft); border: 1px solid var(--lime-line); padding: 2px 7px; border-radius: 6px; margin-top: 6px; width: fit-content; }
 .snapshot-label { margin-top: 12px; color: var(--muted); font-family: var(--mono); font-size: .8rem; }
@@ -3626,6 +3749,68 @@ document.documentElement.classList.add('js');
     }
     gpuSel.addEventListener('change', syncVariants);
     syncVariants();
+  })();
+
+  (function initWaitlistForms() {
+    var forms = Array.prototype.slice.call(document.querySelectorAll('form[data-waitlist-form]'));
+    if (!forms.length) return;
+    forms.forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var btn = form.querySelector('button[type="submit"]');
+        var status = form.querySelector('.waitlist-status');
+        var emailInput = form.querySelector('input[name="email"]');
+        var email = emailInput ? emailInput.value.trim() : '';
+        var label = btn ? (btn.getAttribute('data-label-default') || btn.textContent) : '';
+        if (!email) {
+          if (status) { status.textContent = 'Enter a valid email address.'; status.className = 'waitlist-status is-error'; }
+          return;
+        }
+        var payload = { email: email, intent: 'price_alert' };
+        ['gpu', 'variant', 'provider'].forEach(function (k) {
+          var el = form.querySelector('[name="' + k + '"]');
+          if (el && el.value.trim()) payload[k] = el.value.trim();
+        });
+        var editable = Array.prototype.slice.call(form.querySelectorAll('input:not([type="hidden"]), select')).filter(function (el) { return el !== btn; });
+        function setEditable(disabled) {
+          editable.forEach(function (el) { el.disabled = disabled; });
+        }
+        function resetOnChange() {
+          if (btn && btn.disabled && btn.textContent !== 'Joining…') {
+            btn.disabled = false;
+            btn.textContent = label;
+          }
+          if (status) { status.textContent = 'No emails are sent today. Stored append-only with mode 0600; never publicly listed.'; status.className = 'waitlist-status muted small-note'; }
+        }
+        editable.forEach(function (el) {
+          el.addEventListener('input', resetOnChange);
+          el.addEventListener('change', resetOnChange);
+        });
+        setEditable(true);
+        if (btn) { btn.disabled = true; btn.textContent = 'Joining…'; }
+        if (status) { status.textContent = 'Submitting…'; status.className = 'waitlist-status is-loading'; }
+        fetch('/api/waitlist', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }).then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; });
+        }).then(function (res) {
+          setEditable(false);
+          if (res.ok && res.body.ok) {
+            if (status) { status.textContent = res.body.message || 'You are on the waitlist.'; status.className = 'waitlist-status is-success'; }
+            if (btn) { btn.textContent = res.body.alreadyRegistered ? 'Already on waitlist' : 'Joined waitlist'; btn.disabled = true; }
+          } else {
+            if (status) { status.textContent = (res.body && res.body.message) || 'Could not join the waitlist. Please try again.'; status.className = 'waitlist-status is-error'; }
+            if (btn) { btn.disabled = false; btn.textContent = label; }
+          }
+        }).catch(function () {
+          setEditable(false);
+          if (status) { status.textContent = 'Network error. Please try again.'; status.className = 'waitlist-status is-error'; }
+          if (btn) { btn.disabled = false; btn.textContent = label; }
+        });
+      });
+    });
   })();
 
   (function initLiveBoards() {

@@ -10,6 +10,7 @@ mod live;
 mod perks;
 mod receipts;
 mod ui;
+mod waitlist;
 mod x402;
 
 use std::collections::HashMap;
@@ -48,6 +49,7 @@ struct AppState {
     activity: live::ActivityLog,
     login_limiter: accounts::RateLimiter,
     signup_limiter: accounts::RateLimiter,
+    waitlist: waitlist::WaitlistStore,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +136,7 @@ async fn main() {
         activity: live::ActivityLog::default(),
         login_limiter: accounts::RateLimiter::default(),
         signup_limiter: accounts::RateLimiter::default(),
+        waitlist: waitlist::WaitlistStore::from_env(),
     });
 
     spawn_fixing_loop(state.clone());
@@ -158,6 +161,7 @@ fn build_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(landing))
         .route("/console", get(console_view))
+        .route("/pricing", get(pricing_view))
         .route("/dashboard", get(account_dashboard_view))
         .route("/signup", get(signup_get).post(signup_post))
         .route("/login", get(login_get).post(login_post))
@@ -174,6 +178,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/perks", get(perks_page))
         .route("/health", get(health))
         .route("/api/preview", get(preview))
+        .route("/api/waitlist", post(api_waitlist))
         .route("/api/replay", get(replay))
         .route("/api/catalog", get(api_catalog))
         .route("/api/quote", get(quote))
@@ -619,6 +624,182 @@ fn normalize_dashboard_query(raw_query: Option<&str>) -> String {
         }
     }
     pairs.join("&")
+}
+
+async fn pricing_view(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Response {
+    analytics::capture("pricing_view", json!({"$lib": "rackcite-rust"}));
+    let (viewer, _) = page_viewer(&state, &headers).await;
+    Html(ui::pricing_page(viewer.as_ref())).into_response()
+}
+
+async fn api_waitlist(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let now = accounts::now_unix();
+    let ip = client_ip(&headers, remote);
+    if !state.waitlist.try_acquire(&ip, now) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "rate_limited",
+                "message": "Too many waitlist requests from this address. Please try again later."
+            })),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert("retry-after", HeaderValue::from_static("60"));
+        return resp;
+    }
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mut fields: HashMap<String, String> = HashMap::new();
+    if content_type.to_ascii_lowercase().contains("application/json") {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(map)) => {
+                for (k, v) in map {
+                    if v.is_null() {
+                        continue;
+                    }
+                    match v.as_str() {
+                        Some(s) => {
+                            fields.insert(k, s.to_string());
+                        }
+                        None if matches!(
+                            k.as_str(),
+                            "email" | "intent" | "gpu" | "variant" | "provider"
+                        ) =>
+                        {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": "invalid_body",
+                                    "message": "Fields email, intent, gpu, variant, and provider must be strings."
+                                })),
+                            )
+                                .into_response();
+                        }
+                        None => {}
+                    }
+                }
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_body",
+                        "message": "Send a JSON object with an email field."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        fields = parse_form_body(&body);
+    }
+
+    let intent = fields
+        .get("intent")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| waitlist::WAITLIST_INTENT.to_string());
+    if intent != waitlist::WAITLIST_INTENT {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_intent",
+                "message": "Only the price_alert waitlist intent is accepted."
+            })),
+        )
+            .into_response();
+    }
+
+    let email_raw = fields.get("email").map(String::as_str).unwrap_or("");
+    let email = match accounts::validate_email(email_raw) {
+        Ok(e) => e,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_email", "message": msg})),
+            )
+                .into_response();
+        }
+    };
+
+    let gpu = match waitlist::clean_context(fields.get("gpu").map(String::as_str)) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_context", "message": msg})),
+            )
+                .into_response();
+        }
+    };
+    let variant = match waitlist::clean_context(fields.get("variant").map(String::as_str)) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_context", "message": msg})),
+            )
+                .into_response();
+        }
+    };
+    let provider = match waitlist::clean_context(fields.get("provider").map(String::as_str)) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_context", "message": msg})),
+            )
+                .into_response();
+        }
+    };
+
+    let record = waitlist::new_record(email, intent.clone(), gpu.clone(), variant.clone(), provider.clone());
+    match state.waitlist.append_if_new(record).await {
+        Ok(appended) => {
+            analytics::capture(
+                "waitlist_join",
+                json!({
+                    "intent": intent,
+                    "gpu": gpu,
+                    "variant": variant,
+                    "provider": provider,
+                    "alreadyRegistered": !appended
+                }),
+            );
+            let message = if appended {
+                "You are on the price-alert waitlist. Alerts are not live yet — no emails will be sent until they launch."
+            } else {
+                "This email is already on the price-alert waitlist for that context. Alerts are not live yet — no emails will be sent until they launch."
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "alreadyRegistered": !appended,
+                    "intent": intent,
+                    "alertsLive": false,
+                    "message": message
+                })),
+            )
+                .into_response()
+        }
+        Err(_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "waitlist_unavailable",
+                "message": "Could not save your waitlist entry. Please try again later."
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn preview_partial(
@@ -2187,6 +2368,9 @@ fn build_openapi() -> Value {
 }
 
 fn apply_dashboard_openapi(spec: &mut Value) {
+    let error_content = json!({
+        "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+    });
     spec["paths"]["/dashboard"] = json!({
         "get": {
             "summary": "Authenticated account dashboard (HTML)",
@@ -2194,6 +2378,26 @@ fn apply_dashboard_openapi(spec: &mut Value) {
             "responses": {
                 "200": html_response("Authenticated account dashboard HTML"),
                 "303": { "description": "Redirect to /login?next=/dashboard when unauthenticated" }
+            }
+        }
+    });
+    spec["paths"]["/pricing"] = json!({
+        "get": {
+            "summary": "Honest pricing page (HTML)",
+            "description": "Free limited preview; full verdict 0.02 USDC per call via x402 (pay-per-call, no subscription); price alerts are a waitlist and not live yet. No checkout or subscription.",
+            "responses": { "200": html_response("Pricing page with waitlist form") }
+        }
+    });
+    spec["paths"]["/api/waitlist"] = json!({
+        "post": {
+            "summary": "Join the price-alert waitlist",
+            "description": "Accepts JSON or form-encoded body with email (server-side validated), intent=price_alert (default), and optional gpu/variant/provider context. Appends an append-only JSONL record to WAITLIST_FILE (mode 0600). Per-IP rate limit: 5 requests per 10 minutes. Duplicate email+context returns ok:true, alreadyRegistered:true without appending. Emails are never logged and there is no GET listing endpoint (GET returns 405 Method Not Allowed). Price alerts are not live yet; no emails are sent.",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["email"], "properties": { "email": { "type": "string", "format": "email" }, "intent": { "type": "string", "enum": ["price_alert"] }, "gpu": { "type": "string" }, "variant": { "type": "string" }, "provider": { "type": "string" } } } }, "application/x-www-form-urlencoded": { "schema": { "type": "object", "required": ["email"], "properties": { "email": { "type": "string" }, "intent": { "type": "string" }, "gpu": { "type": "string" }, "variant": { "type": "string" }, "provider": { "type": "string" } } } } } },
+            "responses": {
+                "200": { "description": "{ok:true, alreadyRegistered, intent, alertsLive:false, message}" },
+                "400": { "description": "invalid_email / invalid_context / invalid_intent / invalid_body", "content": error_content },
+                "429": { "description": "rate_limited (Retry-After: 60)", "content": error_content },
+                "500": { "description": "waitlist_unavailable", "content": error_content }
             }
         }
     });
@@ -3114,6 +3318,7 @@ mod tests {
             activity: live::ActivityLog::default(),
             login_limiter: accounts::RateLimiter::default(),
             signup_limiter: accounts::RateLimiter::default(),
+            waitlist: waitlist::WaitlistStore::new(dir.join("waitlist.jsonl")),
         });
         let app = build_app(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3890,5 +4095,181 @@ mod tests {
         for field in ["sourcePassage", "snapshotHash", "evidenceId", "requestId"] {
             assert!(spec["components"]["schemas"]["Quote"]["properties"][field].is_object());
         }
+    }
+
+    #[tokio::test]
+    async fn waitlist_endpoint_validation_duplicate_rate_limit_and_no_listing() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+
+        // No public listing endpoint: GET is not allowed and returns no records.
+        let get = client
+            .get(format!("{}/api/waitlist", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get.status(), 405);
+        let get_text = get.text().await.unwrap();
+        assert!(!get_text.contains("@"));
+        assert!(!get_text.contains("example.com"));
+
+        // Server-side email validation.
+        let bad = client
+            .post(format!("{}/api/waitlist", srv.base))
+            .header("x-forwarded-for", "198.51.100.1")
+            .json(&json!({"email": "not-an-email"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400);
+        let bad_body: Value = bad.json().await.unwrap();
+        assert_eq!(bad_body["error"], "invalid_email");
+
+        // Invalid context is rejected.
+        let bad_ctx = client
+            .post(format!("{}/api/waitlist", srv.base))
+            .header("x-forwarded-for", "198.51.100.1")
+            .json(&json!({"email": "ctx@example.com", "gpu": "H100<script>"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ctx.status(), 400);
+        let bad_ctx_body: Value = bad_ctx.json().await.unwrap();
+        assert_eq!(bad_ctx_body["error"], "invalid_context");
+
+        // Non-string context types are rejected rather than silently dropped.
+        let bad_type = client
+            .post(format!("{}/api/waitlist", srv.base))
+            .header("x-forwarded-for", "198.51.100.1")
+            .json(&json!({"email": "type@example.com", "gpu": ["H100"], "intent": 123}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_type.status(), 400);
+        let bad_type_body: Value = bad_type.json().await.unwrap();
+        assert_eq!(bad_type_body["error"], "invalid_body");
+
+        // Valid JSON submission appends one record, no email echoed in response.
+        let ok = client
+            .post(format!("{}/api/waitlist", srv.base))
+            .header("x-forwarded-for", "198.51.100.2")
+            .json(&json!({
+                "email": "Waitlist.User+tag@Example.com",
+                "intent": "price_alert",
+                "gpu": "H100",
+                "variant": "SXM"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let ok_body: Value = ok.json().await.unwrap();
+        assert_eq!(ok_body["ok"], true);
+        assert_eq!(ok_body["alreadyRegistered"], false);
+        assert_eq!(ok_body["alertsLive"], false);
+        assert!(!ok_body.to_string().contains("example.com"));
+        assert!(!ok_body.to_string().contains("Waitlist.User"));
+
+        // Duplicate email+context is handled without appending again.
+        let dup = client
+            .post(format!("{}/api/waitlist", srv.base))
+            .header("x-forwarded-for", "198.51.100.3")
+            .json(&json!({
+                "email": "waitlist.user+tag@example.com",
+                "intent": "price_alert",
+                "gpu": "H100",
+                "variant": "SXM"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), 200);
+        let dup_body: Value = dup.json().await.unwrap();
+        assert_eq!(dup_body["ok"], true);
+        assert_eq!(dup_body["alreadyRegistered"], true);
+
+        // Storage is append-only JSONL with mode 0600.
+        let raw = std::fs::read_to_string(srv.state.waitlist.path()).unwrap();
+        assert_eq!(raw.lines().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(srv.state.waitlist.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "waitlist file must be 0600");
+        }
+
+        // Form-encoded submissions are accepted too.
+        let form = client
+            .post(format!("{}/api/waitlist", srv.base))
+            .header("x-forwarded-for", "198.51.100.4")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("email=form%40example.com&intent=price_alert&gpu=H200&variant=SXM")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(form.status(), 200);
+        let form_body: Value = form.json().await.unwrap();
+        assert_eq!(form_body["ok"], true);
+
+        // Per-IP rate limit: 5 requests per window, 6th is 429 with Retry-After.
+        for i in 0..5 {
+            let r = client
+                .post(format!("{}/api/waitlist", srv.base))
+                .header("x-forwarded-for", "203.0.113.9")
+                .json(&json!({"email": format!("rl{i}@example.com")}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "attempt {i}");
+        }
+        let limited = client
+            .post(format!("{}/api/waitlist", srv.base))
+            .header("x-forwarded-for", "203.0.113.9")
+            .json(&json!({"email": "rl-limited@example.com"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), 429);
+        assert_eq!(limited.headers().get("retry-after").unwrap().to_str().unwrap(), "60");
+        let limited_body: Value = limited.json().await.unwrap();
+        assert_eq!(limited_body["error"], "rate_limited");
+
+        // Pricing page is honest: no checkout/subscription, waitlist marked not live.
+        let pricing = client
+            .get(format!("{}/pricing", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pricing.status(), 200);
+        let pricing_html = pricing.text().await.unwrap();
+        assert!(pricing_html.contains("0.02 USDC"));
+        assert!(pricing_html.contains("No subscriptions"));
+        assert!(pricing_html.contains("Not live yet"));
+        assert!(pricing_html.contains("data-waitlist-form"));
+        assert!(!pricing_html.contains("href=\"/perks\""));
+
+        // Watchlist surface links to the shared alert waitlist form.
+        let (_anon, session) =
+            signup_and_session(&client, &srv.base, "waitlist-dash@example.com", "correct-horse-battery-9")
+                .await;
+        let dash = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", format!("{}={session}", accounts::SESSION_COOKIE))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dash.status(), 200);
+        let dash_html = dash.text().await.unwrap();
+        assert!(dash_html.contains("data-waitlist-form"));
+        assert!(dash_html.contains("action=\"/api/waitlist\""));
+        assert!(dash_html.contains("Alerts are not live yet"));
+
+        let spec = build_openapi();
+        assert!(spec["paths"]["/pricing"].is_object());
+        assert!(spec["paths"]["/api/waitlist"]["post"].is_object());
     }
 }
