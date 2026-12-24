@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 DEFAULT_BASE_URL = "https://rackcite.sieralabs.com"
+__version__ = "0.1.0"
 
 
 class RackCiteError(Exception):
@@ -44,7 +45,7 @@ class RackCiteClient:
         self._opener = opener or urllib.request.urlopen
 
     def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        headers = {"Accept": "application/json", "User-Agent": "rackcite-python-client/0.1"}
+        headers = {"Accept": "application/json", "User-Agent": "rackcite-python-client/0.1.0"}
         if self.api_key:
             headers["X-API-Key"] = self.api_key
         if extra:

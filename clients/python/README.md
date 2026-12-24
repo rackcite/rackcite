@@ -3,7 +3,15 @@
 Stdlib-only Python 3 client (`urllib.request`) for the RackCite API. No
 third-party dependencies.
 
-## Run tests
+## Install
+
+```bash
+pip install rackcite
+```
+
+Requires Python 3.9+.
+
+## Run tests (from this repository)
 
 ```bash
 cd clients/python
@@ -27,6 +35,13 @@ print(preview["verdict"]["cheapestProvider"], preview["verdict"]["pricePerHourUs
 live = client.live_feed()        # poll every 15s while visible
 fixing = client.fixing()         # latest + chainValid
 history = client.fixing_history(limit=50)
+```
+
+### Runnable example
+
+```bash
+cd clients/python
+python3 examples/preview.py
 ```
 
 ### Unpaid quote challenge (x402)

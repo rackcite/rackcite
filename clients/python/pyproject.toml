@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rackcite"
+version = "0.1.0"
+description = "Stdlib-only Python client for the RackCite GPU rental quote API (catalog, preview, fixing, live feed, x402 quote challenge)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "RackCite" }]
+keywords = ["rackcite", "gpu", "pricing", "quotes", "h100", "x402", "mcp"]
+
+[project.urls]
+Homepage = "https://rackcite.sieralabs.com"
+Repository = "https://github.com/rackcite/rackcite"
+
+[tool.setuptools]
+py-modules = ["rackcite_client"]

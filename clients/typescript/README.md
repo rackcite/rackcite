@@ -1,22 +1,28 @@
 # RackCite TypeScript client
 
-Dependency-free, typed client for the RackCite API. Not published to npm
-(`"private": true`); copy it into your project or build it locally.
+Dependency-free, typed client for the RackCite API, published to npm as
+`rackcite`.
 
-## Build / typecheck
+## Install
+
+```bash
+npm install rackcite
+```
+
+Requires Node.js 18+ (global `fetch`).
+
+## Build / typecheck (from this repository)
 
 ```bash
 cd clients/typescript
-tsc -p tsconfig.json --noEmit   # typecheck only
-tsc -p tsconfig.json            # emit dist/
+npm run typecheck   # tsc -p tsconfig.json --noEmit
+npm run build       # emit dist/
 ```
-
-Requires Node.js 18+ (global `fetch`) and TypeScript.
 
 ## Usage
 
 ```ts
-import { RackCiteClient } from "./src/index.ts";
+import { RackCiteClient } from "rackcite";
 
 const client = new RackCiteClient({
   baseUrl: "https://rackcite.sieralabs.com",
@@ -33,6 +39,19 @@ console.log(live.ticker.length, live.counters);
 
 const fixing = await client.fixing();            // latest + chainValid
 const history = await client.fixingHistory(50);  // dated rows
+```
+
+### Runnable example
+
+`examples/preview.mjs` imports the package by name and prints the free preview
+verdict. Build first, then run it from `clients/typescript` (Node resolves the
+package's own `exports` to `dist/index.js`):
+
+```bash
+cd clients/typescript
+npm install --no-save typescript
+npm run build
+node examples/preview.mjs
 ```
 
 ### Unpaid quote challenge (x402)

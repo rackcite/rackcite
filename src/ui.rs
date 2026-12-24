@@ -1540,6 +1540,7 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value, viewer: Option<&PageV
     let metrics = &baseline["metrics"];
     let fortytwo_model = &accuracy["model"]["fortytwo"];
     let zai_model = &accuracy["model"]["zai"];
+    let inference_model = &accuracy["model"]["inference"];
 
     let content = format!(
         r##"<section class="page-head">
@@ -1574,8 +1575,9 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value, viewer: Option<&PageV
     <span>isModelAccuracy: <b>{is_model}</b></span>
     <span>Fortytwo: status={f_status}, modelAccuracy=null</span>
     <span>Z.ai: status={z_status}, modelAccuracy=null</span>
+    <span>Inference provider: status={i_status}, modelAccuracy={i_ma}</span>
   </div>
-  <p class="muted small-note">Model accuracy stays <code>null</code> until real model outputs are scored. Without keys, pass status is <code>pending-approval</code> (a configured key only changes the label to <code>configured</code> until outputs are measured). Inference passes are not wired into quote pricing.</p>
+  <p class="muted small-note">Model accuracy stays <code>null</code> until real model outputs are scored. Without keys, pass status is <code>pending-approval</code> (a configured key only changes the label to <code>configured</code> until outputs are measured). An OpenAI-compatible inference provider is available for both passes independently, env-gated by <code>INFERENCE_API_KEY</code>; its <code>modelAccuracy</code> stays <code>null</code> until measured. Inference passes are not wired into quote pricing.</p>
 </section>"##,
         cards = cards,
         gw_pill = status_pill(gw_status),
@@ -1594,6 +1596,8 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value, viewer: Option<&PageV
         is_model = baseline["isModelAccuracy"].as_bool().unwrap_or(false),
         f_status = esc(str_at(fortytwo_model, "status")),
         z_status = esc(str_at(zai_model, "status")),
+        i_status = esc(str_at(inference_model, "status")),
+        i_ma = if inference_model["modelAccuracy"].is_null() { "null" } else { "measured" },
     );
 
     layout_with_viewer(
@@ -1956,7 +1960,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
   <div class="section-heading"><div><span class="eyebrow">Measurement integrity</span><h2 id="acc-doc-title">Accuracy honesty</h2></div></div>
   <div class="prose-panel panel">
     <p><code>/api/accuracy</code> scores a <strong>deterministic string parser</strong> (<code>{method}</code>) against {cases} human-transcribed template cases. Current baseline overall field accuracy is <code>{overall}</code>, case exact match <code>{exact}</code>, and <code>isModelAccuracy: {is_model}</code>. These fixed-template scores do not measure LLM quality.</p>
-    <p>Two independent model passes exist in <code>src/inference.rs</code>: Fortytwo (extractor, <code>FORTYTWO_API_KEY</code>) and Z.ai (exception transcriber, <code>ZAI_API_KEY</code>). Pass 2 never sees pass 1 output and neither is a fallback for the other. Model fields currently report <code>status: "pending-approval"</code> when a key is unset (<code>configured</code> when a key exists) and <strong><code>modelAccuracy</code> stays <code>null</code></strong> until real model outputs are scored. Model accuracy is never fabricated, and inference passes are not wired into <code>/api/quote</code> prices.</p>
+    <p>Two independent model passes exist in <code>src/inference.rs</code>: Fortytwo (extractor, <code>FORTYTWO_API_KEY</code>) and Z.ai (exception transcriber, <code>ZAI_API_KEY</code>). An OpenAI-compatible inference provider can also run both passes independently, env-gated by <code>INFERENCE_API_KEY</code> (with <code>INFERENCE_BASE_URL</code>, <code>INFERENCE_MODEL</code>, <code>INFERENCE_PROVIDER</code>). Pass 2 never sees pass 1 output and neither is a fallback for the other. Model fields report <code>status: "pending-approval"</code> when a key is unset (<code>configured</code> when a key exists) and <strong><code>modelAccuracy</code> stays <code>null</code></strong> until real model outputs are scored. Model accuracy is never fabricated, and inference passes are not wired into <code>/api/quote</code> prices.</p>
   </div>
 </section>
 
