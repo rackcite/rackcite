@@ -203,25 +203,9 @@ async fn dashboard(
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let status = combined_status_json(&state.gateway_cfg, &state.snapshot_store).await;
-    // No-JS GPU change: "load variants" drops the previous GPU's variant so
-    // validation uses the selected GPU's default variant instead of HTTP 400.
-    let load_variants = raw_query
-        .as_deref()
-        .map(|q| q.split('&').any(|pair| pair == "action=load-variants"))
-        .unwrap_or(false);
-    let effective_query = if load_variants {
-        raw_query
-            .as_deref()
-            .unwrap_or("")
-            .split('&')
-            .filter(|pair| !pair.starts_with("variant=") && *pair != "action=load-variants")
-            .collect::<Vec<_>>()
-            .join("&")
-    } else {
-        raw_query.unwrap_or_default()
-    };
-    let fragment = preview_fragment(Some(&effective_query), &state.cfg.price_atomic).await;
-    let (code, html) = ui::dashboard_page(Some(&effective_query), &status, fragment);
+    let query = raw_query.unwrap_or_default();
+    let fragment = preview_fragment(Some(&query), &state.cfg.price_atomic).await;
+    let (code, html) = ui::dashboard_page(Some(&query), &status, fragment);
     (code, Html(html)).into_response()
 }
 
@@ -1049,7 +1033,7 @@ fn build_openapi() -> Value {
             "/dashboard": {
                 "get": {
                     "summary": "Server-rendered limited preview console",
-                    "description": "Form GET target. Runs the same comparison engine as paid /api/quote and renders the real cheapest comparable verdict (limited:true): provider, $/h, total, savings vs most expensive, comparable and rejected counts, checkedAt, and sourceType, while full ranking, other provider prices, source URLs, passages, and hashes stay locked. Renders an error panel with HTTP 400 on invalid parameters.",
+                    "description": "Form GET target. Runs the same comparison engine as paid /api/quote and renders the real cheapest comparable verdict (limited:true): provider, $/h, total, savings vs most expensive, comparable and rejected counts, checkedAt, and sourceType, while full ranking, other provider prices, source URLs, passages, and hashes stay locked. Renders an error panel with HTTP 400 on invalid parameters. The browser form uses fixed on-demand billing (hidden billing=on-demand field), inline hours validation (1..=8760 with aria-live feedback), GPU auto-navigation that preserves hours, and a Run free preview loading state plus refreshed/unchanged status text.",
                     "parameters": quote_parameters_schema(),
                     "responses": {
                         "200": html_response("HTML dashboard with the real limited cheapest verdict, locked items list, and paid unlock panel"),
@@ -1575,7 +1559,6 @@ mod tests {
         assert_no_locked_keys(&out);
     }
 
-    #[test]
     #[test]
     fn agent_surface_openapi_payment_info_and_paths() {
         let spec = build_openapi();

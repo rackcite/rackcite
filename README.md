@@ -51,10 +51,10 @@ Hyperstack saves **$92.40** over 168 hours. Rejected as non-comparable: Hypersta
 | Page | What it shows |
 | --- | --- |
 | [`/`](https://rackcite.sieralabs.com/) | Wedge, verdict above the comparable table, rejected rows, gateway evidence, proof strip, how 402 works, curl examples |
-| [`/dashboard`](https://rackcite.sieralabs.com/dashboard) | Limited preview console (gpu/variant/hours/billing) showing the real cheapest verdict with other provider prices and source details locked, plus fragment swap, locked items list, paid-quote panel, and perk status summary — no fake wallet |
+| [`/dashboard`](https://rackcite.sieralabs.com/dashboard) | Limited preview console showing the real cheapest verdict with other provider prices and source details locked. GPU change loads the new GPU's variants while keeping `hours` and billing; billing is fixed to **On-demand** (spot/reserved still rejected with 400); hours validates inline (`1`–`8760`) with `aria-live` feedback; **Run free preview** swaps the fragment with a visible loading state and reports refreshed vs unchanged results; locked items list, paid-quote panel, and perk status summary — no fake wallet |
 | [`/receipts`](https://rackcite.sieralabs.com/receipts) | Mainnet receipts + settlement attempts (honest empty state), labelled testnet-only proof; JSON for API clients |
 | [`/perks`](https://rackcite.sieralabs.com/perks) | Fortytwo/Z.ai/QuickNode/Chainstack/Alchemy/research-gateway/PostHog status exactly as `/status` reports it |
-| [`/docs`](https://rackcite.sieralabs.com/docs) | Full API guide: x402 flow, endpoints, curl, validation, errors, hashes, freshness, honesty semantics |
+| [`/docs`](https://rackcite.sieralabs.com/docs) | Full API guide: x402 flow, endpoints, curl, validation, errors, hashes, freshness, honesty semantics; client-side search filters sections and sidebar links together with a persistent Clear button while the query is non-empty, no-results status, and `/` / `Esc` shortcuts |
 
 
 ## Source passages and snapshot hashes
