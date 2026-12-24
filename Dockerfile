@@ -1,7 +1,7 @@
 FROM rust:1-slim-bookworm AS build
 WORKDIR /app
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY assets ./assets
 COPY data/quotes.json ./data/quotes.json

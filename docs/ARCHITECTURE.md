@@ -11,13 +11,20 @@ agent / browser
       |
       v
 axum router (src/main.rs)  -- security headers on every response
-  |-- UI pages      /  /dashboard  /receipts(HTML)  /perks  /docs
-  |-- partials      /partials/preview  (dashboard fragment swap)
+  |-- UI pages      /  /console  /dashboard(auth)  /login  /signup
+  |                 /fixing  /receipts(HTML)  /docs
+  |-- account POSTs /logout  /dashboard/api-keys[/revoke]
+  |                 /dashboard/watchlist[/remove]  (session + CSRF)
+  |-- partials      /partials/preview  (console fragment swap)
   |-- free API      /health  /api/preview  /api/replay  /api/receipts
-  |                 /api/catalog  /status  /api/accuracy  /openapi.json
+  |                 /api/catalog  /api/live/feed  /api/fixing[/history]
+  |                 /status  /api/accuracy  /openapi.json
   |-- paid API      /api/quote  (x402 v2 exact, 0.02 USDC, eip155:143)
   |-- admin         POST /admin/refresh-snapshot (token, fail-soft)
   |
+  +-- accounts.rs   Argon2id accounts, SHA-256 session/API-key hashes,
+  |                 CSRF tokens, rate limiter, watchlist, usage counters,
+  |                 quote history, atomic account store (0600)
   +-- catalog.rs    static GPU catalog (39 unique GPUs, 50 variants;
   |                 memoryGb, optional runpod_id / vast_name, fuzzy
   |                 normalize_key lookup, per-GPU default variant)
@@ -25,16 +32,21 @@ axum router (src/main.rs)  -- security headers on every response
   |                 SHA-256, live RunPod GraphQL + live Vast.ai bundles
   |                 parsers (pure, fixture-tested) + curated/gateway
   |                 fallback, deterministic replay example
+  +-- live.rs       cached comparisons (60s TTL, bounded concurrency),
+  |                 live feed aggregation, real-only public activity ring
+  +-- fixing.rs     hash-chained fixing snapshots (SHA-256 chain,
+  |                 atomic file, dedupe by interval, 500-entry cap)
   +-- gateway.rs    research-gateway snapshot refresh (Lambda H100 SXM /
   |                 Vast.ai typical evidence rows, 6h loop, atomic file)
   +-- x402.rs       payment challenge, facilitator verify/settle
   +-- receipts.rs   file-backed receipt store (atomic writes, attempts
   |                 recorded before settle for reconciliation)
-  +-- perks.rs      env-presence perk/RPC status labels
+  +-- perks.rs      env-presence provider/RPC status labels
   +-- inference.rs  two independent env-gated extraction passes +
   |                 deterministic-baseline accuracy report
   +-- analytics.rs  env-gated PostHog capture (no key = no-op)
-  +-- ui.rs         server-rendered premium-black UI, escaping, assets
+  +-- ui.rs         server-rendered premium-black UI, live board JS,
+  |                 escaping, embedded assets, Three.js hero
 ```
 
 ## Data flow for a paid quote
@@ -107,11 +119,66 @@ identity, memory, and provider mapping IDs.
   the landing verdict/table and `GET /api/replay`. Labelled example, not live;
   deterministic numbers/verdict and hash format are unchanged.
 
+## Accounts, sessions, and API keys
+
+- `accounts.rs` owns the JSON account store (`ACCOUNT_STORE_FILE`, default
+  `data/accounts.json`), written atomically via temp file + rename with
+  best-effort `0600` permissions. An existing unreadable/malformed file fails
+  startup (preserved, never overwritten with empty state); mutations roll back
+  in memory when persistence fails. It holds users (Argon2id password hashes),
+  sessions (SHA-256 token hashes, CSRF token, 7-day expiry), API keys
+  (SHA-256 hashes, display prefix/name, last-used, revoked timestamp), usage
+  counters, per-user quote history, watchlist, and receipt-owner links.
+- Session cookie `rackcite_session` is `HttpOnly`, `SameSite=Lax`, `Path=/`,
+  7-day `Max-Age`, and `Secure` only when `X-Forwarded-Proto: https`.
+  Logout deletes the server-side session. Expired sessions are rejected and
+  pruned during lookups.
+- Every POST form requires `_csrf`: session-bound token when authenticated,
+  double-submit `rackcite_csrf` cookie + hidden field when anonymous, compared
+  in constant time. Login failures are rate limited in-memory per email+IP
+  (10 / 15 min); signup attempts per IP (20 / hour). `X-Forwarded-For` is
+  trusted only when the socket peer is a private/loopback proxy (e.g. Traefik),
+  otherwise the socket peer IP is used. Counters reset on restart and are not
+  shared across replicas.
+- `X-API-Key` / `Authorization: Bearer rc_live_...` on `/api/preview` and
+  `/api/quote` identifies the account for usage, history, and receipt links;
+  invalid/revoked presented keys return `401`. Keys never bypass x402.
+- Unpaid `/api/quote` records a `quote-challenge` usage row and public activity
+  event; settled payments record `quote-paid` and link the receipt to the
+  session/API-key owner. No PII is stored in the public activity ring.
+
+## Live feed and fixing chain
+
+- `live.rs` wraps `compare_quotes` with a bounded 60-second cache (expired
+  entries evicted, oldest evicted at capacity) and a concurrency semaphore so
+  the landing page, console, dashboard, `/api/live/feed`, MCP, and the fixing
+  loop share results without hammering RunPod/Vast.ai. Fixing store read
+  failures surface as `fixingAvailable: false` / `fixingError` and an error
+  state on `/fixing`, distinct from an empty history. The public
+  activity ring keeps the latest 200 events (kind/gpu/variant/time only) and is
+  merged with persisted settled receipts and recorded fixings when serving the
+  feed; empty means genuinely no events.
+- `fixing.rs` records a snapshot on startup and every `FIXING_INTERVAL_SECS`
+  (default 3600, min clamp 60) for top variants that have a real comparable
+  quote; an empty startup snapshot is skipped without preventing history from
+  starting later. Entries are hash-chained (`sha256(prevHash + canonicalRows +
+  recordedAt)`), capped at 500, persisted atomically to `FIXING_FILE`, and
+  verified on every read. History starts at the first recorded snapshot.
+- The browser polls `/api/live/feed` every 15 seconds while visible and on
+  screen (IntersectionObserver), instead of SSE, so proxies such as Traefik
+  never hold idle streams. Ticker motion pauses on hover/focus, offscreen or
+  hidden tabs, and under `prefers-reduced-motion`; the Three.js hero listens
+  for `rackcite:feed-tick` and pulses briefly unless reduced motion is set.
+
 ## State and deployment
 
 - Receipts: `RECEIPTS_FILE` JSON array, single-writer by design.
+- Accounts: `ACCOUNT_STORE_FILE` JSON, atomic writes, `0600` best-effort.
+- Fixings: `FIXING_FILE` JSON array, atomic writes, 500-entry sliding window.
 - Snapshot: `SNAPSHOT_FILE` JSON (`updatedAt`, `rows`, `attempts`).
-- Docker image: multi-stage Rust build, non-root runtime, port `4020`.
-  Mount a writable volume at `/app/data` to persist receipts/snapshot.
+- Docker image: multi-stage Rust build with `Cargo.lock` copied for
+  reproducible dependency resolution, non-root runtime, port `4020`, no
+  `clients/` needed in the image. Mount a writable volume at `/app/data` to
+  persist receipts, accounts, and fixings.
 - Configuration is environment-only; see the README table. Secrets are
   never logged or returned by `/status`.

@@ -181,13 +181,30 @@ const HERO_JS: &str = r##"
         camera.updateProjectionMatrix();
       } catch (_) {}
     };
-    let curX = 0, curY = 0, tgtX = 0, tgtY = 0;
+    let curX = 0, curY = 0, tgtX = 0, tgtY = 0, pulseUntil = 0;
+    try {
+      window.addEventListener('rackcite:feed-tick', () => {
+        if (reducedMotion) return;
+        pulseUntil = performance.now() + 900;
+        try {
+          stage.classList.remove('tick-flash');
+          void stage.offsetWidth;
+          stage.classList.add('tick-flash');
+          window.setTimeout(() => stage.classList.remove('tick-flash'), 700);
+        } catch (_) {}
+      });
+    } catch (_) {}
     const draw = (t, dt) => {
       if (!reducedMotion && onFinePointer) {
         const k = Math.min(1, dt * 4.5);
         curX += (tgtX - curX) * k; curY += (tgtY - curY) * k;
         tiltGroup.rotation.set(curY * 0.18, curX * 0.24, 0);
       }
+      const pulse = reducedMotion ? 0 : Math.max(0, (pulseUntil - performance.now()) / 900);
+      limeGlow.intensity = 14 + pulse * 26;
+      violetGlow.intensity = 16 + pulse * 10;
+      ringA.scale.setScalar(1 + pulse * 0.06);
+      ringB.scale.setScalar(1 + pulse * 0.06);
       rig.position.y = Math.sin(t * 0.85) * 0.11;
       rig.rotation.y = -0.55 + Math.sin(t * 0.32) * 0.3;
       ringGroup.rotation.y = -t * 0.16;
@@ -404,9 +421,24 @@ fn code_block(label: &str, command: &str) -> String {
     )
 }
 
-fn layout(title: &str, active: &str, description: &str, body_class: &str, content: &str) -> String {
+#[derive(Clone, Debug)]
+pub(crate) struct PageViewer {
+    pub email: String,
+    pub csrf_token: String,
+}
+
+fn layout_with_viewer(
+    title: &str,
+    active: &str,
+    description: &str,
+    body_class: &str,
+    content: &str,
+    viewer: Option<&PageViewer>,
+) -> String {
     let nav = [
+        ("/console", "Console"),
         ("/dashboard", "Dashboard"),
+        ("/fixing", "Fixing"),
         ("/receipts", "Receipts"),
         ("/docs", "Docs"),
     ]
@@ -426,6 +458,23 @@ fn layout(title: &str, active: &str, description: &str, body_class: &str, conten
     })
     .collect::<String>();
 
+    let (auth_html, nav_cta) = match viewer {
+        Some(v) => (
+            format!(
+                "<a href=\"/dashboard\" class=\"nav-email\" title=\"{full}\">{email}</a><form method=\"post\" action=\"/logout\" class=\"nav-logout-form\"><input type=\"hidden\" name=\"_csrf\" value=\"{csrf}\"><button type=\"submit\" class=\"nav-logout-btn\">Logout</button></form>",
+                full = esc(&v.email),
+                email = esc(&v.email),
+                csrf = esc(&v.csrf_token),
+            ),
+            String::new(),
+        ),
+        None => (
+            "<a href=\"/login\">Login</a>".to_string(),
+            "<a class=\"btn btn-primary nav-cta\" href=\"/signup\">Sign up</a>".to_string(),
+        ),
+    };
+
+    let nav_full = format!("{nav}{auth_html}");
     format!(
         r##"<!doctype html>
 <html lang="en">
@@ -452,7 +501,7 @@ fn layout(title: &str, active: &str, description: &str, body_class: &str, conten
       <span class="brand-name">RackCite</span>
     </a>
     <nav class="nav-links" aria-label="Primary">{nav}</nav>
-    <a class="btn btn-primary nav-cta" href="/api/replay">Free replay</a>
+    {nav_cta}
   </div>
 </header>
 <main id="main" class="container main-stack">
@@ -465,6 +514,8 @@ fn layout(title: &str, active: &str, description: &str, body_class: &str, conten
       <div><strong>RackCite</strong><p class="muted">Sourced comparable GPU quotes across the full catalog. Every price cited, paid per query via x402 on Monad.</p></div>
     </div>
     <div class="footer-links">
+      <a href="/fixing">Fixing history</a>
+      <a href="/api/live/feed">Live feed JSON</a>
       <a href="/status">Status JSON</a>
       <a href="/openapi.json">OpenAPI</a>
       <a href="/api/receipts">Receipts JSON</a>
@@ -480,7 +531,9 @@ fn layout(title: &str, active: &str, description: &str, body_class: &str, conten
         body_class = esc(body_class),
         css = CSS,
         js = JS,
-        content = content
+        content = content,
+        nav = nav_full,
+        nav_cta = nav_cta,
     )
 }
 
@@ -488,6 +541,8 @@ pub(crate) fn landing_page(
     replay: &Value,
     snapshot_rows: &[QuoteRow],
     price_atomic: &str,
+    viewer: Option<&PageViewer>,
+    live_feed: &Value,
 ) -> String {
     let gpu = str_at(replay, "gpu");
     let variant = str_at(replay, "variant");
@@ -537,7 +592,7 @@ pub(crate) fn landing_page(
   </div>
   <p class="verdict-verbatim">{verbatim}</p>
   <div class="verdict-actions">
-    <a class="btn btn-primary" href="/dashboard">Open preview console</a>
+    <a class="btn btn-primary" href="/console">Open preview console</a>
     <a class="btn btn-secondary" href="/api/replay">Inspect replay JSON</a>
     <a class="text-link" href="{quote_href}">Paid quote challenge (unpaid GET → 402)</a>
   </div>
@@ -702,23 +757,24 @@ pub(crate) fn landing_page(
         .into_iter()
         .map(|g| {
             format!(
-                "<a class=\"badge mono\" href=\"/dashboard?gpu={gpu}\">{label}</a>",
+                "<a class=\"badge mono\" href=\"/console?gpu={gpu}\">{label}</a>",
                 gpu = esc(g),
                 label = esc(g)
             )
         })
         .collect();
 
+    let live_board = live_board_section(live_feed);
     let content = format!(
         r##"
 <section class="hero">
   <div class="hero-copy">
     <div class="eyebrow-row"><span class="eyebrow">GPU rental intelligence for agents</span><span class="monad-badge mono">Monad · eip155:143</span></div>
     <h1>Know the cheapest <span class="lime-text">comparable</span> GPU quote before you rent.</h1>
-    <p class="hero-wedge">Before an agent rents an H100, H200, B200, A100, RTX 4090, or any of the {gpu_count} GPU models ({variant_count} variants) in the RackCite catalog, it tells you which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad. Explore the <a class="text-link" href="/api/catalog">full catalog JSON</a> or the <a class="text-link" href="/dashboard">preview console</a>.</p>
+    <p class="hero-wedge">Before an agent rents an H100, H200, B200, A100, RTX 4090, or any of the {gpu_count} GPU models ({variant_count} variants) in the RackCite catalog, it tells you which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad. Explore the <a class="text-link" href="/api/catalog">full catalog JSON</a>, the public <a class="text-link" href="/console">preview console</a>, or your <a class="text-link" href="/dashboard">account dashboard</a>.</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="/dashboard">Preview console</a>
-      <a class="btn btn-secondary" href="/api/replay">Free replay JSON</a>
+      <a class="btn btn-primary" href="/console">Open preview console</a>
+      <a class="btn btn-secondary" href="/dashboard">My dashboard</a>
       <a class="btn btn-ghost" href="{quote_href_esc}">Paid quote (0.02 USDC)</a>
     </div>
     <p class="hero-microcopy">No wallet connection on this site. Paid access runs over HTTP <code>402</code> with x402 v2 <code>exact</code>; unpaid calls receive payment requirements only.</p>
@@ -734,6 +790,8 @@ pub(crate) fn landing_page(
 <script type="module">{hero_js}</script>
 
 {verdict_body}
+
+{live_board}
 
 <section class="section-block" aria-labelledby="compare-title">
   <div class="section-heading"><div><span class="eyebrow">Comparable set</span><h2 id="compare-title">Same variant, same billing mode, ranked</h2></div><p class="section-note">{gpu} · {variant} · {billing} · {hours}h</p></div>
@@ -752,7 +810,7 @@ pub(crate) fn landing_page(
   <ol class="steps-grid">
     <li class="panel step-card"><span class="step-num mono">01 · ASK</span><h3>Ask for a GPU</h3><p><code>GET /api/preview?gpu=H100&amp;variant=SXM&amp;hours=168</code></p><p class="muted">Free real cheapest verdict, limited fields.</p></li>
     <li class="panel step-card"><span class="step-num mono">02 · COMPARE</span><h3>Compare comparable-only</h3><p><code>same variant · same billing · sourced</code></p><p class="muted">Cheaper non-comparable rows are rejected with reasons, never ranked.</p></li>
-    <li class="panel step-card"><span class="step-num mono">03 · PAY</span><h3>Pay the 402</h3><p><code>GET /api/quote → 402 → 0.02 USDC</code></p><p class="muted">x402 v2 exact on Monad. No account, no API key.</p></li>
+    <li class="panel step-card"><span class="step-num mono">03 · PAY</span><h3>Pay the 402</h3><p><code>GET /api/quote → 402 → 0.02 USDC</code></p><p class="muted">x402 v2 exact on Monad. No account required to pay; optional API keys link usage.</p></li>
     <li class="panel step-card"><span class="step-num mono">04 · VERIFY</span><h3>Verify the receipt</h3><p><code>receipt.txHash → Monad RPC</code></p><p class="muted">Source passage + SHA-256 snapshot hash recompute from the row.</p></li>
   </ol>
 </section>
@@ -777,7 +835,7 @@ pub(crate) fn landing_page(
   <ol class="steps-grid">
     <li class="panel step-card"><span class="step-num mono">FREE</span><h3>Preview verdict</h3><p class="price-cell mono">$0</p><p class="muted">Real cheapest comparable provider, $/h, total, savings. Ranking and sources locked.</p></li>
     <li class="panel step-card"><span class="step-num mono">PAID</span><h3>Full cited ranking</h3><p class="price-cell mono">0.02 USDC</p><p class="muted">Every comparable + rejected row, sourceUrl, sourcePassage, snapshotHash, receipt.</p></li>
-    <li class="panel step-card"><span class="step-num mono">LATER</span><h3>History + alerts</h3><p class="price-cell mono">not live</p><p class="muted">Dated fixings and price-drop alerts are planned, not sold today.</p></li>
+    <li class="panel step-card"><span class="step-num mono">FIXINGS</span><h3>Fixing history</h3><p class="price-cell mono">live</p><p class="muted">Hash-chained dated fixings on <a href="/fixing">/fixing</a>. History begins at first recorded snapshot; alerts are not live.</p></li>
   </ol>
   <p class="muted"><strong>Why Monad:</strong> sub-second finality makes per-call x402 settlement feel like an ordinary API round trip, and agents pay in the same USDC used across Monad DeFi — no account or API key on either side.</p>
 </section>
@@ -825,7 +883,7 @@ pub(crate) fn landing_page(
     {curl_replay}
     {curl_challenge}
     <div class="cta-row">
-      <a class="btn btn-secondary" href="/dashboard">Preview console</a>
+      <a class="btn btn-secondary" href="/console">Preview console</a>
       <a class="btn btn-ghost" href="/docs">Read the docs</a>
     </div>
   </div>
@@ -868,14 +926,16 @@ pub(crate) fn landing_page(
         ),
         price_atomic = esc(price_atomic),
         mobile_verdict = mobile_verdict,
+        live_board = live_board,
     );
 
-    layout(
+    layout_with_viewer(
         "RackCite — Cheapest comparable GPU quotes, cited",
         "",
         "Before an agent rents a GPU, RackCite compares only matching GPU variant and billing quotes — every row sourced, timestamped, and settled via x402 on Monad.",
         "landing-page",
         &content,
+        viewer,
     )
 }
 
@@ -928,11 +988,13 @@ pub(crate) fn render_preview_error(message: &str) -> (StatusCode, String) {
     )
 }
 
-/// Pure full-page dashboard renderer around an already-rendered preview fragment.
-pub(crate) fn dashboard_page(
+/// Pure full-page public console renderer around an already-rendered preview fragment.
+pub(crate) fn console_page(
     raw_query: Option<&str>,
     status: &Value,
     fragment: (StatusCode, String),
+    viewer: Option<&PageViewer>,
+    live_feed: &Value,
 ) -> (StatusCode, String) {
     let (code, fragment_html) = fragment;
     let gpu_raw = raw_form_value(raw_query, "gpu", "H100");
@@ -983,8 +1045,8 @@ pub(crate) fn dashboard_page(
 
     let (gpu_count, variant_count) = catalog::catalog_count();
     let form = format!(
-        r##"<form class="panel console-form" method="get" action="/dashboard" data-preview-form novalidate>
-  <div class="form-head"><div><span class="eyebrow">Limited preview console</span><h2>Shape your quote request</h2></div><span class="badge mono">GET /dashboard</span></div>
+        r##"<form class="panel console-form" method="get" action="/console" data-preview-form novalidate>
+  <div class="form-head"><div><span class="eyebrow">Public preview console · no login needed</span><h2>Shape your quote request</h2></div><span class="badge mono">GET /console</span></div>
   <div class="form-grid">
     <label class="field"><span>GPU model</span><select name="gpu" data-gpu-select>{gpu_options}</select><small>{gpu_count} catalog GPU models; changing GPU loads its default variant and keeps hours and billing</small></label>
     <label class="field"><span>Variant</span><select name="variant">{variant_options}</select><small>Variants for {selected_gpu} (of {variant_count} catalog variants); only matching variants rank together</small></label>
@@ -1008,14 +1070,16 @@ pub(crate) fn dashboard_page(
         hours_error_text = hours_error_text,
     );
 
+    let live_board = live_board_section(live_feed);
     let content = format!(
         r##"<section class="page-head">
-  <span class="eyebrow">Dashboard</span>
+  <span class="eyebrow">Public console · free · no login needed</span>
   <h1>Real cheapest verdict. Other prices and sources locked.</h1>
-  <p class="lead">The free preview runs the same comparison engine as paid <code>/api/quote</code> and shows the real cheapest comparable quote for your exact GPU, variant, hours, and billing — hourly rate, total, and savings. Full ranking, other provider prices, source URLs, passages, and hashes stay locked until x402 settlement.</p>
+  <p class="lead">This public preview console works without an account and runs the same comparison engine as paid <code>/api/quote</code>, showing the real cheapest comparable quote for your exact GPU, variant, hours, and billing — hourly rate, total, and savings. Full ranking, other provider prices, source URLs, passages, and hashes stay locked until x402 settlement. Want API keys, a watchlist and quote history? <a class="text-link" href="/dashboard">Open your dashboard</a>.</p>
 </section>
 {form}
 <div id="preview-result" class="preview-result" aria-live="polite">{fragment_html}</div>
+{live_board}
 <section class="section-block" aria-labelledby="dash-status-title">
   <div class="section-heading"><div><span class="eyebrow">Runtime configuration</span><h2 id="dash-status-title">Provider status</h2></div><a class="text-link" href="/status">Status JSON</a></div>
   <div class="status-chip-grid">{chips}</div>
@@ -1023,17 +1087,19 @@ pub(crate) fn dashboard_page(
 </section>"##,
         form = form,
         fragment_html = fragment_html,
+        live_board = live_board,
         chips = render_status_summary(status),
     );
 
     (
         code,
-        layout(
-            "Dashboard — RackCite preview console",
-            "/dashboard",
-            "Run a free limited GPU quote preview showing the real cheapest comparable verdict across the catalog, and open an unpaid x402 402 challenge.",
-            "dashboard-page",
+        layout_with_viewer(
+            "Console — RackCite public preview console",
+            "/console",
+            "Public free GPU quote preview console (no login needed) showing the real cheapest comparable verdict and an unpaid x402 402 challenge link.",
+            "console-page",
             &content,
+            viewer,
         ),
     )
 }
@@ -1200,7 +1266,7 @@ pub(crate) fn render_preview_result(
     )
 }
 
-pub(crate) fn receipts_page(receipts: &[Receipt], _price_atomic: &str) -> String {
+pub(crate) fn receipts_page(receipts: &[Receipt], _price_atomic: &str, viewer: Option<&PageViewer>) -> String {
     let settled_count = receipts.iter().filter(|r| r.status == "settled").count();
     let attempt_count = receipts.len() - settled_count;
 
@@ -1292,26 +1358,28 @@ pub(crate) fn receipts_page(receipts: &[Receipt], _price_atomic: &str) -> String
         explorer = TESTNET_EXPLORER_URL,
     );
 
-    layout(
+    layout_with_viewer(
         "Receipts — RackCite settlement ledger",
         "/receipts",
         "Mainnet x402 settlement receipts and attempts, plus a clearly labelled Monad testnet-only proof.",
         "receipts-page",
         &content,
+        viewer,
     )
 }
 
-pub(crate) fn receipts_error_page() -> String {
-    layout(
+pub(crate) fn receipts_error_page(viewer: Option<&PageViewer>) -> String {
+    layout_with_viewer(
         "Receipts unavailable — RackCite",
         "/receipts",
         "The receipts store could not be read.",
         "receipts-page",
         "<section class=\"panel error-panel\" role=\"alert\"><div class=\"error-icon mono\">500</div><div><span class=\"eyebrow\">receipts_unavailable</span><h1>Receipts store unavailable</h1><p class=\"muted\">RackCite could not read the receipts store. No receipt or payment status is inferred from this error. JSON clients also receive HTTP 500 <code>receipts_unavailable</code> from <a href=\"/api/receipts\">/api/receipts</a>.</p></div></section>",
+        viewer,
     )
 }
 
-pub(crate) fn perks_page(status: &Value, accuracy: &Value) -> String {
+pub(crate) fn perks_page(status: &Value, accuracy: &Value, viewer: Option<&PageViewer>) -> String {
     let specs = [
         ("Fortytwo", "fortytwo", "FORTYTWO_API_KEY", "Pass 1 — structured pricing extractor. Extracts provider, GPU, variant, hourly price, unit, billing, and a verbatim sourceSpan. Independent of Z.ai; never a fallback for Z.ai."),
         ("Z.ai", "zai", "ZAI_API_KEY", "Pass 2 — verbatim exception and caveat transcriber. Receives only the original source text, never pass-1 output. Independent of Fortytwo."),
@@ -1472,20 +1540,33 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value) -> String {
         z_status = esc(str_at(zai_model, "status")),
     );
 
-    layout(
-        "Perks & integrations — RackCite",
-        "/perks",
+    layout_with_viewer(
+        "Integrations status — RackCite",
+        "",
         "Honest environment-presence status for RPC, inference, analytics, and research-gateway integrations.",
         "perks-page",
         &content,
+        viewer,
     )
 }
 
-pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
+pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&PageViewer>) -> String {
     let endpoints = [
-        ("GET", "/", "Free", "text/html", "Premium landing page with replay verdict, comparable/rejected tables, gateway evidence, and 402 explainer."),
-        ("GET", "/dashboard", "Free", "text/html", "Limited preview console form (fixed on-demand billing, inline hours validation, GPU change preserving hours) and server-rendered real cheapest verdict with locked ranking/sources and paid panel (HTTP 400 with rendered error panel on invalid parameters)."),
-        ("GET", "/partials/preview", "Free", "text/html fragment", "Limited preview verdict fragment for progressive enhancement: real cheapest comparable verdict, locked items list, and paid panel; HTTP 200 on valid params, HTTP 400 with error fragment on invalid params."),
+        ("GET", "/", "Free", "text/html", "Landing page with replay verdict, live market board ticker/activity, comparable/rejected tables, gateway evidence, and 402 explainer."),
+        ("GET", "/console", "Free · no login needed", "text/html", "Public limited preview console (fixed on-demand billing, inline hours validation, GPU change preserving hours, live board) rendering the real cheapest verdict with locked ranking/sources and paid panel (HTTP 400 with rendered error panel on invalid parameters)."),
+        ("GET", "/partials/preview", "Free", "text/html fragment", "Limited preview verdict fragment for progressive enhancement of the public console: real cheapest comparable verdict, locked items list, and paid panel; HTTP 200 on valid params, HTTP 400 with error fragment on invalid params."),
+        ("GET / POST", "/login", "Free (CSRF on POST)", "text/html", "Account login form (POST sets rackcite_session HttpOnly cookie, 303 to next or /dashboard). Invalid credentials and unknown email return the same generic message and 401; rate limit 429 after 10 failed tries per email+IP in 15 min (in-memory)."),
+        ("GET / POST", "/signup", "Free (CSRF on POST)", "text/html", "Account signup (email + password >= 10 chars, Argon2 hash). Creates a session and 303 redirects to /dashboard."),
+        ("POST", "/logout", "CSRF required", "303 redirect", "Deletes server-side session and clears rackcite_session cookie, 303 to /. GET /logout only redirects safely without mutating state."),
+        ("GET", "/dashboard", "Session required", "text/html", "Authenticated account dashboard (unauthenticated -> 303 /login?next=/dashboard): usage counters, API key create (full key shown once) and revoke, watchlist add/remove with real current cheapest comparison, quote history, and account receipts, plus live market board."),
+        ("POST", "/dashboard/api-keys", "Session + CSRF", "text/html", "Create named API key (rc_live_...); returns dashboard page showing full plaintext key once. Only SHA-256 hash persisted."),
+        ("POST", "/dashboard/api-keys/revoke", "Session + CSRF + confirm", "text/html", "Revoke own API key (requires confirm=yes); revoked keys rejected with 401 on API endpoints."),
+        ("POST", "/dashboard/watchlist", "Session + CSRF", "text/html", "Add watchlist item (catalog gpu + matching variant, target_price > 0 USD/hour)."),
+        ("POST", "/dashboard/watchlist/remove", "Session + CSRF", "text/html", "Remove own watchlist item by item_id."),
+        ("GET", "/fixing", "Free", "text/html", "Hash-chained periodic fixing page: dated rows, truncated hash/prevHash, H100 SXM sparkline, honest history-begins note."),
+        ("GET", "/api/fixing", "Free", "application/json", "Latest fixing snapshot plus chainValid, intervalSecs, and history count."),
+        ("GET", "/api/fixing/history", "Free", "application/json", "Dated fixing history ({fixings, count, chainValid, historyBeginsAt}), ?limit= 1..=500 (default 50)."),
+        ("GET", "/api/live/feed", "Free", "application/json", "Live market board feed: generatedAt, real cheapest ticker rows (with deltaVsPrevFixingPct vs latest fixing), counters, real-only activity, and fixing summary."),
         ("GET", "/receipts", "Free", "text/html or application/json", "Content-negotiated receipts page or unchanged {receipts:[...]} JSON; ?format=html / ?format=json override Accept."),
         ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),        ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
         ("GET", "/openapi.json", "Free", "application/json", "OpenAPI 3.1 machine-readable specification."),
@@ -1497,6 +1578,8 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
         ("GET", "/api/accuracy", "Free", "application/json", "Live accuracy_report(): deterministic baseline metrics and model status with modelAccuracy null until measured."),
         ("GET", "/health", "Free", "application/json", "Liveness check {\"ok\":true,\"service\":\"rackcite\"}."),
         ("POST", "/admin/refresh-snapshot", "Admin token", "application/json", "Manual fail-soft refresh of Lambda SXM and Vast.ai typical rows; x-admin-token or Authorization: Bearer."),
+        ("GET", "/mcp", "Free", "application/json", "MCP endpoint description (GET with Accept: text/event-stream returns 405)."),
+        ("POST", "/mcp", "Free", "application/json", "MCP JSON-RPC 2.0 initialize, tools/list, tools/call including gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live."),
         ("GET", "/assets/logo-mark.png", "Free", "image/png", "Embedded nav mark asset with public cache headers."),
         ("GET", "/assets/logo-owner.png", "Free", "image/png", "Embedded full logo asset with public cache headers."),
         ("GET", "/assets/banner.jpg", "Free", "image/jpeg", "Embedded banner image used in the landing card and og:image."),
@@ -1517,10 +1600,13 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
         .collect();
 
     let error_rows = [
-        ("400", "invalid_parameters", "Query validation failed on /api/preview, /api/quote, /dashboard, or /partials/preview (gpu not in catalog, variant not allowed for that gpu, bad hours/billing, or duplicate parameter). Message lists allowed GPUs or allowed variants for the chosen GPU. Quote rejects before 402 payment."),
+        ("400", "invalid_parameters", "Query validation failed on /api/preview, /api/quote, /console, or /partials/preview (gpu not in catalog, variant not allowed for that gpu, bad hours/billing, or duplicate parameter). Message lists allowed GPUs or allowed variants for the chosen GPU. Quote rejects before 402 payment."),
         ("400", "invalid_payment_signature", "/api/quote PAYMENT-SIGNATURE header was missing/oversized for decoding, not valid base64, not JSON, or not an object."),
         ("402", "Payment required (body field error)", "Unpaid or denied /api/quote. Carries base64 PAYMENT-REQUIRED header and matching JSON body (x402Version 2, scheme exact, network eip155:143, amount 20000). Facilitator verify/settle failure also fails closed with 402 and no quote data."),
-        ("401", "unauthorized", "POST /admin/refresh-snapshot called with missing or wrong x-admin-token / Bearer token."),
+        ("401", "unauthorized", "POST /admin/refresh-snapshot with wrong token, or invalid login credentials (HTML form with a generic message)."),
+        ("401", "invalid_api_key", "Invalid or revoked API key presented via X-API-Key or Authorization: Bearer rc_... on /api/preview, /api/quote, or /partials/preview. JSON body {error:\"invalid_api_key\", message:\"Invalid or revoked API key\"}."),
+        ("403", "csrf_rejected", "POST form missing or invalid CSRF token (_csrf field plus rackcite_csrf cookie for anonymous forms, or session-bound token when logged in)."),
+        ("429", "rate_limited", "Login or signup rate limit exceeded (in-memory per-instance counter, resets on restart)."),
         ("503", "admin_not_configured", "POST /admin/refresh-snapshot called when SNAPSHOT_ADMIN_TOKEN is not configured on the server."),
         ("404", "not_found", "Unknown route; JSON body {error:\"not_found\", message:\"Route not found\"}."),
         ("500", "receipts_unavailable", "Receipt store could not be read on /receipts or /api/receipts (JSON returns this code; HTML Accept renders a 500 error page)."),
@@ -1571,10 +1657,14 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
     <a href="#overview" data-search="overview introduction guide agent">Overview</a>
     <a href="#curl" data-search="quick start curl terminal replay preview">Quick Start (curl)</a>
     <a href="#x402-flow" data-search="x402 payment 402 usdc monad sign settle facilitator">x402 Payment Flow</a>
+    <a href="#accounts-auth" data-search="login signup logout session csrf rate limit api key dashboard">Accounts, Login &amp; API Keys</a>
     <p class="docs-nav-group">API Reference</p>
     <a href="#endpoints" data-search="endpoint reference routes api quote preview replay receipts status health openapi">Endpoint Reference</a>
     <a href="#parameters" data-search="parameters validation gpu hours variant billing">Parameters &amp; Validation</a>
     <a href="#errors" data-search="error codes 400 402 401 404 500 invalid">Error Codes</a>
+    <p class="docs-nav-group">Market &amp; SDK</p>
+    <a href="#live-fixing" data-search="live feed ticker polling fixing hash chain history sparkline">Live Feed &amp; Fixings</a>
+    <a href="#sdks-mcp" data-search="typescript python sdk client mcp tools library">SDKs &amp; MCP Tools</a>
     <p class="docs-nav-group">Methodology</p>
     <a href="#comparability" data-search="comparable ranking rejected variant billing passage hash sha256">Comparable-Only Ranking</a>
     <a href="#freshness" data-search="freshness snapshot provenance checkedat gateway refresh">Freshness &amp; Provenance</a>
@@ -1596,7 +1686,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
   <span class="eyebrow">Documentation</span>
   <h1>RackCite API &amp; agent guide</h1>
   <p class="lead">Sourced comparable GPU rental quotes across {gpu_count} catalog GPU models ({variant_count} variants) paid per request via x402 on Monad mainnet. Machine-readable OpenAPI 3.1: <a class="text-link" href="/openapi.json">/openapi.json</a>; GPU catalog JSON: <a class="text-link" href="/api/catalog">/api/catalog</a>.</p>
-  <div class="cta-row"><a class="btn btn-primary" href="/api/replay">Free /api/replay</a><a class="btn btn-secondary" href="/dashboard">Dashboard</a></div>
+  <div class="cta-row"><a class="btn btn-primary" href="/console">Public console (no login)</a><a class="btn btn-secondary" href="/dashboard">Account dashboard</a><a class="btn btn-ghost" href="/fixing">Fixing history</a></div>
 </section>
 
 <section class="section-block" id="x402-flow" aria-labelledby="flow-title">
@@ -1609,6 +1699,21 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
       <li><strong>Verify and settle:</strong> RackCite posts <code>x402Version: 2</code>, <code>paymentPayload</code>, and <code>paymentRequirements</code> to the facilitator <code>/verify</code> and <code>/settle</code> endpoints. It fails closed: any verify/settle failure or non-success returns another <code>402</code> and never returns paid quotes.</li>
       <li><strong>Settled response:</strong> returns the comparison JSON plus a <code>receipt</code> object, and the base64 <code>PAYMENT-RESPONSE</code> header carries the facilitator settle result. Before settling, a <code>settlement_attempted</code> record is persisted so ambiguous timeouts can be reconciled.</li>
     </ol>
+  </div>
+</section>
+
+<section class="section-block" id="accounts-auth" aria-labelledby="accounts-auth-title">
+  <div class="section-heading"><div><span class="eyebrow">Accounts &amp; API keys</span><h2 id="accounts-auth-title">Sessions, CSRF, API keys &amp; rate limits</h2></div></div>
+  <div class="prose-panel panel">
+    <ul>
+      <li><strong>Account dashboard vs public console:</strong> <code>/console</code> is the free public preview console and needs no login. <code>/dashboard</code> is private to your account: unauthenticated requests receive <code>303 Location: /login?next=/dashboard</code>. Navigation shows <code>Login</code> / <code>Sign up</code> or your account email plus a CSRF-protected <code>Logout</code> form.</li>
+      <li><strong>Passwords &amp; sessions:</strong> signup validates email shape and password length &gt;= 10 characters. Passwords are hashed with Argon2id. Sessions last 7 days; cookie <code>rackcite_session</code> carries a random 32-byte token with <code>HttpOnly</code>, <code>SameSite=Lax</code>, <code>Path=/</code>, and <code>Secure</code> when the request arrives over HTTPS (<code>x-forwarded-proto: https</code>). Only SHA-256 of the session token is stored. Wrong password and unknown email return the identical message <code>Invalid email or password.</code> with HTTP 401, and unknown-email verification still runs a dummy Argon2 check. Logout deletes the server-side session.</li>
+      <li><strong>CSRF:</strong> every POST form includes hidden <code>_csrf</code>. Logged-in tokens are bound to the session row server-side; anonymous login/signup forms use a double-submit cookie <code>rackcite_csrf</code> (HttpOnly, SameSite=Lax) plus the hidden field, compared in constant time. Missing or mismatched tokens return HTTP 403.</li>
+      <li><strong>Rate limits (honest limitation):</strong> login allows 10 failed attempts per email+IP key in 15 minutes before returning HTTP 429 with a generic message; signup is also rate-limited per IP. The client IP is the first valid <code>X-Forwarded-For</code> hop only when the socket peer is a private/loopback proxy (such as Traefik on the same host or Docker network); direct public peers use their socket IP, so clients cannot choose a fresh limiter key. Counters are held <strong>in memory per process</strong> (not shared across instances and reset on restart).</li>
+      <li><strong>API keys:</strong> created from <code>/dashboard</code> with a display name. The full plaintext <code>rc_live_...</code> key is shown <strong>once</strong> in the creation response page and only its SHA-256 hash and prefix are stored. Revoke from the dashboard (requires confirmation checkbox); revoked keys immediately return 401. Never store or log keys in plaintext.</li>
+      <li><strong>API key &amp; session attribution:</strong> send <code>X-API-Key: rc_live_...</code> or <code>Authorization: Bearer rc_live_...</code> on <code>GET /api/preview</code> or <code>GET /api/quote</code>. A presented invalid or revoked key returns HTTP 401 <code>invalid_api_key</code>. A valid key or session cookie attributes preview runs, quote challenges, paid quotes, and (for paid quotes) settlement receipt IDs to your account. <strong>API keys and sessions never bypass x402 payment:</strong> unpaid <code>/api/quote</code> always returns HTTP 402 (0.02 USDC on Monad <code>eip155:143</code>), and requests with no credentials work exactly as before.</li>
+      <li><strong>Account receipts:</strong> global <code>/receipts</code> is unchanged. Your dashboard filters the receipt store to receipt IDs linked to paid quotes made with your session or API key. Until a paid mainnet settlement occurs, it honestly shows no mainnet receipts yet.</li>
+    </ul>
   </div>
 </section>
 
@@ -1674,6 +1779,26 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
   </div>
 </section>
 
+<section class="section-block" id="live-fixing" aria-labelledby="live-fixing-title">
+  <div class="section-heading"><div><span class="eyebrow">Live board &amp; fixings</span><h2 id="live-fixing-title">Live feed, polling &amp; hash-chained fixings</h2></div></div>
+  <div class="prose-panel panel">
+    <p><code>GET /api/live/feed</code> returns <code>{{"generatedAt", "ticker", "counters", "activity", "fixing", "fixingAvailable", "fixingError", "fixingSparkline", "notes"}}</code>. <code>fixingAvailable: false</code> plus <code>fixingError</code> marks a storage read failure distinctly from an empty history (<code>fixingAvailable: true</code>, <code>fixing: null</code>). <code>ticker[]</code> lists real cheapest comparable verdicts (provider, hourly price, 168h total, checkedAt, and <code>deltaVsPrevFixingPct</code> versus the latest recorded fixing — <code>null</code> when no prior fixing row exists) for top catalog variants. <code>counters</code> reports catalog model/variant counts (39 / 50) and aggregates comparable quote counts, distinct providers, and rejected counts across those ticker variants. <code>activity[]</code> contains only real events (preview, quote-challenge, settled receipt, recorded fixing) with kind, gpu, variant and time — no email or IP — and is an empty array when none exist. Prices come from the same comparison engine and are never invented.</p>
+    <p><strong>Why 15s polling instead of SSE:</strong> browsers behind reverse proxies such as Traefik handle short polling requests with fewer idle-connection timeout and sticky-session pitfalls. Clients poll <code>/api/live/feed</code> every 15 seconds only while the tab is visible and the board is on screen (IntersectionObserver). Server-side compare results are cached up to 60s so polling does not hammer RunPod or Vast.ai. CSS ticker motion pauses on hover/focus, offscreen/hidden tabs, and is disabled under <code>prefers-reduced-motion</code>. The landing hero Three.js scene listens for a <code>rackcite:feed-tick</code> event to briefly pulse lights/LED accents unless reduced motion is enabled.</p>
+    <p><strong>Fixings:</strong> on startup (when none exist or the latest is at least one interval old) and every <code>FIXING_INTERVAL_SECS</code> (default 3600, clamped to minimum 60 seconds), the server snapshots real cheapest comparable rows for top variants into <code>FIXING_FILE</code> (default <code>data/fixing.json</code>, i.e. <code>/app/data/fixing.json</code> in Docker). Entries older than 500 are dropped as a sliding window. Each entry is <code>{{"id", "recordedAt", "rows", "prevHash", "hash"}}</code> with <code>hash = sha256_hex(prevHash + canonicalRows + recordedAt)</code>, where <code>prevHash</code> is the previous entry's hash (64 zeros for genesis) and <code>canonicalRows</code> is rows sorted by gpu/variant/provider joined as <code>gpu|variant|provider|priceCents|totalCents|checkedAt</code> separated by <code>;</code>. <strong>History begins at the first recorded fixing date</strong>; no past fixings are backfilled. <code>GET /api/fixing</code> returns the latest entry plus <code>chainValid</code>, and <code>GET /api/fixing/history?limit=</code> (1..=500, default 50) returns dated rows.</p>
+  </div>
+</section>
+
+<section class="section-block" id="sdks-mcp" aria-labelledby="sdks-mcp-title">
+  <div class="section-heading"><div><span class="eyebrow">Client libraries</span><h2 id="sdks-mcp-title">SDKs &amp; MCP tools</h2></div></div>
+  <div class="prose-panel panel">
+    <ul>
+      <li><strong>TypeScript client</strong> (<code>clients/typescript/</code>): typed <code>RackCiteClient</code> with <code>catalog()</code>, <code>preview()</code>, <code>fixing()</code>, <code>fixingHistory()</code>, <code>liveFeed()</code>, and <code>quote()</code>. Unpaid <code>quote()</code> returns a typed 402 challenge object (parsed JSON plus decoded <code>PAYMENT-REQUIRED</code> header). Signing and settling x402 payments is done with an x402 client of your choice — the SDK never pretends to pay.</li>
+      <li><strong>Python client</strong> (<code>clients/python/rackcite_client.py</code>): standard-library-only (<code>urllib.request</code>) <code>RackCiteClient</code> with <code>catalog</code>, <code>preview</code>, <code>fixing</code>, <code>fixing_history</code>, <code>live_feed</code>, and <code>quote</code> (returns parsed 402 challenge including base64-decoded header when unpaid). Optional <code>api_key</code> header support.</li>
+      <li><strong>MCP (<code>POST /mcp</code> JSON-RPC 2.0):</strong> tools <code>gpu_catalog</code>, <code>preview_verdict</code>, <code>replay_example</code>, <code>quote_challenge</code>, plus <code>rackcite_fixing</code> (latest fixing + chain status) and <code>rackcite_live</code> (live market feed). <code>GET /mcp</code> returns endpoint info JSON (or 405 when <code>Accept: text/event-stream</code> is requested).</li>
+    </ul>
+  </div>
+</section>
+
 <section class="section-block" id="receipts-negotiation" aria-labelledby="receipts-doc-title">
   <div class="section-heading"><div><span class="eyebrow">Content negotiation</span><h2 id="receipts-doc-title">Receipts: HTML vs JSON</h2></div></div>
   <div class="prose-panel panel">
@@ -1734,12 +1859,753 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
         explorer = TESTNET_EXPLORER_URL,
     );
 
-    layout(
+    layout_with_viewer(
         "API Documentation — RackCite",
         "/docs",
-        "RackCite x402 v2 payment flow, endpoint reference, validation, snapshot hashes, receipts negotiation, and honest accuracy/perk semantics.",
+        "RackCite x402 v2 payment flow, endpoint reference, validation, snapshot hashes, live feed, fixings, accounts and honest accuracy semantics.",
         "docs-page",
         &content,
+        viewer,
+    )
+}
+
+
+fn delta_chip(pct: Option<f64>) -> String {
+    match pct {
+        Some(d) if d > 0.0 => format!("<span class=\"delta-chip delta-up\" title=\"Change vs latest recorded fixing\">▲ +{d:.2}%</span>"),
+        Some(d) if d < 0.0 => format!("<span class=\"delta-chip delta-down\" title=\"Change vs latest recorded fixing\">▼ {d:.2}%</span>"),
+        Some(d) => format!("<span class=\"delta-chip\" title=\"Change vs latest recorded fixing\">{d:.2}%</span>"),
+        None => "<span class=\"delta-chip delta-none\" title=\"No previous fixing recorded for this variant yet\">vs fixing: —</span>".to_string(),
+    }
+}
+
+fn sparkline_svg(points: &[(String, f64)], label: &str) -> String {
+    let w = 560.0;
+    let h = 140.0;
+    let pad_x = 14.0;
+    let pad_y = 18.0;
+    let mut body = String::new();
+    if points.is_empty() {
+        body.push_str("<text x=\"16\" y=\"74\" fill=\"#9CA5B3\" font-size=\"13\" font-family=\"monospace\">No fixing points yet — recorded on server schedule</text>");
+    } else if points.len() == 1 {
+        body.push_str(&format!(
+            "<circle cx=\"280\" cy=\"70\" r=\"5\" fill=\"#A3E635\" /><text x=\"292\" y=\"74\" fill=\"#D8DEE8\" font-size=\"12\" font-family=\"monospace\">${:.2}/h (1 point)</text>",
+            points[0].1
+        ));
+    } else {
+        let mut min_p = f64::INFINITY;
+        let mut max_p = f64::NEG_INFINITY;
+        for (_, p) in points {
+            min_p = min_p.min(*p);
+            max_p = max_p.max(*p);
+        }
+        if (max_p - min_p).abs() < 1e-9 {
+            max_p += 0.05;
+            min_p -= 0.05;
+        }
+        let span_x = w - 2.0 * pad_x;
+        let span_y = h - 2.0 * pad_y;
+        let n = points.len() as f64;
+        let coords: Vec<String> = points
+            .iter()
+            .enumerate()
+            .map(|(i, (_, p))| {
+                let x = pad_x + (i as f64) * span_x / (n - 1.0);
+                let y = pad_y + (max_p - *p) / (max_p - min_p) * span_y;
+                format!("{x:.1},{y:.1}")
+            })
+            .collect();
+        let last = coords.last().cloned().unwrap_or_default();
+        let (lx, ly) = last.split_once(',').unwrap_or(("546", "70"));
+        body.push_str(&format!(
+            "<polyline points=\"{pts}\" fill=\"none\" stroke=\"#A3E635\" stroke-width=\"2.5\" stroke-linejoin=\"round\" /><circle cx=\"{lx}\" cy=\"{ly}\" r=\"4\" fill=\"#A3E635\" /><text x=\"{lx2}\" y=\"14\" fill=\"#9CA5B3\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${max_p:.2}/h</text><text x=\"{lx2}\" y=\"134\" fill=\"#9CA5B3\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${min_p:.2}/h</text>",
+            pts = coords.join(" "),
+            lx2 = 546,
+            max_p = max_p,
+            min_p = min_p,
+        ));
+    }
+    format!(
+        "<svg class=\"sparkline-svg\" viewBox=\"0 0 560 140\" width=\"100%\" role=\"img\" aria-label=\"{label}\">{body}</svg>",
+        label = esc(label)
+    )
+}
+
+fn sparkline_points_from_feed(feed: &Value) -> Vec<(String, f64)> {
+    feed.get("fixingSparkline")
+        .and_then(|s| s.get("points"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    Some((
+                        p.get("recordedAt")?.as_str()?.to_string(),
+                        p.get("pricePerHourUsd")?.as_f64()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn sparkline_caption(points: &[(String, f64)], first_recorded: Option<&str>) -> String {
+    if points.is_empty() {
+        return "No H100 SXM fixing points recorded yet. The sparkline starts as soon as a fixing with an H100 SXM quote is stored; past dates are never backfilled.".to_string();
+    }
+    let first = first_recorded
+        .or_else(|| points.first().map(|p| p.0.as_str()))
+        .unwrap_or("first fixing");
+    if points.len() == 1 {
+        format!(
+            "History begins {first} — 1 H100 SXM fixing recorded so far (single point). The trend line draws after the next fixing."
+        )
+    } else {
+        format!("History begins {first} — showing {} recorded H100 SXM fixing points.", points.len())
+    }
+}
+
+fn activity_row_html(ev: &Value) -> String {
+    let kind = str_at(ev, "kind");
+    let label = match kind {
+        "preview" => "Preview",
+        "quote-challenge" => "402 challenge",
+        "receipt" => "Receipt",
+        "fixing" => "Fixing",
+        other => other,
+    };
+    let gpu = str_at(ev, "gpu");
+    let variant = str_at(ev, "variant");
+    let detail = if !gpu.is_empty() {
+        format!("{gpu} {variant}").trim_end().to_string()
+    } else {
+        match kind {
+            "fixing" => "Fixing snapshot recorded".to_string(),
+            "receipt" => "Settled x402 payment recorded".to_string(),
+            other => other.to_string(),
+        }
+    };
+    let at = str_at(ev, "at");
+    format!(
+        "<li class=\"activity-row\"><span class=\"badge mono\">{label}</span><span class=\"activity-desc\">{detail}</span><time class=\"mono muted small-note\" datetime=\"{at_attr}\">{at}</time></li>",
+        label = esc(label),
+        detail = esc(&detail),
+        at_attr = esc(at),
+        at = esc(at),
+    )
+}
+
+pub(crate) fn live_board_section(feed: &Value) -> String {
+    let ticker_items = feed
+        .get("ticker")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    let gpu = str_at(r, "gpu");
+                    let variant = str_at(r, "variant");
+                    let provider = str_at(r, "provider");
+                    let price = r.get("pricePerHourUsd").and_then(Value::as_f64);
+                    let price_html = price
+                        .map(|p| format!("${p:.2}/h"))
+                        .unwrap_or_else(|| "—".to_string());
+                    let pct = r.get("deltaVsPrevFixingPct").and_then(Value::as_f64);
+                    format!(
+                        "<span class=\"ticker-item\"><strong class=\"mono\">{gpu} {variant}</strong><span class=\"mono lime-text\">{price_html}</span><span class=\"muted\">{provider}</span>{delta}</span>",
+                        gpu = esc(gpu),
+                        variant = esc(variant),
+                        price_html = esc(&price_html),
+                        provider = esc(provider),
+                        delta = delta_chip(pct),
+                    )
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let ticker_inner = if ticker_items.is_empty() {
+        "<div class=\"ticker-group\"><span class=\"ticker-item muted\">Live comparable verdicts load from /api/live/feed</span></div>".to_string()
+    } else {
+        format!(
+            "<div class=\"ticker-group\">{ticker_items}</div><div class=\"ticker-group\" aria-hidden=\"true\">{ticker_items}</div>"
+        )
+    };
+
+    let counters = &feed["counters"];
+    let c = |key: &str| counters.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (gm, gv) = catalog::catalog_count();
+    let cm = if counters.get("catalogModels").is_some() { c("catalogModels") } else { gm as u64 };
+    let cv = if counters.get("catalogVariants").is_some() { c("catalogVariants") } else { gv as u64 };
+
+    let points = sparkline_points_from_feed(feed);
+    let first_rec = feed
+        .get("fixingSparkline")
+        .and_then(|s| s.get("historyBeginsAt"))
+        .and_then(Value::as_str);
+    let fixing_unavailable = feed
+        .get("fixingAvailable")
+        .and_then(Value::as_bool)
+        == Some(false);
+    let caption = if fixing_unavailable {
+        "Fixing history is unavailable right now (storage read error). This is an error state, not an empty history.".to_string()
+    } else {
+        sparkline_caption(&points, first_rec)
+    };
+    let spark_svg = if fixing_unavailable {
+        "<div class=\"empty-state error-state\" role=\"status\"><strong>Fixing history unavailable</strong><p>Stored fixing history could not be read. This is an error state, not an empty history; retry shortly.</p></div>".to_string()
+    } else {
+        sparkline_svg(&points, "H100 SXM cheapest hourly price across recorded fixings")
+    };
+
+    let activity_html = feed
+        .get("activity")
+        .and_then(Value::as_array)
+        .map(|items| {
+            if items.is_empty() {
+                "<li class=\"activity-empty muted\" data-activity-empty>No public activity recorded yet. Real preview runs, quote challenges, receipts and fixings appear here — never demo events.</li>".to_string()
+            } else {
+                items.iter().map(activity_row_html).collect::<String>()
+            }
+        })
+        .unwrap_or_else(|| {
+            "<li class=\"activity-empty muted\" data-activity-empty>No public activity recorded yet. Real preview runs, quote challenges, receipts and fixings appear here — never demo events.</li>".to_string()
+        });
+
+    let generated_at = str_at(feed, "generatedAt");
+    let latest_fixing_text = if fixing_unavailable {
+        "Latest fixing: unavailable — fixing store could not be read".to_string()
+    } else {
+        feed.get("fixing")
+            .and_then(|f| f.get("recordedAt"))
+            .and_then(Value::as_str)
+            .map(|s| format!("Latest fixing: {s}"))
+            .unwrap_or_else(|| "Latest fixing: none recorded yet".to_string())
+    };
+
+    format!(
+        r##"<section class="live-board panel" data-live-board data-generated-at="{gen_attr}" aria-labelledby="live-board-title">
+  <div class="live-board-head">
+    <div><span class="eyebrow eyebrow-lime">Live market board</span><h2 id="live-board-title">Live comparable floor, straight from the quote engine</h2></div>
+    <div class="live-meta"><span class="live-dot" aria-hidden="true"></span><span data-live-clock>--:--:-- UTC</span><span data-live-age>syncing…</span><a class="text-link" href="/api/live/feed">/api/live/feed</a></div>
+  </div>
+  <div class="ticker-tape" role="region" aria-label="Live cheapest verdict ticker">
+    <div class="ticker-track" data-ticker-track>{ticker_inner}</div>
+  </div>
+  <div class="live-counters">
+    <div class="mini-stat live-counter"><span>Catalog GPU models</span><strong class="mono" data-count-up data-counter="catalogModels">{cm}</strong></div>
+    <div class="mini-stat live-counter"><span>Catalog variants</span><strong class="mono" data-count-up data-counter="catalogVariants">{cv}</strong></div>
+    <div class="mini-stat live-counter"><span>Comparable quotes (ticker set)</span><strong class="mono" data-count-up data-counter="comparableQuotes">{cc}</strong></div>
+    <div class="mini-stat live-counter"><span>Providers (ticker set)</span><strong class="mono" data-count-up data-counter="providers">{pr}</strong></div>
+    <div class="mini-stat live-counter"><span>Rejected rows (ticker set)</span><strong class="mono" data-count-up data-counter="rejected">{rj}</strong></div>
+  </div>
+  <div class="live-grid">
+    <div class="live-subpanel">
+      <div class="section-heading"><div><span class="eyebrow">Fixing sparkline · H100 SXM</span></div><a class="text-link" href="/fixing">Fixing history</a></div>
+      <div data-sparkline-wrap>{spark_svg}</div>
+      <p class="muted small-note sparkline-note" data-sparkline-note>{caption}</p>
+      <p class="muted small-note mono" data-latest-fixing>{latest_fixing}</p>
+    </div>
+    <div class="live-subpanel">
+      <div class="section-heading"><div><span class="eyebrow">Activity feed</span></div><span class="badge mono">real events only</span></div>
+      <ul class="activity-list" data-activity-list>{activity_html}</ul>
+    </div>
+  </div>
+</section>"##,
+        gen_attr = esc(generated_at),
+        ticker_inner = ticker_inner,
+        cm = cm,
+        cv = cv,
+        cc = c("comparableQuotes"),
+        pr = c("providers"),
+        rj = c("rejected"),
+        spark_svg = spark_svg,
+        caption = esc(&caption),
+        latest_fixing = esc(&latest_fixing_text),
+        activity_html = activity_html,
+    )
+}
+
+pub(crate) struct AuthFormSpec<'a> {
+    pub is_signup: bool,
+    pub csrf_token: &'a str,
+    pub error: Option<&'a str>,
+    pub email_value: &'a str,
+    pub next: &'a str,
+    pub viewer: Option<&'a PageViewer>,
+}
+
+pub(crate) fn auth_form_page(spec: &AuthFormSpec) -> String {
+    let (title_h1, lead, submit_label, action, min_len_attr, autocomplete) = if spec.is_signup {
+        (
+            "Create your RackCite account",
+            "Track preview and quote-challenge usage, manage API keys, watch GPU variants against target prices, and find account receipts in one place. Free to create.",
+            "Sign up",
+            "/signup",
+            " minlength=\"10\" maxlength=\"1024\"",
+            "new-password",
+        )
+    } else {
+        (
+            "Log in to RackCite",
+            "Open your account dashboard with API keys, watchlist, quote history, and linked receipts. You can also use the public console without logging in.",
+            "Log in",
+            "/login",
+            " maxlength=\"1024\"",
+            "current-password",
+        )
+    };
+    let error_html = spec
+        .error
+        .map(|msg| format!("<div class=\"form-error-banner\" role=\"alert\">{}</div>", esc(msg)))
+        .unwrap_or_default();
+    let switch_html = if spec.is_signup {
+        "<p class=\"muted auth-switch\">Already have an account? <a class=\"text-link\" href=\"/login\">Log in</a></p>"
+    } else {
+        "<p class=\"muted auth-switch\">New to RackCite? <a class=\"text-link\" href=\"/signup\">Sign up</a></p>"
+    };
+    let content = format!(
+        r##"<div class="auth-wrap">
+<section class="panel auth-panel" aria-labelledby="auth-title">
+  <span class="eyebrow">{eyebrow}</span>
+  <h1 id="auth-title">{h1}</h1>
+  <p class="lead">{lead}</p>
+  {error_html}
+  <form method="post" action="{action}" class="auth-form">
+    <input type="hidden" name="_csrf" value="{csrf}">
+    <input type="hidden" name="next" value="{next}">
+    <label class="field"><span>Email address</span><input type="email" name="email" required autocomplete="email" maxlength="254" value="{email}" placeholder="you@example.com"></label>
+    <label class="field"><span>Password</span><input type="password" name="password" required{min_len_attr} autocomplete="{autocomplete}"><small>{pw_help}</small></label>
+    <button type="submit" class="btn btn-primary auth-submit">{submit_label}</button>
+  </form>
+  {switch_html}
+  <p class="muted small-note">Passwords are stored only as Argon2id hashes. Sessions use an HttpOnly SameSite=Lax cookie and last 7 days. Prefer no login? Use the <a class="text-link" href="/console">public preview console</a>.</p>
+</section>
+</div>"##,
+        h1 = title_h1,
+        eyebrow = if spec.is_signup { "Create account" } else { "Welcome back" },
+        lead = lead,
+        error_html = error_html,
+        action = action,
+        csrf = esc(spec.csrf_token),
+        next = esc(spec.next),
+        email = esc(spec.email_value),
+        min_len_attr = min_len_attr,
+        autocomplete = autocomplete,
+        pw_help = if spec.is_signup { "At least 10 characters." } else { "Your account password." },
+        submit_label = submit_label,
+        switch_html = switch_html,
+    );
+    let h1_plain = title_h1;
+    layout_with_viewer(
+        &format!("{h1_plain} — RackCite"),
+        "",
+        if spec.is_signup { "Create a RackCite account for API keys, watchlists and quote history." } else { "Log in to your RackCite account dashboard." },
+        "auth-page",
+        &content,
+        spec.viewer,
+    )
+}
+
+pub(crate) struct WatchlistRow {
+    pub item: crate::accounts::WatchlistItem,
+    pub cheapest_provider: Option<String>,
+    pub price_per_hour_usd: Option<f64>,
+}
+
+pub(crate) struct AccountPageData {
+    pub user: crate::accounts::User,
+    pub csrf_token: String,
+    pub usage: crate::accounts::UsageCounters,
+    pub api_keys: Vec<crate::accounts::ApiKey>,
+    pub watchlist: Vec<WatchlistRow>,
+    pub history: Vec<crate::accounts::QuoteHistoryEntry>,
+    pub receipts: Vec<Receipt>,
+    pub created_key: Option<String>,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+    pub live_feed: Value,
+}
+
+pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
+    let viewer = PageViewer {
+        email: data.user.email.clone(),
+        csrf_token: data.csrf_token.clone(),
+    };
+    let member_since = data.user.created_at_rfc3339();
+    let member_date = short_prefix(&member_since, 10).to_string();
+
+    let default_gpu = "H100";
+    let default_variant = catalog::default_variant(default_gpu)
+        .map(|v| v.variant)
+        .unwrap_or("SXM");
+    let mut gpu_options = String::new();
+    for g in catalog::gpu_list() {
+        let variants = catalog::variants_for(g);
+        let variant_list = variants
+            .iter()
+            .map(|v| v.variant)
+            .collect::<Vec<_>>()
+            .join(",");
+        let default_v = catalog::default_variant(g)
+            .map(|v| v.variant)
+            .unwrap_or("");
+        let sel = if g == default_gpu { " selected" } else { "" };
+        gpu_options.push_str(&format!(
+            "<option value=\"{g}\" data-variants=\"{vars}\" data-default=\"{def}\"{sel}>{g}</option>",
+            g = esc(g),
+            vars = esc(&variant_list),
+            def = esc(default_v),
+            sel = sel,
+        ));
+    }
+    let mut initial_variant_options = String::new();
+    for v in catalog::variants_for(default_gpu) {
+        initial_variant_options.push_str(&format!(
+            "<option value=\"{variant}\"></option>",
+            variant = esc(v.variant)
+        ));
+    }
+
+    let key_banner = data.created_key.as_ref().map(|k| format!(
+        r##"<div class="panel key-reveal-panel" role="status">
+  <strong>Copy your new API key now — it is shown ONCE and never stored in plaintext.</strong>
+  <div class="code-block"><div class="code-head"><span>Full API key</span><button type="button" class="copy-btn js-only" aria-label="Copy API key">Copy</button></div><pre><code>{key}</code></pre></div>
+  <p class="muted small-note">Use header <code>X-API-Key: &lt;key&gt;</code> or <code>Authorization: Bearer &lt;key&gt;</code> on <code>/api/preview</code> and <code>/api/quote</code>. A key links usage to your account and never bypasses x402 payment.</p>
+</div>"##, key = esc(k))).unwrap_or_default();
+
+    let notice_html = data.notice.as_ref().map(|m| format!("<div class=\"form-success-banner\" role=\"status\">{}</div>", esc(m))).unwrap_or_default();
+    let error_html = data.error.as_ref().map(|m| format!("<div class=\"form-error-banner\" role=\"alert\">{}</div>", esc(m))).unwrap_or_default();
+
+    let mut key_rows = String::new();
+    for k in &data.api_keys {
+        let status_html = if k.revoked() { "<span class=\"status-pill\">revoked</span>".to_string() } else { status_pill("configured") };
+        let last_used = k.last_used_rfc3339().unwrap_or_else(|| "Never".to_string());
+        let action_cell = if k.revoked() {
+            "<span class=\"muted\">Revoked</span>".to_string()
+        } else {
+            format!(
+                "<form method=\"post\" action=\"/dashboard/api-keys/revoke\" class=\"revoke-form\"><input type=\"hidden\" name=\"_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"key_id\" value=\"{kid}\"><label class=\"confirm-check\"><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required> Confirm</label><button type=\"submit\" class=\"btn btn-secondary\">Revoke</button></form>",
+                csrf = esc(&data.csrf_token),
+                kid = esc(&k.id),
+            )
+        };
+        key_rows.push_str(&format!(
+            "<tr><td data-label=\"Prefix\" class=\"mono wrap-anywhere\">{prefix}…</td><td data-label=\"Name\" class=\"wrap-anywhere\">{name}</td><td data-label=\"Created\" class=\"mono small-mono wrap-anywhere\">{created}</td><td data-label=\"Last used\" class=\"mono small-mono wrap-anywhere\">{last_used}</td><td data-label=\"Status\">{status_html}</td><td data-label=\"Action\">{action_cell}</td></tr>",
+            prefix = esc(&k.prefix),
+            name = esc(&k.name),
+            created = esc(&k.created_at_rfc3339()),
+            last_used = esc(&last_used),
+            status_html = status_html,
+            action_cell = action_cell,
+        ));
+    }
+    let keys_table = if key_rows.is_empty() {
+        "<div class=\"empty-state\"><strong>No API keys yet</strong><p>Create a named key above. Plaintext keys are never stored on the server.</p></div>".to_string()
+    } else {
+        format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Prefix</th><th>Name</th><th>Created</th><th>Last used</th><th>Status</th><th>Action</th></tr></thead><tbody>{key_rows}</tbody></table></div>")
+    };
+
+    let mut wl_rows = String::new();
+    for row in &data.watchlist {
+        let item = &row.item;
+        let current_html = match (row.price_per_hour_usd, row.cheapest_provider.as_deref()) {
+            (Some(p), Some(prov)) => format!(
+                "<span class=\"mono\">${p:.2}/h</span> <span class=\"muted\">{}</span>",
+                esc(prov)
+            ),
+            _ => "<span class=\"muted\">No comparable quote right now</span>".to_string(),
+        };
+        let delta_html = match row.price_per_hour_usd {
+            Some(p) => {
+                let diff_cents = ((p - item.target_price_usd) * 100.0).round() as i64;
+                if diff_cents > 0 {
+                    format!("+${:.2}/h above target", diff_cents as f64 / 100.0)
+                } else if diff_cents < 0 {
+                    format!("-${:.2}/h below target", (-diff_cents) as f64 / 100.0)
+                } else {
+                    "At target".to_string()
+                }
+            }
+            None => "—".to_string(),
+        };
+        wl_rows.push_str(&format!(
+            "<tr><td data-label=\"GPU\" class=\"mono\">{gpu}</td><td data-label=\"Variant\" class=\"mono\">{variant}</td><td data-label=\"Target $/h\" class=\"mono\">${target:.2}</td><td data-label=\"Current cheapest\">{current}</td><td data-label=\"Vs target\">{delta}</td><td data-label=\"Remove\"><form method=\"post\" action=\"/dashboard/watchlist/remove\" class=\"inline-action-form\"><input type=\"hidden\" name=\"_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"item_id\" value=\"{iid}\"><button type=\"submit\" class=\"btn btn-secondary\">Remove</button></form></td></tr>",
+            gpu = esc(&item.gpu),
+            variant = esc(&item.variant),
+            target = item.target_price_usd,
+            current = current_html,
+            delta = esc(&delta_html),
+            csrf = esc(&data.csrf_token),
+            iid = esc(&item.id),
+        ));
+    }
+    let wl_table = if wl_rows.is_empty() {
+        "<div class=\"empty-state\"><strong>Your watchlist is empty</strong><p>Add a GPU, variant, and target USD/hour above. Current cheapest prices are pulled from the real comparison engine.</p></div>".to_string()
+    } else {
+        format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>GPU</th><th>Variant</th><th>Target $/h</th><th>Current cheapest</th><th>Vs target</th><th>Remove</th></tr></thead><tbody>{wl_rows}</tbody></table></div>")
+    };
+
+    let mut hist_rows = String::new();
+    for h in data.history.iter().take(100) {
+        let prov_price = match (h.cheapest_provider.as_deref(), h.price_per_hour_usd) {
+            (Some(p), Some(price)) => format!("{p} at ${price:.2}/h"),
+            (Some(p), None) => p.to_string(),
+            _ => "—".to_string(),
+        };
+        hist_rows.push_str(&format!(
+            "<tr><td data-label=\"Time\" class=\"mono small-mono wrap-anywhere\">{time}</td><td data-label=\"GPU / variant / hours\" class=\"mono\">{gpu} · {variant} · {hours}h</td><td data-label=\"Kind\" class=\"mono\">{kind}</td><td data-label=\"Cheapest verdict\">{prov_price}</td></tr>",
+            time = esc(&h.recorded_at),
+            gpu = esc(&h.gpu),
+            variant = esc(&h.variant),
+            hours = h.hours,
+            kind = esc(&h.kind),
+            prov_price = esc(&prov_price),
+        ));
+    }
+    let hist_table = if hist_rows.is_empty() {
+        "<div class=\"empty-state\"><strong>No quote activity recorded for this account yet</strong><p>Previews, unpaid 402 quote challenges, and settled paid quotes made with your session or API key appear here.</p></div>".to_string()
+    } else {
+        format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Time</th><th>GPU / variant / hours</th><th>Kind</th><th>Cheapest provider &amp; price</th></tr></thead><tbody>{hist_rows}</tbody></table></div>")
+    };
+
+    let rcpt_rows: String = data.receipts.iter().map(|r| format!(
+        "<tr><td data-label=\"Status\">{status}</td><td data-label=\"ID\" class=\"mono small-mono wrap-anywhere\">{id}</td><td data-label=\"txHash\" class=\"mono small-mono wrap-anywhere\">{tx}</td><td data-label=\"settledAt\" class=\"mono small-mono wrap-anywhere\">{at}</td></tr>",
+        status = status_pill(&r.status),
+        id = esc(&r.id),
+        tx = esc(if r.tx_hash.is_empty() { "Not assigned yet" } else { &r.tx_hash }),
+        at = esc(&r.settled_at),
+    )).collect();
+    let rcpt_html = if rcpt_rows.is_empty() {
+        "<div class=\"empty-state mainnet-empty\"><strong>No mainnet receipts yet for this account</strong><p>No paid mainnet quote has been linked to your account yet. Once an x402 payment settles on a request using your session or API key, its receipt is linked here. <a class=\"text-link\" href=\"/receipts\">Global receipts ledger</a>.</p></div>".to_string()
+    } else {
+        format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Status</th><th>ID</th><th>txHash</th><th>settledAt</th></tr></thead><tbody>{rcpt_rows}</tbody></table></div>")
+    };
+
+    let live_board = live_board_section(&data.live_feed);
+    let content = format!(
+        r##"<section class="page-head">
+  <span class="eyebrow">Account dashboard · authenticated</span>
+  <h1>Your RackCite account</h1>
+  <p class="lead">Signed in as <strong class="mono">{email}</strong> · member since <span class="mono">{member_date}</span>. Use the <a class="text-link" href="/console">public console</a> for one-off free previews without login.</p>
+</section>
+
+<div class="dashboard-alerts">{notice_html}{error_html}</div>
+{key_banner}
+
+<section class="metric-strip receipt-stats account-counters" aria-label="Account usage counters">
+  <div class="panel mini-stat"><span>Preview runs attributed</span><strong class="mono">{uc_preview}</strong></div>
+  <div class="panel mini-stat"><span>Quote challenges (402) attributed</span><strong class="mono">{uc_chal}</strong></div>
+  <div class="panel mini-stat"><span>Paid quotes settled</span><strong class="mono">{uc_paid}</strong></div>
+</section>
+<p class="muted small-note">Counters update when you call <code>/api/preview</code>, <code>/partials/preview</code>, or <code>/api/quote</code> with your session cookie or API key, or run the console preview while logged in. Payment is still required via x402 for <code>/api/quote</code>.</p>
+
+<section class="section-block" aria-labelledby="keys-title">
+  <div class="section-heading"><div><span class="eyebrow">Programmatic access</span><h2 id="keys-title">API keys</h2></div><span class="badge mono">only SHA-256 stored</span></div>
+  <form method="post" action="/dashboard/api-keys" class="panel key-create-form">
+    <input type="hidden" name="_csrf" value="{csrf}">
+    <div class="form-grid key-create-grid">
+      <label class="field"><span>Key name</span><input type="text" name="name" maxlength="64" required placeholder="e.g. research-agent"><small>1 to 64 characters, shown in your dashboard only</small></label>
+    </div>
+    <div class="form-actions"><button type="submit" class="btn btn-primary">Create API key</button></div>
+  </form>
+  {keys_table}
+</section>
+
+<section class="section-block" aria-labelledby="wl-title">
+  <div class="section-heading"><div><span class="eyebrow">Target prices</span><h2 id="wl-title">GPU watchlist</h2></div><span class="badge mono">validated against catalog</span></div>
+  <form method="post" action="/dashboard/watchlist" class="panel key-create-form">
+    <input type="hidden" name="_csrf" value="{csrf}">
+    <div class="form-grid">
+      <label class="field"><span>GPU model</span><select name="gpu" data-watchlist-gpu>{gpu_options}</select></label>
+      <label class="field"><span>Variant</span><input type="text" name="variant" list="watchlist-variants" value="{default_variant}" required><datalist id="watchlist-variants">{variant_options}</datalist><small data-variant-hint>Variant valid for the chosen GPU (default for H100 is SXM; changing GPU updates valid variants)</small></label>
+      <label class="field"><span>Target price (USD/hour)</span><input type="number" name="target_price" min="0.01" max="100000" step="0.01" value="2.50" required><small>Must be greater than 0</small></label>
+    </div>
+    <div class="form-actions"><button type="submit" class="btn btn-primary">Add to watchlist</button><span class="muted form-note">Current cheapest and delta refresh each time you load this page.</span></div>
+  </form>
+  {wl_table}
+</section>
+
+<section class="section-block" aria-labelledby="hist-title">
+  <div class="section-heading"><div><span class="eyebrow">Recent activity</span><h2 id="hist-title">Quote history</h2></div><span class="badge mono">last 100 shown</span></div>
+  {hist_table}
+</section>
+
+<section class="section-block" aria-labelledby="acct-rcpt-title">
+  <div class="section-heading"><div><span class="eyebrow">Settlement ledger</span><h2 id="acct-rcpt-title">Your receipts</h2></div><a class="text-link" href="/receipts">Global receipts</a></div>
+  {rcpt_html}
+</section>
+
+{live_board}"##,
+        email = esc(&data.user.email),
+        member_date = esc(&member_date),
+        notice_html = notice_html,
+        error_html = error_html,
+        key_banner = key_banner,
+        uc_preview = data.usage.preview_count,
+        uc_chal = data.usage.quote_challenge_count,
+        uc_paid = data.usage.quote_paid_count,
+        csrf = esc(&data.csrf_token),
+        gpu_options = gpu_options,
+        default_variant = esc(default_variant),
+        variant_options = initial_variant_options,
+        keys_table = keys_table,
+        wl_table = wl_table,
+        hist_table = hist_table,
+        rcpt_html = rcpt_html,
+        live_board = live_board,
+    );
+
+    layout_with_viewer(
+        "Account dashboard — RackCite",
+        "/dashboard",
+        "Authenticated RackCite account dashboard with API keys, GPU watchlist, usage counters, quote history, and linked receipts.",
+        "account-dashboard-page",
+        &content,
+        Some(&viewer),
+    )
+}
+
+pub(crate) fn fixing_error_page(interval_secs: u64, viewer: Option<&PageViewer>) -> String {
+    let content = format!(
+        r##"<section class="page-head">
+  <span class="eyebrow">Fixing history · storage error</span>
+  <h1>Fixing history unavailable</h1>
+  <p class="lead">The stored fixing history could not be read. This is an error state, not an empty history: no fixing rows are inferred or invented.</p>
+</section>
+<section class="panel error-panel" role="alert">
+  <div class="error-icon mono">500</div>
+  <div><span class="eyebrow">fixing_unavailable</span><h2>Fixing store read failed</h2>
+  <p class="muted">RackCite could not read <code>FIXING_FILE</code>. No chain validity or history start date is claimed while the store is unreadable. Retry shortly; JSON clients receive HTTP 500 <code>fixing_unavailable</code> from <a href="/api/fixing">/api/fixing</a> and <a href="/api/fixing/history">/api/fixing/history</a>.</p>
+  <p class="muted small-note">Configured snapshot interval: {interval}s.</p></div>
+</section>"##,
+        interval = interval_secs
+    );
+    layout_with_viewer(
+        "Fixing history unavailable — RackCite",
+        "/fixing",
+        "The fixing history store could not be read.",
+        "fixing-page",
+        &content,
+        viewer,
+    )
+}
+
+pub(crate) fn fixing_page(
+    entries: &[crate::fixing::FixingEntry],
+    chain_valid: bool,
+    interval_secs: u64,
+    viewer: Option<&PageViewer>,
+    _live_feed: &Value,
+) -> String {
+    use crate::fixing::MAX_FIXING_ENTRIES;
+    let chain_pill = if entries.is_empty() {
+        "<span class=\"badge mono\">no entries yet</span>".to_string()
+    } else if chain_valid {
+        "<span class=\"status-pill status-positive\">hash chain verified</span>".to_string()
+    } else {
+        "<span class=\"status-pill status-danger\">chain mismatch</span>".to_string()
+    };
+    let latest_time = entries.last().map(|e| e.recorded_at.clone()).unwrap_or_else(|| "None yet".to_string());
+    let first_date = entries
+        .first()
+        .map(|e| e.recorded_at.clone())
+        .unwrap_or_else(|| "today (pending first snapshot)".to_string());
+    let points: Vec<(String, f64)> = entries
+        .iter()
+        .rev()
+        .take(60)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .filter_map(|e| e.rows.iter().find(|r| r.gpu == "H100" && r.variant == "SXM").map(|r| (e.recorded_at.clone(), r.price_per_hour_usd)))
+        .collect();
+    let caption = sparkline_caption(&points, entries.first().map(|e| e.recorded_at.as_str()));
+    let spark = sparkline_svg(&points, "H100 SXM fixing price history");
+
+    let latest_rows: String = entries.last().map(|e| e.rows.iter().map(|r| format!(
+        "<tr><td data-label=\"GPU\" class=\"mono\">{gpu}</td><td data-label=\"Variant\" class=\"mono\">{variant}</td><td data-label=\"Cheapest provider\">{prov}</td><td data-label=\"$/h\" class=\"price-cell mono\">${price:.2}<small>/h</small></td><td data-label=\"Total 168h\" class=\"mono\">${total:.2}</td><td data-label=\"checkedAt\" class=\"mono small-mono wrap-anywhere\">{checked}</td></tr>",
+        gpu = esc(&r.gpu), variant = esc(&r.variant), prov = esc(&r.provider), price = r.price_per_hour_usd, total = r.total_168h, checked = esc(&r.checked_at),
+    )).collect()).unwrap_or_default();
+    let latest_table = if latest_rows.is_empty() {
+        "<div class=\"empty-state\"><strong>No fixing snapshot stored yet</strong><p>The server records a fixing on startup when no snapshot exists and then on the configured interval. Only real comparable quotes are stored.</p></div>".to_string()
+    } else {
+        format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>GPU</th><th>Variant</th><th>Cheapest provider</th><th>$/h</th><th>Total 168h</th><th>checkedAt</th></tr></thead><tbody>{latest_rows}</tbody></table></div>")
+    };
+
+    let dated_rows: String = entries.iter().rev().take(50).map(|e| format!(
+        "<tr><td data-label=\"recordedAt\" class=\"mono small-mono wrap-anywhere\">{at}</td><td data-label=\"Variants priced\" class=\"mono\">{n}</td><td data-label=\"hash\">{h}</td><td data-label=\"prevHash\">{ph}</td><td data-label=\"id\" class=\"mono small-mono wrap-anywhere\">{id}</td></tr>",
+        at = esc(&e.recorded_at), n = e.rows.len(), h = hash_html(&e.hash), ph = hash_html(&e.prev_hash), id = esc(&e.id),
+    )).collect();
+    let history_table = if dated_rows.is_empty() {
+        "<p class=\"muted\">No dated fixing snapshots are stored yet.</p>".to_string()
+    } else {
+        format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>recordedAt (UTC)</th><th>Variants priced</th><th>hash</th><th>prevHash</th><th>Entry ID</th></tr></thead><tbody>{dated_rows}</tbody></table></div>")
+    };
+
+    // Flattened dated rows across the latest 25 fixings for full row-level audit.
+    let mut flat_rows = String::new();
+    for e in entries.iter().rev().take(25) {
+        for r in &e.rows {
+            flat_rows.push_str(&format!(
+                "<tr><td data-label=\"recordedAt\" class=\"mono small-mono wrap-anywhere\">{at}</td><td data-label=\"GPU\" class=\"mono\">{gpu}</td><td data-label=\"Variant\" class=\"mono\">{variant}</td><td data-label=\"Provider\">{prov}</td><td data-label=\"$/h\" class=\"mono\">${price:.2}</td><td data-label=\"Total 168h\" class=\"mono\">${total:.2}</td></tr>",
+                at = esc(&e.recorded_at), gpu = esc(&r.gpu), variant = esc(&r.variant), prov = esc(&r.provider), price = r.price_per_hour_usd, total = r.total_168h,
+            ));
+        }
+    }
+    let flat_table = if flat_rows.is_empty() {
+        String::new()
+    } else {
+        format!("<details class=\"evidence-details\"><summary>Dated price rows from recent fixings (latest {shown} entries)</summary><div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>recordedAt</th><th>GPU</th><th>Variant</th><th>Provider</th><th>$/h</th><th>Total 168h</th></tr></thead><tbody>{flat_rows}</tbody></table></div></details>", shown = entries.len().min(25))
+    };
+
+    let content = format!(
+        r##"<section class="page-head">
+  <span class="eyebrow">Fixing history · SHA-256 chain</span>
+  <h1>Hash-chained comparable fixings</h1>
+  <p class="lead">Periodic snapshots of the real cheapest comparable on-demand quote for top GPU variants. Each entry hashes its canonical rows with the previous hash and its recording time. History begins {first_date} — earlier fixings are never backfilled or invented.</p>
+  <div class="cta-row"><a class="btn btn-primary" href="/api/fixing">Latest fixing JSON</a><a class="btn btn-secondary" href="/api/fixing/history">History JSON</a><a class="btn btn-ghost" href="/console">Try console</a></div>
+</section>
+
+<section class="metric-strip receipt-stats">
+  <div class="panel mini-stat"><span>Latest fixing (UTC)</span><strong class="mono small-mono wrap-anywhere">{latest_time}</strong></div>
+  <div class="panel mini-stat"><span>Chain status</span><div>{chain_pill}</div></div>
+  <div class="panel mini-stat"><span>Stored entries (cap {max_entries})</span><strong class="mono">{count}</strong></div>
+</section>
+<p class="muted small-note">Snapshot interval: {interval}s (minimum clamp 60s, env <code>FIXING_INTERVAL_SECS</code>). Storage: <code>FIXING_FILE</code> (atomic rename writes, up to {max_entries} entries retained as a sliding window).</p>
+
+<section class="section-block" aria-labelledby="fix-spark-title">
+  <div class="section-heading"><div><span class="eyebrow">H100 SXM trend</span><h2 id="fix-spark-title">Fixing sparkline</h2></div><span class="mono muted">hourly USD</span></div>
+  {spark}
+  <p class="muted small-note">{caption}</p>
+</section>
+
+<section class="section-block" aria-labelledby="fix-latest-title">
+  <div class="section-heading"><div><span class="eyebrow">Latest snapshot rows</span><h2 id="fix-latest-title">Cheapest comparable verdicts in latest fixing</h2></div><span class="badge mono">{latest_time}</span></div>
+  {latest_table}
+</section>
+
+<section class="section-block" aria-labelledby="fix-hist-title">
+  <div class="section-heading"><div><span class="eyebrow">Dated rows</span><h2 id="fix-hist-title">Recorded fixing snapshots</h2></div><span class="mono muted">hash / prevHash truncated</span></div>
+  {history_table}
+  {flat_table}
+</section>"##,
+        first_date = esc(&first_date),
+        latest_time = esc(&latest_time),
+        chain_pill = chain_pill,
+        max_entries = MAX_FIXING_ENTRIES,
+        count = entries.len(),
+        interval = interval_secs,
+        spark = spark,
+        caption = esc(&caption),
+        latest_table = latest_table,
+        history_table = history_table,
+        flat_table = flat_table,
+    );
+    layout_with_viewer(
+        "Fixing history — RackCite",
+        "/fixing",
+        "Hash-chained dated fixing snapshots of real cheapest comparable GPU quotes, with sparkline and SHA-256 chain verification.",
+        "fixing-page",
+        &content,
+        viewer,
     )
 }
 
@@ -1786,7 +2652,8 @@ img { max-width: 100%; height: auto; display: block; }
 a { color: inherit; text-decoration: none; }
 p a, li a, dd a { color: var(--lime); text-decoration: underline; text-underline-offset: 3px; }
 a.text-link, a.btn, .nav-links a, .brand { text-decoration: none; }
-.hero-wedge .text-link, .lead .text-link, .prose-panel p .text-link, .prose-panel li .text-link, .step-card p a, .testnet-card p .text-link, .rejected-table p a { display: inline; min-height: 0; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.hero-wedge .text-link, .lead .text-link, .prose-panel p .text-link, .prose-panel li .text-link, .step-card p a, .testnet-card p .text-link, .rejected-table p a { display: inline; min-height: 44px; padding-block: 14px; margin-block: -14px; padding-inline: 5px; margin-inline: -5px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+p a:not(.btn):not(.text-link):not(.table-link), li a:not(.btn):not(.text-link):not(.table-link), dd a:not(.btn):not(.text-link):not(.table-link) { padding-block: 14px; margin-block: -14px; }
 .hero-wedge .text-link:hover, .lead .text-link:hover, .prose-panel .text-link:hover, .testnet-card p .text-link:hover { text-decoration: underline; }
 a.text-link:hover, .nav-links a:hover { color: var(--lime); }
 h1, h2, h3 { margin: 0 0 .5em; font-weight: 700; letter-spacing: -.025em; line-height: 1.12; }
@@ -1796,7 +2663,7 @@ h2 { font-size: clamp(1.35rem, 2.4vw, 1.85rem); }
 h3 { font-size: 1.05rem; }
 p { margin: 0 0 1em; }
 code, pre, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-code { font-size: .9em; color: #D8DEE9; }
+code { font-size: .9em; color: #D8DEE9; overflow-wrap: anywhere; word-break: break-word; }
 p code, li code, td code, dd code { background: rgba(255,255,255,.05); border: 1px solid var(--line); border-radius: 5px; padding: .08em .35em; }
 pre code { background: none; border: 0; padding: 0; color: #DCE4EE; font-size: .85rem; }
 pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
@@ -1931,7 +2798,7 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .rejected-table .price-cell, .rejected-table td:nth-child(4) { color: #AEB7C4; }
 .reason-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
 .reason-list code { color: #E4B7B7; background: rgba(252,165,165,.06); border-color: rgba(252,165,165,.16); overflow-wrap: anywhere; }
-.text-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--lime); font-weight: 600; font-size: .88rem; }
+.text-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; color: var(--lime); font-weight: 600; font-size: .88rem; }
 .text-link:hover { text-decoration: underline; text-underline-offset: 4px; }
 
 .evidence-details { border: 1px solid var(--line); border-radius: 12px; background: rgba(13,15,18,.65); padding: 0 18px; }
@@ -2167,6 +3034,7 @@ html.js .js-only { display: inline-flex !important; }
   .data-table td:last-child { border-bottom: 0; }
   .data-table td::before { content: attr(data-label); flex: 0 0 36%; max-width: 38%; text-align: left; color: var(--muted); font-family: var(--mono); font-size: .68rem; text-transform: uppercase; letter-spacing: .06em; font-weight: 500; white-space: normal; overflow-wrap: break-word; line-height: 1.35; }
   .data-table td > * { min-width: 0; max-width: 100%; }
+  .data-table td > a.text-link { min-width: 44px; }
   .data-table td code { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
   .data-table td.reasons-cell { flex-direction: column; align-items: stretch; text-align: left; gap: 8px; }
   .data-table td.reasons-cell::before { flex-basis: auto; max-width: 100%; }
@@ -2188,6 +3056,19 @@ html.js .js-only { display: inline-flex !important; }
   .proof-item:nth-last-child(-n+2) { border-bottom: 0; }
   .steps-grid { grid-template-columns: minmax(0, 1fr); }
   .docs-table td:nth-child(5) { min-width: 0; }
+  /* Docs reference tables stay compact and scroll horizontally inside their panel on phones. */
+  .docs-main .table-panel { overflow-x: auto; border: 1px solid var(--line); background: var(--panel); border-radius: 12px; }
+  .docs-main .data-table { display: table; width: 820px; min-width: 820px; max-width: none; table-layout: fixed; border-collapse: collapse; }
+  .docs-main .data-table thead { position: static; width: auto; height: auto; overflow: visible; clip: auto; clip-path: none; white-space: normal; }
+  .docs-main .data-table tbody { display: table-row-group; gap: 0; }
+  .docs-main .data-table tr { display: table-row; border: 0; border-radius: 0; background: transparent; padding: 0; }
+  .docs-main .data-table td { display: table-cell; text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: .82rem; white-space: normal; overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
+  .docs-main .data-table td::before { content: none; display: none; }
+  .docs-main .data-table th { padding: 10px 12px; white-space: normal; }
+  .docs-main .docs-table th:nth-child(1), .docs-main .docs-table td:nth-child(1) { width: 78px; }
+  .docs-main .docs-table th:nth-child(2), .docs-main .docs-table td:nth-child(2) { width: 190px; }
+  .docs-main .docs-table th:nth-child(3), .docs-main .docs-table td:nth-child(3) { width: 140px; }
+  .docs-main .docs-table th:nth-child(4), .docs-main .docs-table td:nth-child(4) { width: 130px; }
   .docs-main { gap: 32px; }
   .docs-main section { scroll-margin-top: 120px; }
   .form-actions .btn { width: 100%; }
@@ -2231,6 +3112,93 @@ html.js .js-only { display: inline-flex !important; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+/* Account navigation, auth, dashboard, fixing, and live board additions */
+.nav-links a.nav-email { display: block; max-width: 220px; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 44px; }
+.nav-logout-form { display: inline-flex; margin: 0; flex-shrink: 0; }
+.nav-logout-btn { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; padding: 0 12px; border-radius: 9px; border: 1px solid var(--line); background: rgba(255,255,255,.03); color: var(--muted); font: inherit; font-size: .9rem; cursor: pointer; }
+.nav-logout-btn:hover { color: var(--lime); border-color: var(--lime-line); }
+@media (max-width: 1100px) {
+  .nav-links a.nav-email { display: none; }
+}
+@media (max-width: 760px) {
+  .nav-logout-form { display: flex; grid-column: span 3; }
+  .nav-logout-btn { width: 100%; }
+}
+.auth-wrap { max-width: 580px; margin-inline: auto; width: 100%; }
+.auth-panel { padding: 28px; }
+.auth-panel h1 { font-size: clamp(1.85rem, 4vw, 2.5rem); max-width: none; }
+.auth-form { display: grid; gap: 16px; margin-block: 20px 18px; }
+.field { display: grid; gap: 6px; min-width: 0; }
+.field > span { font-weight: 600; font-size: .92rem; }
+.field small { color: var(--muted); font-size: .8rem; line-height: 1.45; }
+.auth-submit { width: 100%; }
+.auth-switch { margin: 12px 0; }
+.form-error-banner, .form-success-banner { border-radius: 12px; padding: 12px 14px; margin-bottom: 14px; border: 1px solid rgba(252,165,165,.4); background: rgba(252,165,165,.08); color: #FECACA; overflow-wrap: anywhere; }
+.form-success-banner { border-color: var(--lime-line); background: var(--lime-soft); color: #D9F99D; }
+.dashboard-alerts { display: grid; gap: 10px; }
+.dashboard-alerts:empty { display: none; }
+.key-create-form { padding: 20px; margin-bottom: 16px; display: grid; gap: 14px; }
+.key-create-grid { grid-template-columns: minmax(0, 1fr); max-width: 420px; }
+.key-reveal-panel { padding: 20px; border-color: var(--lime-line); background: linear-gradient(135deg, rgba(163,230,53,.08), var(--panel)); display: grid; gap: 12px; }
+.revoke-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0; }
+.inline-action-form { margin: 0; }
+.confirm-check { min-height: 44px; display: inline-flex; align-items: center; gap: 7px; font-size: .84rem; color: var(--muted); cursor: pointer; }
+.confirm-check input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var(--lime); }
+.form-note { font-size: .84rem; }
+
+.live-board { padding: 22px; overflow: hidden; display: grid; gap: 18px; }
+.live-board-head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px 20px; }
+.live-board-head h2 { margin: 4px 0 0; max-width: 28ch; }
+.live-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; font-family: var(--mono); font-size: .8rem; color: var(--muted); }
+.live-meta .text-link { min-height: 44px; display: inline-flex; align-items: center; }
+.live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--lime); box-shadow: 0 0 10px rgba(163,230,53,.6); flex-shrink: 0; }
+.ticker-tape { position: relative; overflow: hidden; width: 100%; max-width: 100%; border-block: 1px solid var(--line); background: rgba(7,9,12,.85); padding-block: 10px; }
+.ticker-track { display: inline-flex; align-items: center; width: max-content; max-width: none; }
+.ticker-group { display: inline-flex; align-items: center; gap: 10px; padding-right: 10px; flex-shrink: 0; }
+.ticker-item { display: inline-flex; align-items: center; flex-wrap: nowrap; gap: 9px; min-height: 44px; padding: 7px 12px; border-radius: 10px; background: rgba(255,255,255,.03); border: 1px solid var(--line); white-space: nowrap; font-size: .85rem; }
+.delta-chip { display: inline-flex; align-items: center; min-height: 26px; padding: 2px 8px; border-radius: 999px; font-family: var(--mono); font-size: .72rem; font-weight: 600; border: 1px solid var(--line-strong); color: var(--muted); background: rgba(255,255,255,.03); white-space: nowrap; }
+.delta-up { color: var(--lime); border-color: var(--lime-line); background: var(--lime-soft); }
+.delta-down { color: #C4B5FD; border-color: rgba(131,110,249,.35); background: var(--violet-soft); }
+.delta-none { color: var(--dim); }
+.live-counters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.live-counter { padding: 12px 14px; }
+.live-counter strong { font-size: 1.45rem; }
+.live-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.live-subpanel { min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 16px; background: rgba(7,9,12,.5); }
+.live-subpanel .section-heading { margin-bottom: 10px; }
+.live-subpanel .section-heading h2, .live-subpanel .section-heading h3 { margin: 0; }
+.sparkline-svg { display: block; max-width: 100%; height: auto; background: rgba(13,15,18,.75); border: 1px solid var(--line); border-radius: 10px; margin-top: 6px; }
+.activity-list { list-style: none; margin: 0; padding: 0; display: grid; max-height: 310px; overflow-y: auto; }
+.activity-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.activity-row:last-child { border-bottom: 0; }
+.activity-desc { flex: 1 1 130px; min-width: 0; overflow-wrap: anywhere; font-size: .9rem; }
+.activity-empty { padding: 14px 0; font-size: .9rem; line-height: 1.5; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .ticker-track { animation: ticker-scroll 42s linear infinite; }
+  .ticker-tape:hover .ticker-track, .ticker-tape:focus-within .ticker-track, .live-board.is-offscreen .ticker-track { animation-play-state: paused; }
+  .live-dot { animation: live-dot-pulse 2.2s ease-in-out infinite; }
+  .live-board.is-offscreen .live-dot { animation-play-state: paused; }
+  .hero-stage.tick-flash { box-shadow: 0 0 0 1px var(--lime-line), 0 0 46px rgba(163,230,53,.18); }
+}
+@keyframes ticker-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+@keyframes live-dot-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) {
+  .ticker-tape { overflow-x: auto; }
+  .ticker-track { animation: none !important; transform: none !important; }
+}
+@media (max-width: 980px) {
+  .live-counters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .live-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .live-board { padding: 16px; }
+  .live-counters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ticker-item { font-size: .8rem; gap: 7px; padding: 6px 10px; }
+  .revoke-form .btn { width: 100%; }
+  .revoke-form .confirm-check { width: 100%; }
 }
 "#;
 
@@ -2324,7 +3292,7 @@ document.documentElement.classList.add('js');
         params.set('gpu', gpuSelect.value);
         params.delete('variant');
         params.delete('action');
-        window.location.assign('/dashboard?' + params.toString());
+        window.location.assign((form.getAttribute('action') || '/console') + '?' + params.toString());
       });
     }
 
@@ -2340,6 +3308,7 @@ document.documentElement.classList.add('js');
       var prevKey = prevKeyEl ? prevKeyEl.getAttribute('data-verdict-key') : null;
       var params = new URLSearchParams(new FormData(form));
       var query = params.toString();
+      var actionPath = form.getAttribute('action') || '/console';
       var gpuVal = params.get('gpu') || 'H100';
       var variantVal = params.get('variant') || '';
       var hoursVal = params.get('hours') || '';
@@ -2362,7 +3331,7 @@ document.documentElement.classList.add('js');
       }).then(function (result) {
         target.innerHTML = result.html;
         if (window.history && history.replaceState) {
-          history.replaceState(null, '', '/dashboard?' + query);
+          history.replaceState(null, '', actionPath + '?' + query);
         }
         if (result.status === 400) {
           setStatus('Preview parameters were rejected (HTTP 400) — see the error details below.', true);
@@ -2379,7 +3348,7 @@ document.documentElement.classList.add('js');
         }
       }).catch(function () {
         setStatus('Connection interrupted while refreshing — reloading the preview page…', true);
-        window.location.assign('/dashboard?' + query);
+        window.location.assign(actionPath + '?' + query);
       }).finally(function () {
         target.setAttribute('aria-busy', 'false');
         target.classList.remove('is-updating');
@@ -2565,6 +3534,309 @@ document.documentElement.classList.add('js');
       });
     }
   } catch (_) {}
+
+
+  (function initWatchlistHelper() {
+    var gpuSel = document.querySelector('[data-watchlist-gpu]');
+    if (!gpuSel || !document.querySelector('.account-dashboard-page')) return;
+    var variantInput = document.querySelector('form[action="/dashboard/watchlist"] input[name="variant"]');
+    if (!variantInput) return;
+    var datalist = document.getElementById('watchlist-variants');
+    var hint = document.querySelector('[data-variant-hint]');
+    function syncVariants() {
+      var opt = gpuSel.options[gpuSel.selectedIndex];
+      if (!opt) return;
+      var variants = (opt.getAttribute('data-variants') || '').split(',').filter(Boolean);
+      var def = opt.getAttribute('data-default') || '';
+      if (datalist) {
+        datalist.textContent = '';
+        variants.forEach(function (v) {
+          var o = document.createElement('option');
+          o.value = v;
+          datalist.appendChild(o);
+        });
+      }
+      if (def) variantInput.value = def;
+      if (hint) {
+        hint.textContent = variants.length
+          ? 'Valid variants for ' + gpuSel.value + ': ' + variants.join(', ') + ' (default ' + def + ')'
+          : 'Choose a valid variant for this GPU';
+      }
+    }
+    gpuSel.addEventListener('change', syncVariants);
+    syncVariants();
+  })();
+
+  (function initLiveBoards() {
+    var boards = Array.prototype.slice.call(document.querySelectorAll('[data-live-board]'));
+    if (!boards.length) return;
+    var reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var inView = true;
+    var counted = {};
+    var fetching = false;
+    var POLL_MS = 15000;
+
+    function isoClock() {
+      try { return new Date().toISOString().slice(11, 19) + ' UTC'; } catch (_) { return '--:--:-- UTC'; }
+    }
+    function syncMotionClass() {
+      boards.forEach(function (b) {
+        b.classList.toggle('is-offscreen', document.hidden || !inView);
+      });
+    }
+    function tickClocks() {
+      if (document.hidden) return;
+      var now = Date.now();
+      boards.forEach(function (b) {
+        var clock = b.querySelector('[data-live-clock]');
+        if (clock) clock.textContent = isoClock();
+        var ageEl = b.querySelector('[data-live-age]');
+        var gen = b.getAttribute('data-generated-at') || '';
+        var t = Date.parse(gen);
+        if (ageEl && isFinite(t)) {
+          var sec = Math.max(0, Math.floor((now - t) / 1000));
+          ageEl.textContent = 'updated ' + sec + 's ago';
+        }
+      });
+      syncMotionClass();
+    }
+
+    function animateCounter(el, target) {
+      if (typeof target !== 'number' || !isFinite(target)) return;
+      var key = el.getAttribute('data-counter') || el.textContent;
+      var prevText = el.textContent || '0';
+      el.textContent = String(target);
+      if (reducedMotion || counted[key]) return;
+      counted[key] = true;
+      var from = parseInt(prevText, 10);
+      if (!isFinite(from)) from = 0;
+      var start = performance.now();
+      function step(ts) {
+        if (document.hidden) { el.textContent = String(target); return; }
+        var p = Math.min(1, (ts - start) / 650);
+        var eased = 1 - Math.pow(1 - p, 3);
+        el.textContent = String(Math.round(from + (target - from) * eased));
+        if (p < 1) window.requestAnimationFrame(step);
+      }
+      window.requestAnimationFrame(step);
+    }
+
+    function makeDelta(pct) {
+      var span = document.createElement('span');
+      span.className = 'delta-chip';
+      span.title = 'Change vs latest recorded fixing';
+      if (typeof pct !== 'number' || !isFinite(pct)) {
+        span.classList.add('delta-none');
+        span.title = 'No previous fixing recorded for this variant yet';
+        span.textContent = 'vs fixing: —';
+      } else if (pct > 0) {
+        span.classList.add('delta-up');
+        span.textContent = '▲ +' + pct.toFixed(2) + '%';
+      } else if (pct < 0) {
+        span.classList.add('delta-down');
+        span.textContent = '▼ ' + pct.toFixed(2) + '%';
+      } else {
+        span.textContent = pct.toFixed(2) + '%';
+      }
+      return span;
+    }
+
+    function rebuildTicker(track, ticker) {
+      if (!track || !Array.isArray(ticker)) return;
+      var groups = track.querySelectorAll('.ticker-group');
+      if (!groups.length) return;
+      var firstGroup = groups[0];
+      firstGroup.textContent = '';
+      for (var gi = 1; gi < groups.length; gi++) groups[gi].remove();
+      if (!ticker.length) {
+        var emptyItem = document.createElement('span');
+        emptyItem.className = 'ticker-item muted';
+        emptyItem.textContent = 'No comparable quotes right now — live verdicts load from /api/live/feed';
+        firstGroup.appendChild(emptyItem);
+        return;
+      }
+      ticker.forEach(function (r) {
+        var item = document.createElement('span');
+        item.className = 'ticker-item';
+        var strong = document.createElement('strong');
+        strong.className = 'mono';
+        strong.textContent = String(r.gpu || '') + ' ' + String(r.variant || '');
+        var price = document.createElement('span');
+        price.className = 'mono lime-text';
+        price.textContent = typeof r.pricePerHourUsd === 'number' ? '$' + r.pricePerHourUsd.toFixed(2) + '/h' : '—';
+        var prov = document.createElement('span');
+        prov.className = 'muted';
+        prov.textContent = r.provider ? String(r.provider) : '';
+        item.appendChild(strong);
+        item.appendChild(price);
+        item.appendChild(prov);
+        item.appendChild(makeDelta(r.deltaVsPrevFixingPct));
+        firstGroup.appendChild(item);
+      });
+      for (var i = 1; i < groups.length; i++) groups[i].remove();
+      var clone = firstGroup.cloneNode(true);
+      clone.setAttribute('aria-hidden', 'true');
+      track.appendChild(clone);
+    }
+
+    function rebuildSparkline(wrap, svgData, unavailable) {
+      if (!wrap) return;
+      if (unavailable) {
+        var box = document.createElement('div');
+        box.className = 'empty-state error-state';
+        box.setAttribute('role', 'status');
+        var strong = document.createElement('strong');
+        strong.textContent = 'Fixing history unavailable';
+        var p = document.createElement('p');
+        p.textContent = 'Stored fixing history could not be read. This is an error state, not an empty history; retry shortly.';
+        box.appendChild(strong); box.appendChild(p);
+        wrap.replaceChildren(box);
+        return;
+      }
+      var pts = svgData && Array.isArray(svgData.points) ? svgData.points.filter(function (p) {
+        return p && typeof p.pricePerHourUsd === 'number' && isFinite(p.pricePerHourUsd);
+      }) : [];
+      var ns = 'http://www.w3.org/2000/svg';
+      var svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('class', 'sparkline-svg');
+      svg.setAttribute('viewBox', '0 0 560 140');
+      svg.setAttribute('width', '100%');
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', 'H100 SXM cheapest hourly price across recorded fixings');
+      if (pts.length === 0) {
+        var t0 = document.createElementNS(ns, 'text');
+        t0.setAttribute('x', '16'); t0.setAttribute('y', '74');
+        t0.setAttribute('fill', '#9CA5B3'); t0.setAttribute('font-size', '13');
+        t0.textContent = 'No fixing points yet — recorded on server schedule';
+        svg.appendChild(t0);
+      } else if (pts.length === 1) {
+        var c1 = document.createElementNS(ns, 'circle');
+        c1.setAttribute('cx', '280'); c1.setAttribute('cy', '70'); c1.setAttribute('r', '5'); c1.setAttribute('fill', '#A3E635');
+        var t1 = document.createElementNS(ns, 'text');
+        t1.setAttribute('x', '292'); t1.setAttribute('y', '74'); t1.setAttribute('fill', '#D8DEE8'); t1.setAttribute('font-size', '12');
+        t1.textContent = '$' + pts[0].pricePerHourUsd.toFixed(2) + '/h (1 point)';
+        svg.appendChild(c1); svg.appendChild(t1);
+      } else {
+        var vals = pts.map(function (p) { return p.pricePerHourUsd; });
+        var minP = Math.min.apply(null, vals), maxP = Math.max.apply(null, vals);
+        if (Math.abs(maxP - minP) < 1e-9) { maxP += 0.05; minP -= 0.05; }
+        var coords = pts.map(function (p, i) {
+          var x = 14 + i * (532 / (pts.length - 1));
+          var y = 18 + (maxP - p.pricePerHourUsd) / (maxP - minP) * 104;
+          return x.toFixed(1) + ',' + y.toFixed(1);
+        });
+        var poly = document.createElementNS(ns, 'polyline');
+        poly.setAttribute('points', coords.join(' '));
+        poly.setAttribute('fill', 'none'); poly.setAttribute('stroke', '#A3E635'); poly.setAttribute('stroke-width', '2.5');
+        svg.appendChild(poly);
+      }
+      wrap.replaceChildren(svg);
+    }
+
+    function rebuildActivity(list, rows) {
+      if (!list) return;
+      list.textContent = '';
+      if (!Array.isArray(rows) || !rows.length) {
+        var empty = document.createElement('li');
+        empty.className = 'activity-empty muted';
+        empty.setAttribute('data-activity-empty', '');
+        empty.textContent = 'No public activity recorded yet. Real preview runs, quote challenges, receipts and fixings appear here — never demo events.';
+        list.appendChild(empty);
+        return;
+      }
+      var labels = { 'preview': 'Preview', 'quote-challenge': '402 challenge', 'receipt': 'Receipt', 'fixing': 'Fixing' };
+      rows.forEach(function (ev) {
+        var kind = String(ev.kind || 'event');
+        var li = document.createElement('li');
+        li.className = 'activity-row';
+        var badge = document.createElement('span');
+        badge.className = 'badge mono';
+        badge.textContent = labels[kind] || kind;
+        var desc = document.createElement('span');
+        desc.className = 'activity-desc';
+        if (ev.gpu) desc.textContent = String(ev.gpu) + (ev.variant ? ' ' + ev.variant : '');
+        else if (kind === 'fixing') desc.textContent = 'Fixing snapshot recorded';
+        else if (kind === 'receipt') desc.textContent = 'Settled x402 payment recorded';
+        else desc.textContent = kind;
+        var time = document.createElement('time');
+        time.className = 'mono muted small-note';
+        var at = String(ev.at || '');
+        time.setAttribute('datetime', at);
+        time.textContent = at;
+        li.appendChild(badge); li.appendChild(desc); li.appendChild(time);
+        list.appendChild(li);
+      });
+    }
+
+    function applyFeed(feed) {
+      if (!feed || typeof feed !== 'object') return;
+      var c = feed.counters || {};
+      boards.forEach(function (b) {
+        if (feed.generatedAt) b.setAttribute('data-generated-at', String(feed.generatedAt));
+        b.querySelectorAll('[data-counter]').forEach(function (el) {
+          animateCounter(el, c[el.getAttribute('data-counter')]);
+        });
+        var fixingUnavailable = feed.fixingAvailable === false;
+        rebuildTicker(b.querySelector('[data-ticker-track]'), feed.ticker);
+        rebuildSparkline(b.querySelector('[data-sparkline-wrap]'), feed.fixingSparkline, fixingUnavailable);
+        var note = b.querySelector('[data-sparkline-note]');
+        var spark = feed.fixingSparkline || {};
+        var pts = Array.isArray(spark.points) ? spark.points : [];
+        if (note) {
+          if (fixingUnavailable) {
+            note.textContent = 'Fixing history is unavailable right now (storage read error). This is an error state, not an empty history.';
+          } else {
+            var begins = spark.historyBeginsAt || (pts[0] && pts[0].recordedAt);
+            if (!pts.length) note.textContent = 'No H100 SXM fixing points recorded yet. The sparkline starts as soon as a fixing with an H100 SXM quote is stored; past dates are never backfilled.';
+            else if (pts.length === 1) note.textContent = 'History begins ' + (begins || 'first fixing') + ' — 1 H100 SXM fixing recorded so far (single point).';
+            else note.textContent = 'History begins ' + (begins || 'first fixing') + ' — showing ' + pts.length + ' recorded H100 SXM fixing points.';
+          }
+        }
+        var lf = b.querySelector('[data-latest-fixing]');
+        if (lf) {
+          if (fixingUnavailable) lf.textContent = 'Latest fixing: unavailable — fixing store could not be read';
+          else lf.textContent = feed.fixing && feed.fixing.recordedAt ? 'Latest fixing: ' + feed.fixing.recordedAt : 'Latest fixing: none recorded yet';
+        }
+        rebuildActivity(b.querySelector('[data-activity-list]'), feed.activity);
+      });
+      try { window.dispatchEvent(new CustomEvent('rackcite:feed-tick', { detail: { generatedAt: feed.generatedAt || '' } })); } catch (_) {}
+    }
+
+    function canRun() {
+      return !document.hidden && inView && navigator.onLine !== false;
+    }
+    function refresh() {
+      if (fetching || !canRun()) return;
+      fetching = true;
+      fetch('/api/live/feed', { headers: { 'Accept': 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) { if (data) applyFeed(data); })
+        .catch(function () {})
+        .then(function () { fetching = false; });
+    }
+
+    if ('IntersectionObserver' in window) {
+      var visibleBoards = new Set();
+      var io = new IntersectionObserver(function (entries) {
+        entries.forEach(function (en) {
+          if (en.isIntersecting) visibleBoards.add(en.target);
+          else visibleBoards.delete(en.target);
+        });
+        inView = visibleBoards.size > 0;
+        syncMotionClass();
+      }, { threshold: 0.01 });
+      boards.forEach(function (b) { io.observe(b); });
+    }
+    document.addEventListener('visibilitychange', function () {
+      syncMotionClass();
+      if (canRun()) refresh();
+    });
+    window.addEventListener('online', function () { if (canRun()) refresh(); });
+    tickClocks();
+    window.setInterval(tickClocks, 1000);
+    window.setInterval(refresh, POLL_MS);
+  })();
+
 })();
 "#;
 
@@ -2591,15 +3863,16 @@ mod tests {
     #[test]
     fn landing_has_wedge_verdict_rejected_and_evidence_states() {
         let replay = crate::compare::replay_example();
-        let html = landing_page(&replay, &[], "20000");
+        let empty_feed = json!({"generatedAt": fixed_now(), "ticker": [], "counters": {}, "activity": [], "fixing": null, "fixingSparkline": {"points": []}});
+        let html = landing_page(&replay, &[], "20000", None, &empty_feed);
         assert!(html.contains("Know the cheapest"));
         assert!(html.contains("GPU quote before you rent."));
         assert!(html.contains("GPU rental intelligence for agents"));
         assert!(html.contains("H100, H200, B200, A100, RTX 4090"));
         assert!(html.contains("39 GPU models (50 variants)"));
         assert!(html.contains("href=\"/api/catalog\""));
-        assert!(html.contains("href=\"/dashboard?gpu=RTX4090\""));
-        assert!(html.contains("href=\"/dashboard?gpu=H200\""));
+        assert!(html.contains("href=\"/console?gpu=RTX4090\""));
+        assert!(html.contains("href=\"/console?gpu=H200\""));
         assert!(html.contains("<div class=\"hero-chip hero-chip-a mono\">H100 · SXM</div>"));
         assert!(html.contains("Example snapshot · checked 2026-12-24 · not a live quote"));
         assert!(html.contains("Hyperstack"));
@@ -2656,7 +3929,7 @@ mod tests {
                 request_id: None,
             },
         ];
-        let with_evidence = landing_page(&replay, &populated, "20000");
+        let with_evidence = landing_page(&replay, &populated, "20000", None, &empty_feed);
         assert!(with_evidence.contains("per-GPU price from the HGX H100 node row"));
         assert!(with_evidence.contains("typical marketplace rate"));
         assert!(with_evidence.contains("$4.11"));
@@ -2798,10 +4071,13 @@ mod tests {
 
         let status = json!({});
         let spot_err = crate::parse_quote_params(Some("billing=spot")).unwrap_err();
-        let (dash_code, dash_html) = dashboard_page(
+        let empty_feed = json!({"generatedAt": fixed_now(), "ticker": [], "counters": {}, "activity": [], "fixing": null, "fixingSparkline": {"points": []}});
+        let (dash_code, dash_html) = console_page(
             Some("billing=spot"),
             &status,
             render_preview_error(&spot_err),
+            None,
+            &empty_feed,
         );
         assert_eq!(dash_code, StatusCode::BAD_REQUEST);
         assert!(dash_html.contains("spot/reserved quotes are not sourced yet"));
@@ -2809,10 +4085,12 @@ mod tests {
         let a100_params = crate::parse_quote_params(Some("gpu=A100")).unwrap();
         let a100_preview = crate::preview_from_comparison(&comparison, &a100_params);
         let a100_frag = render_preview_result(&a100_params, &a100_preview, "20000");
-        let (a100_code, a100_dash) = dashboard_page(
+        let (a100_code, a100_dash) = console_page(
             Some("gpu=A100"),
             &status,
             (StatusCode::OK, a100_frag.clone()),
+            None,
+            &empty_feed,
         );
         assert_eq!(a100_code, StatusCode::OK);
         assert!(a100_dash.contains("<option value=\"PCIe-80GB\" selected>PCIe-80GB</option>"));
@@ -2829,10 +4107,12 @@ mod tests {
         assert!(a100_dash.contains("aria-describedby=\"hours-help hours-error\""));
         assert!(a100_dash.contains("id=\"preview-status\""));
         assert!(partial.contains("data-verdict-key="));
-        let invalid_hours_dash = dashboard_page(
+        let invalid_hours_dash = console_page(
             Some("hours=0"),
             &status,
             render_preview_error("invalid hours"),
+            None,
+            &empty_feed,
         );
         assert!(invalid_hours_dash
             .1
@@ -2845,7 +4125,7 @@ mod tests {
 
         let xss_raw = Some("hours=%3Cscript%3Ealert(1)%3C/script%3E");
         let xss_err = crate::parse_quote_params(xss_raw).unwrap_err();
-        let (_, xss_html) = dashboard_page(xss_raw, &status, render_preview_error(&xss_err));
+        let (_, xss_html) = console_page(xss_raw, &status, render_preview_error(&xss_err), None, &empty_feed);
         assert!(!xss_html.contains("<script>alert(1)</script>"));
         assert!(xss_html.contains("&lt;script&gt;"));
     }
@@ -2871,7 +4151,7 @@ mod tests {
             }
         });
         let accuracy = crate::inference::accuracy_report_with_keys(None, None);
-        let html = perks_page(&fixture, &accuracy);
+        let html = perks_page(&fixture, &accuracy, None);
         assert!(html.contains("pending-approval"));
         assert!(html.contains("public-fallback"));
         assert!(html.contains("pending-key"));
@@ -2885,9 +4165,83 @@ mod tests {
     }
 
     #[test]
+    fn auth_dashboard_and_fixing_pages_escape_inputs_and_hide_secrets() {
+        let auth = auth_form_page(&AuthFormSpec {
+            is_signup: true,
+            csrf_token: "tok123",
+            error: Some("<script>x</script>"),
+            email_value: "a@b.com",
+            next: "/dashboard",
+            viewer: None,
+        });
+        assert!(auth.contains("/signup"));
+        assert!(auth.contains("tok123"));
+        assert!(!auth.contains("<script>x</script>"));
+        assert!(auth.contains("Console"));
+        assert!(!auth.contains("href=\"/perks\""));
+
+        let feed = json!({"generatedAt": fixed_now(), "ticker": [], "counters": {}, "activity": [], "fixing": null, "fixingAvailable": true, "fixingError": null, "fixingSparkline": {"points": []}});
+        let html = account_dashboard_page(&AccountPageData {
+            user: crate::accounts::User { id: "u1".into(), email: "u@example.com".into(), password_hash: "hash".into(), created_at: 1700000000 },
+            csrf_token: "csrf".into(),
+            usage: crate::accounts::UsageCounters::default(),
+            api_keys: vec![],
+            watchlist: vec![WatchlistRow {
+                item: crate::accounts::WatchlistItem {
+                    id: "w1".into(),
+                    user_id: "u1".into(),
+                    gpu: "H100".into(),
+                    variant: "SXM".into(),
+                    target_price_usd: 2.5,
+                    created_at: 1700000000,
+                },
+                cheapest_provider: Some("<img src=x onerror=alert(1)>".into()),
+                price_per_hour_usd: Some(2.25),
+            }],
+            history: vec![],
+            receipts: vec![],
+            created_key: Some("rc_live_once".into()),
+            notice: None,
+            error: None,
+            live_feed: feed.clone(),
+        });
+        assert!(html.contains("rc_live_once"));
+        assert!(html.contains("shown ONCE"));
+        assert!(html.contains("No mainnet receipts yet for this account"));
+        assert!(!html.contains("href=\"/perks\""));
+        // Member-since shows only the YYYY-MM-DD date, not the raw ISO timestamp.
+        assert!(html.contains("member since <span class=\"mono\">2023-11-14</span>"));
+        assert!(!html.contains("2023-11-14T"));
+        // Watchlist provider is escaped, and defaults come from the catalog (H100 SXM, not MI300X).
+        assert!(!html.contains("<img src=x onerror=alert(1)>"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(html.contains("<option value=\"H100\" data-variants=\"SXM,NVL,PCIe\" data-default=\"SXM\" selected>H100</option>"));
+        assert!(html.contains("name=\"variant\" list=\"watchlist-variants\" value=\"SXM\""));
+        assert!(html.contains("<option value=\"GH200\" data-variants=\"standard\" data-default=\"standard\">GH200</option>"));
+        assert!(!html.contains("data-variants=\"OAM\" data-default=\"OAM\" selected"));
+
+        let fix = fixing_page(&[], true, 3600, None, &feed);
+        assert!(fix.contains("History begins"));
+        assert!(fix.contains("no entries yet"));
+
+        let err_fix = fixing_error_page(3600, None);
+        assert!(err_fix.contains("Fixing history unavailable"));
+        assert!(err_fix.contains("fixing_unavailable"));
+        assert!(!err_fix.contains("no entries yet"));
+
+        let unavailable_feed = json!({"generatedAt": fixed_now(), "ticker": [], "counters": {}, "activity": [], "fixing": null, "fixingAvailable": false, "fixingError": "read failed", "fixingSparkline": {"points": []}});
+        let unavailable_board = live_board_section(&unavailable_feed);
+        assert!(unavailable_board.contains("Fixing history unavailable"));
+        assert!(unavailable_board.contains("unavailable — fixing store could not be read"));
+        let ok_empty_board = live_board_section(&feed);
+        assert!(ok_empty_board.contains("Latest fixing: none recorded yet"));
+        assert!(!ok_empty_board.contains("Fixing history unavailable"));
+    }
+
+    #[test]
     fn docs_and_receipts_html_are_complete_and_honest() {
         let accuracy = crate::inference::accuracy_report_with_keys(None, None);
-        let docs = docs_page(&accuracy, "20000");
+        let docs = docs_page(&accuracy, "20000", None);
         for expected in [
             TESTNET_TX,
             "This is not a mainnet payment.",
@@ -2912,13 +4266,16 @@ mod tests {
             "communityCloud",
             "92%..108%",
             "Lambda curated snapshots",
+            "HTTP 401 <code>invalid_api_key</code>",
+            "<td data-label=\"Error code\"><code>invalid_api_key</code></td>",
+            "fixingAvailable",
         ] {
             assert!(docs.contains(expected), "docs missing {expected}");
         }
         assert!(docs.contains("pending-approval"));
         assert!(!docs.to_lowercase().contains("perks"), "docs must not surface perks publicly");
 
-        let page = receipts_page(&[], "20000");
+        let page = receipts_page(&[], "20000", None);
         assert!(page.contains("No mainnet receipts yet"));
         assert!(page.contains("TESTNET-ONLY"));
         assert!(page.contains("This is not a mainnet payment."));
@@ -2930,5 +4287,13 @@ mod tests {
         assert!(docs.contains("id=\"docs-search-clear\""));
         assert!(docs.contains("id=\"docs-no-results\""));
         assert!(CSS.contains("[hidden] { display: none !important; }"));
+        // Long account email truncates and is hidden below 1100px while Logout stays visible.
+        assert!(CSS.contains(".nav-links a.nav-email"));
+        assert!(CSS.contains("text-overflow: ellipsis"));
+        assert!(CSS.contains("@media (max-width: 1100px)"));
+        assert!(CSS.contains(".nav-links a.nav-email { display: none; }"));
+        assert!(JS.contains("visibleBoards"));
+        assert!(JS.contains("fixingAvailable === false"));
+        assert!(JS.contains("No comparable quotes right now"));
     }
 }
