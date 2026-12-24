@@ -1,4 +1,5 @@
 mod analytics;
+mod catalog;
 mod compare;
 mod gateway;
 mod inference;
@@ -116,6 +117,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/api/preview", get(preview))
         .route("/api/replay", get(replay))
+        .route("/api/catalog", get(api_catalog))
         .route("/api/quote", get(quote))
         .route("/receipts", get(receipts_list))
         .route("/api/receipts", get(receipts_json))
@@ -335,6 +337,54 @@ async fn replay() -> impl IntoResponse {
     Json(compare::replay_example())
 }
 
+pub(crate) fn catalog_json() -> Value {
+    let curated = compare::load_curated_rows().unwrap_or_default();
+    let gpus: Vec<Value> = catalog::gpu_list()
+        .into_iter()
+        .map(|gpu| {
+            let variants: Vec<Value> = catalog::variants_for(gpu)
+                .into_iter()
+                .map(|v| {
+                    let mut live_providers: Vec<&str> = Vec::new();
+                    if v.runpod_id.is_some() {
+                        live_providers.push("RunPod (Secure/Community where offered)");
+                    }
+                    if v.vast_name.is_some() {
+                        live_providers.push("Vast.ai (cheapest verified listing)");
+                    }
+                    let mut curated_providers: Vec<String> = Vec::new();
+                    for row in &curated {
+                        if row.gpu == gpu
+                            && row.variant == v.variant
+                            && !curated_providers.contains(&row.provider)
+                        {
+                            curated_providers.push(row.provider.clone());
+                        }
+                    }
+                    json!({
+                        "variant": v.variant,
+                        "memoryGb": v.memory_gb,
+                        "liveProviders": live_providers,
+                        "curatedProviders": curated_providers,
+                    })
+                })
+                .collect();
+            json!({ "gpu": gpu, "variants": variants })
+        })
+        .collect();
+    let count = gpus.len();
+    json!({
+        "gpus": gpus,
+        "count": count,
+        "variantCount": catalog::CATALOG.len(),
+        "notes": "liveProviders lists live API mappings only (RunPod Secure/Community are emitted only where RunPod offers that cloud for the model; Vast.ai requires a gpu_name mapping and a memory-matching verified listing). curatedProviders lists providers with a sourced snapshot row in data/quotes.json for that exact gpu+variant. Lambda is curated-snapshot only where present in data/quotes.json (H100 SXM/PCIe, B200 SXM, GH200 standard, A100 SXM-40GB/PCIe-40GB, A10 standard, RTXA6000 standard, QuadroRTX6000 standard), or gateway-refreshed for H100; models without Lambda curated rows and without live listings may return an empty quotes array rather than an invented price."
+    })
+}
+
+async fn api_catalog() -> impl IntoResponse {
+    Json(catalog_json())
+}
+
 pub(crate) fn preview_json(now: &str, params: &QuoteParams) -> Value {
     let samples = [
         "sample-provider-a (redacted)",
@@ -385,7 +435,7 @@ pub(crate) fn preview_json(now: &str, params: &QuoteParams) -> Value {
         "cheapestProvider": null,
         "savingsVsMostExpensiveUsd": null,
         "notes": [
-            "Redacted free preview: exact prices, rankings, passages, and provider source URLs are omitted.",
+            "Redacted free preview: the two sample rows illustrate the response shape only and are not actual providers, prices, or a provider count for this GPU. Exact prices, rankings, passages, and provider source URLs are omitted; see GET /api/catalog for live/curated provider coverage per gpu+variant.",
             "See the free GET /api/replay example with exact sourcePassage passages and verifiable snapshotHash hashes (no payment required).",
             "Unlock full sourced comparable quotes with sourcePassage and snapshotHash for 0.02 USDC (20000 atomic units) on eip155:143 via GET /api/quote using x402 v2."
         ],
@@ -680,11 +730,13 @@ pub(crate) fn parse_quote_params(raw_query: Option<&str>) -> Result<QuoteParams,
     }
 
     let gpu_raw = found.get("gpu").map(String::as_str).unwrap_or("H100");
-    let gpu = if gpu_raw.eq_ignore_ascii_case("H100") {
-        "H100".to_string()
-    } else {
-        return Err("Parameter 'gpu' must be one of: H100".to_string());
+    let Some(canonical_gpu) = catalog::lookup_gpu(gpu_raw) else {
+        return Err(format!(
+            "Parameter 'gpu' must be one of: {}",
+            catalog::gpu_list().join(", ")
+        ));
     };
+    let gpu = canonical_gpu.to_string();
 
     let hours = match found.get("hours") {
         None => 168,
@@ -702,14 +754,22 @@ pub(crate) fn parse_quote_params(raw_query: Option<&str>) -> Result<QuoteParams,
         }
     };
 
-    let variant_raw = found.get("variant").map(String::as_str).unwrap_or("SXM");
-    let variant = if variant_raw.eq_ignore_ascii_case("SXM") {
-        "SXM".to_string()
-    } else if variant_raw.eq_ignore_ascii_case("PCIe") {
-        "PCIe".to_string()
-    } else {
-        return Err("Parameter 'variant' must be one of: SXM, PCIe".to_string());
+    let variants = catalog::variants_for(&gpu);
+    let allowed_variants = variants
+        .iter()
+        .map(|v| v.variant)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let variant_entry = match found.get("variant") {
+        Some(raw) => catalog::lookup_variant(&gpu, raw),
+        None => catalog::default_variant(&gpu),
     };
+    let Some(variant_entry) = variant_entry else {
+        return Err(format!(
+            "Parameter 'variant' is invalid for gpu={gpu}; allowed variants for {gpu} are: {allowed_variants}"
+        ));
+    };
+    let variant = variant_entry.variant.to_string();
 
     let billing_raw = found
         .get("billing")
@@ -768,10 +828,32 @@ pub(crate) fn form_decode(input: &str) -> String {
 }
 
 fn quote_parameters_schema() -> Value {
+    let gpus = catalog::gpu_list();
+    let mut all_variants: Vec<&str> = Vec::new();
+    for entry in catalog::CATALOG {
+        if !all_variants.contains(&entry.variant) {
+            all_variants.push(entry.variant);
+        }
+    }
+    let per_gpu: Vec<String> = gpus
+        .iter()
+        .map(|g| {
+            let list = catalog::variants_for(g)
+                .into_iter()
+                .map(|v| v.variant)
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{g}: {list}")
+        })
+        .collect();
+    let variant_desc = format!(
+        "Must be valid for the selected gpu (case-insensitive, spaces/hyphens/underscores normalized). Default is the first catalog variant for that gpu (H100 -> SXM, A100 -> PCIe-80GB, RTX4090 -> standard). Per-GPU variants: {}",
+        per_gpu.join("; ")
+    );
     json!([
-        { "name": "gpu", "in": "query", "schema": { "type": "string", "enum": ["H100"], "default": "H100" } },
+        { "name": "gpu", "in": "query", "description": "GPU model from the RackCite catalog (see GET /api/catalog). Case-insensitive; spaces, hyphens, and underscores are ignored.", "schema": { "type": "string", "enum": gpus, "default": "H100" } },
         { "name": "hours", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 168 } },
-        { "name": "variant", "in": "query", "schema": { "type": "string", "enum": ["SXM", "PCIe"], "default": "SXM" } },
+        { "name": "variant", "in": "query", "description": variant_desc, "schema": { "type": "string", "enum": all_variants, "default": "SXM" } },
         { "name": "billing", "in": "query", "schema": { "type": "string", "enum": ["on-demand"], "default": "on-demand" } }
     ])
 }
@@ -818,7 +900,7 @@ fn build_openapi() -> Value {
         "info": {
             "title": "RackCite API",
             "version": "1.0.0",
-            "description": "Sourced, comparable H100 GPU rental quotes paid via x402 (0.02 USDC on Monad mainnet eip155:143), plus server-rendered HTML UI routes.",
+            "description": "Sourced, comparable GPU rental quotes across a multi-model catalog (H100, H200, B200, A100, RTX 4090 and more) paid via x402 (0.02 USDC on Monad mainnet eip155:143), plus server-rendered HTML UI routes.",
         },
         "paths": {
             "/": {
@@ -867,10 +949,17 @@ fn build_openapi() -> Value {
                 }
             },
             "/api/replay": { "get": { "summary": "Free deterministic replay example with exact passages and hashes", "description": "RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52. Free fixed example comparison (no payment) with exact sourcePassage, sourcePassageKind, snapshotHash, snapshotHashAlgorithm and rejectedQuotes rows, plus wedge/verdict/proof links (live replay, unpaid mainnet 402 quote challenge with no mainnet payment claimed, receipts, and a testnet-only settlement on eip155:10143).", "responses": { "200": { "description": "Deterministic example comparison with exact passages and verifiable SHA-256 snapshot hashes" } } } },
+            "/api/catalog": {
+                "get": {
+                    "summary": "Free GPU and variant catalog with live-provider mappings",
+                    "description": "Returns {gpus:[{gpu, variants:[{variant, memoryGb, liveProviders, curatedProviders}]}], count, variantCount, notes} for all catalog GPUs and variants. liveProviders lists live RunPod/Vast.ai API mappings; curatedProviders lists sourced snapshot providers for that exact gpu+variant; Lambda rows are curated snapshots (or gateway-refreshed for H100).",
+                    "responses": { "200": { "description": "GPU catalog JSON with variants, memoryGb, and mapped live providers" } }
+                }
+            },
             "/api/quote": {
                 "get": {
-                    "summary": "Comparable sourced H100 quote comparison (x402 v2 paid)",
-                    "description": "Current sourced comparison; each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage) and snapshotHashAlgorithm.",
+                    "summary": "Comparable sourced GPU quote comparison (x402 v2 paid)",
+                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage) and snapshotHashAlgorithm. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
                     "parameters": quote_parameters_schema(),
                     "responses": {
                         "200": {
@@ -1018,7 +1107,22 @@ mod tests {
         assert!(parse_quote_params(Some("billing=spot")).is_err());
         assert!(parse_quote_params(Some("billing=reserved")).is_err());
 
-        assert!(parse_quote_params(Some("gpu=A100")).is_err());
+        let a100 = parse_quote_params(Some("gpu=A100")).unwrap();
+        assert_eq!(a100.gpu, "A100");
+        assert_eq!(a100.variant, "PCIe-80GB");
+
+        let rtx = parse_quote_params(Some("gpu=rtx-4090")).unwrap();
+        assert_eq!(rtx.gpu, "RTX4090");
+        assert_eq!(rtx.variant, "standard");
+
+        assert_eq!(
+            parse_quote_params(Some("gpu=A100&variant=sxm-80gb")).unwrap().variant,
+            "SXM-80GB"
+        );
+        assert!(parse_quote_params(Some("gpu=NOPE")).is_err());
+        assert!(parse_quote_params(Some("gpu=RTX4090&variant=SXM")).is_err());
+        assert!(parse_quote_params(Some("gpu=A100&variant=SXM")).is_err());
+        assert!(parse_quote_params(Some("gpu=H100&variant=SXM")).is_ok());
         assert!(parse_quote_params(Some("hours=0")).is_err());
         assert!(parse_quote_params(Some("hours=9000")).is_err());
         assert!(parse_quote_params(Some("hours=abc")).is_err());
@@ -1099,6 +1203,30 @@ mod tests {
             .contains("snapshotHash"));
         assert!(docs_html.contains("/api/replay"));
         assert!(docs_html.contains("priceCents"));
+        assert!(docs_html.contains("/api/catalog"));
+    }
+
+    #[test]
+    fn catalog_endpoint_and_openapi_enums_cover_catalog() {
+        let body = catalog_json();
+        assert_eq!(body["count"], 39);
+        let gpus = body["gpus"].as_array().unwrap();
+        assert_eq!(gpus.len(), 39);
+        let gh200 = gpus.iter().find(|g| g["gpu"] == "GH200").unwrap();
+        assert_eq!(gh200["variants"][0]["variant"], "standard");
+        assert!(gh200["variants"][0]["liveProviders"].as_array().unwrap().is_empty());
+        assert_eq!(gh200["variants"][0]["curatedProviders"][0], "Lambda");
+        let h100 = gpus.iter().find(|g| g["gpu"] == "H100").unwrap();
+        assert_eq!(h100["variants"][0]["variant"], "SXM");
+        assert!(h100["variants"][0]["liveProviders"][0].as_str().unwrap().starts_with("RunPod"));
+
+        let spec = build_openapi();
+        let gpu_enum = spec["paths"]["/api/quote"]["get"]["parameters"][0]["schema"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(gpu_enum.len(), 39);
+        assert!(gpu_enum.iter().any(|v| v == "RTX4090"));
+        assert!(spec["paths"]["/api/catalog"]["get"].is_object());
     }
 
     #[test]
@@ -1154,7 +1282,7 @@ mod tests {
         assert_eq!(body["inference"]["fallback"], false);
         assert!(body["researchGateway"]["gatewayUrl"].is_string());
         let spec = build_openapi();
-        for path in ["/api/replay", "/api/accuracy", "/admin/refresh-snapshot"] {
+        for path in ["/api/replay", "/api/accuracy", "/admin/refresh-snapshot", "/api/catalog"] {
             assert!(spec["paths"][path].is_object(), "missing OpenAPI path {path}");
         }
         for field in ["sourcePassage", "snapshotHash", "evidenceId", "requestId"] {

@@ -5,11 +5,13 @@ Base URL (live): `https://rackcite.sieralabs.com`
 Machine-readable spec: [`GET /openapi.json`](https://rackcite.sieralabs.com/openapi.json).
 Human docs page: [`GET /docs`](https://rackcite.sieralabs.com/docs).
 
-Before an agent rents an H100, RackCite tells it which comparable quote is
-cheapest right now — same variant, same billing mode, every row sourced and
-timestamped — for 0.02 USDC via x402 on Monad. "Right now" means the latest
-available sourced rows (live RunPod attempt, gateway evidence, or curated
-snapshot); check each row's `checkedAt` before renting.
+Before an agent rents a GPU, RackCite tells it which comparable quote is
+cheapest right now — same GPU, same variant, same billing mode, every row sourced
+and timestamped — for 0.02 USDC via x402 on Monad. The catalog covers **39 GPU
+models and 50 variants** (H100, H200, B200, A100, RTX 4090, and more). "Right now"
+means the latest available sourced rows (live RunPod GraphQL and live Vast.ai
+verified listings where mapped, gateway evidence, or curated Lambda snapshots);
+check each row's `checkedAt` before renting.
 
 ## Endpoints
 
@@ -24,7 +26,8 @@ snapshot); check each row's `checkedAt` before renting.
 | `GET` | `/docs` | Free | Human-readable API documentation |
 | `GET` | `/health` | Free | `{"ok":true,"service":"rackcite"}` |
 | `GET` | `/api/preview` | Free | Redacted sample comparison (no exact prices or passages) |
-| `GET` | `/api/replay` | Free | Deterministic example with exact passages, hashes, rejected rows |
+| `GET` | `/api/replay` | Free | Deterministic H100 SXM example with exact passages, hashes, rejected rows |
+| `GET` | `/api/catalog` | Free | GPU/variant catalog with memoryGb and mapped live providers (`{gpus, count, variantCount, notes}`) |
 | `GET` | `/api/quote` | x402 0.02 USDC | Current sourced comparable comparison + settlement receipt |
 | `GET` | `/status` | Free | Perk, RPC, inference, analytics, and research-gateway status (env presence only) |
 | `GET` | `/api/accuracy` | Free | Deterministic-baseline accuracy report; model accuracy not measured yet |
@@ -37,13 +40,57 @@ Used by `/api/preview`, `/api/quote`, `/dashboard`, and `/partials/preview`:
 
 | Parameter | Values | Default | Notes |
 | --- | --- | --- | --- |
-| `gpu` | `H100` | `H100` | Only H100 is sourced today |
+| `gpu` | Any of the 39 catalog GPUs (e.g. `H100`, `H200`, `B200`, `A100`, `RTX4090`, `MI300X`, `L40S`, `GH200`; full list via `GET /api/catalog`) | `H100` | Case-insensitive and normalized by stripping spaces/`-`/`_` (`rtx 4090`, `RTX-4090` → `RTX4090`); canonical GPU returned. Invalid → `400` listing all allowed GPUs |
 | `hours` | integer `1..=8760` | `168` | Totals are `pricePerHourUsd × hours` |
-| `variant` | `SXM`, `PCIe` | `SXM` | Only matching variants are ranked |
+| `variant` | Variants belonging to the selected `gpu` (`variants_for(gpu)`) | First catalog entry for `gpu` (`H100` → `SXM`, `A100` → `PCIe-80GB`, `RTX4090` → `standard`) | Only matching variants are ranked. Must match a variant of that GPU (`sxm-80gb` → `SXM-80GB`); mismatch (e.g. `gpu=RTX4090&variant=SXM`) → `400` listing allowed variants for that GPU |
 | `billing` | `on-demand` | `on-demand` | `spot`/`reserved` return `400` until comparable rows are sourced, so payment never settles for an empty comparison |
 
 Duplicate parameters are rejected. Invalid values return
 `400 {"error":"invalid_parameters","message":"..."}` before any payment step.
+
+## GPU catalog (`GET /api/catalog`)
+
+Free JSON describing `src/catalog.rs` (verified 2026-12-24 against RunPod GraphQL
+`gpuTypes` and the Vast.ai bundles API):
+
+```json
+{
+  "gpus": [
+    {
+      "gpu": "H100",
+      "variants": [
+        { "variant": "SXM", "memoryGb": 80, "providers": ["RunPod Secure", "RunPod Community", "Vast.ai"] },
+        { "variant": "NVL", "memoryGb": 94, "providers": ["RunPod Secure", "RunPod Community"] },
+        { "variant": "PCIe", "memoryGb": 80, "providers": ["RunPod Secure", "RunPod Community", "Vast.ai"] }
+      ]
+    }
+  ],
+  "count": 39,
+  "variantCount": 50
+}
+```
+
+`providers` lists live API mappings only (`RunPod Secure`/`RunPod Community`
+where `runpod_id` exists, `Vast.ai` where `vast_name` exists). Lambda is
+**curated-snapshot only** where curated rows exist in `data/quotes.json`:
+H100 SXM $4.89 / PCIe $3.79, and 1x GPU rows checked `2026-12-24T13:50:00Z` from
+`https://lambda.com/pricing` (`sourceType: "curated"`,
+`sourcePassageKind: "provider-page"`, `sourceUrl: "https://lambda.com/pricing"`):
+
+| GPU | Variant | $/h | Passage |
+| --- | --- | ---: | --- |
+| B200 | SXM | 7.99 | `NVIDIA B200 SXM6 180 GB ... PRICE/GPU/HR $7.99 (1x GPU instance)` |
+| GH200 | standard | 2.59 | `NVIDIA GH200 96 GB ... PRICE/GPU/HR $2.59 (1x GPU instance)` |
+| A100 | SXM-40GB | 1.99 | `NVIDIA A100 SXM 40 GB ... PRICE/GPU/HR $1.99 (1x GPU instance)` |
+| A100 | PCIe-40GB | 1.99 | `NVIDIA A100 PCIe 40 GB ... PRICE/GPU/HR $1.99 (1x GPU instance)` |
+| A10 | standard | 1.29 | `NVIDIA A10 24 GB ... PRICE/GPU/HR $1.29 (1x GPU instance)` |
+| RTXA6000 | standard | 1.09 | `NVIDIA A6000 48 GB ... PRICE/GPU/HR $1.09 (1x GPU instance)` |
+| QuadroRTX6000 | standard | 0.69 | `NVIDIA Quadro RTX 6000 24 GB ... PRICE/GPU/HR $0.69 (1x GPU instance)` |
+
+Catalog variants with no `runpod_id` and no `vast_name` (`GH200 standard`,
+`A10 standard`, `A100 PCIe-40GB`) are curated-only (Lambda rows above).
+Variants/models with no sourced curated or live row return an empty `quotes`
+array with `cheapestProvider: null` — RackCite never invents a price.
 
 ## x402 flow (`exact`, Monad mainnet)
 
@@ -67,6 +114,8 @@ Constants: network `eip155:143`, USDC asset
 BASE=https://rackcite.sieralabs.com
 
 curl -s "$BASE/api/preview?gpu=H100&hours=168&variant=SXM&billing=on-demand"
+curl -s "$BASE/api/catalog"
+curl -s "$BASE/api/preview?gpu=RTX4090"   # variant defaults to standard
 curl -s "$BASE/api/replay"
 curl -i -s "$BASE/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand"   # 402 challenge
 curl -s "$BASE/api/receipts"
@@ -98,13 +147,34 @@ Gateway-refreshed rows also carry `evidenceId`/`requestId` when present.
 
 ## Freshness
 
-- RunPod Secure/Community: live public GraphQL pricing is attempted per
-  paid request (short timeout); curated snapshot fallback on failure.
-- Lambda H100 SXM and Vast.ai typical rates: refreshed through the
-  research gateway every 6 hours when configured (evidence-backed rows,
-  `sourceType: "gateway-evidence"`); otherwise curated snapshot rows.
-- `/api/replay` is a fixed example snapshot checked 2026-12-24, labelled
-  `example: true` — it is not a live quote.
+- **RunPod Secure/Community (live GraphQL):** for any catalog variant with
+  `runpod_id`, RackCite queries `gpuTypes { id secureCloud communityCloud
+  securePrice communityPrice }` (5s timeout). It emits `RunPod Secure` only when
+  `secureCloud == true && securePrice > 0` and `RunPod Community` only when
+  `communityCloud == true && communityPrice > 0` (placeholder prices on
+  cloud-disabled tiers are never emitted). Fallback on failure: gateway rows
+  (where present) or curated RunPod rows in `data/quotes.json`.
+- **Vast.ai (live bundles API):** for any catalog variant with `vast_name`,
+  `GET https://console.vast.ai/api/v0/bundles/?q=<percent-encoded JSON>` (no API
+  key, 5s timeout) queries `verified=true`, `rentable=true`, `num_gpus=1`,
+  `gpu_name` exact, ordered by `dph_total` ascending. Offers are filtered to
+  `gpu_ram` (MB) within **92%..108%** of `memory_gb * 1024` (rejecting modded
+  48GB RTX 4090s and wrong-memory A100 SXM4 listings). The cheapest passing offer
+  is emitted as `Vast.ai` with exact `dph_total` (`sourceType: "live-api"`,
+  `sourcePassageKind: "live-api-field"`, passage `offers[id=...].dph_total = ...`).
+  It is the cheapest verified marketplace listing at check time (host varies),
+  **not a typical rate**. Fail-soft to gateway/curated Vast.ai rows on failure
+  or no passing offer.
+- **Overlay key:** gateway-refreshed rows, live RunPod rows, and live Vast.ai rows
+  all overlay/replace existing rows only when `provider + gpu + variant + billing`
+  match (case-insensitive). Unreturned RunPod tiers or non-matching rows are not
+  dropped by live refresh.
+- **Lambda / research gateway:** Lambda rows are curated `lambda.com/pricing`
+  snapshots (listed above), except Lambda H100 SXM and Vast.ai typical rates can
+  also be refreshed via the research gateway every 6 hours when configured
+  (`sourceType: "gateway-evidence"`).
+- `/api/replay` is a fixed H100 SXM example snapshot checked 2026-12-24, labelled
+  `example: true` — it is not a live quote and is unchanged.
 - Always confirm current rates and availability on each `sourceUrl`
   before renting. Totals cover GPU time only.
 

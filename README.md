@@ -11,9 +11,9 @@
 [![Monad](https://img.shields.io/badge/Monad-Mainnet%20%C2%B7%20Chain%20143-836EF9)](https://monad.xyz/)
 [![x402](https://img.shields.io/badge/x402-v2%20exact%20%C2%B7%200.02%20USDC-blue)](https://x402.org/)
 
-**Before an agent rents an H100, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad.**
+**Before an agent rents a GPU, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad.**
 
-"Right now" means the latest available sourced rows: live RunPod pricing is attempted per paid request, other rows come from gateway evidence or curated snapshots, so always check each row's `checkedAt` before renting.
+The catalog covers **39 GPU models and 50 variants** (H100, H200, B200, B300, A100, MI300X, MI350X, GH200, RTX 4090/5090, RTX PRO Blackwell, L40S, and more; browse [`GET /api/catalog`](https://rackcite.sieralabs.com/api/catalog)). "Right now" means the latest available sourced rows: live RunPod GraphQL and live Vast.ai verified bundles are attempted per paid request where mapped, and other rows come from gateway evidence or curated Lambda snapshots — always check each row's `checkedAt` before renting.
 
 Live: **[rackcite.sieralabs.com](https://rackcite.sieralabs.com)** ·
 [Dashboard](https://rackcite.sieralabs.com/dashboard) ·
@@ -23,7 +23,7 @@ Live: **[rackcite.sieralabs.com](https://rackcite.sieralabs.com)** ·
 [Receipts](https://rackcite.sieralabs.com/receipts) ·
 [Perks](https://rackcite.sieralabs.com/perks)
 
-RackCite is a paid H100 GPU rental quote comparison API plus a premium web UI, built in Rust with [axum](https://github.com/tokio-rs/axum) as a single binary (server-rendered HTML, embedded assets, no frontend build step), settled via [x402](https://x402.org/) on **Monad mainnet** (`eip155:143`).
+RackCite is a paid GPU rental quote comparison API (39 catalog GPU models, 50 variants — H100/H200/B200/A100/RTX 4090 and more) plus a premium web UI, built in Rust with [axum](https://github.com/tokio-rs/axum) as a single binary (server-rendered HTML, embedded assets, no frontend build step), settled via [x402](https://x402.org/) on **Monad mainnet** (`eip155:143`).
 
 An agent requests a quote for a specific GPU variant and billing mode, pays **0.02 USDC** through x402, and receives a comparable price comparison. Every quote row carries its own `sourceUrl`, `checkedAt` timestamp, exact `sourcePassage`, and a recomputable SHA-256 `snapshotHash`. Cheaper non-comparable rows (different variant or billing) are never ranked — they appear only in `rejectedQuotes` with reasons. A free redacted preview and a free fixed replay example with full passages and hashes are available without payment.
 
@@ -63,7 +63,7 @@ Each row in `quotes` (and in `rejectedQuotes`) includes:
 
 - `sourcePassage`: the evidence behind the price.
   - `provider-page` rows carry the verbatim provider passage (e.g. from a curated or replay snapshot).
-  - `live-api-field` rows carry the exact GraphQL field reference, e.g. `gpuTypes[id="NVIDIA H100 80GB HBM3"].securePrice = 4.39` or `...communityPrice = 2.69`.
+  - `live-api-field` rows carry the exact API field reference: RunPod GraphQL `gpuTypes[id="NVIDIA H100 80GB HBM3"].securePrice = 4.39` / `...communityPrice = 2.69`, or Vast.ai `offers[id=<id>].dph_total = <4dp> (gpu_name="...", gpu_ram=...MB, num_gpus=1, verified=true, rentable=true; cheapest verified listing, marketplace host varies)`.
   - If a curated row has no stored passage, RackCite synthesizes a deterministic summary (`{provider} {gpu} {variant} {billing}: ${price:.2} per GPU-hour (checked {checked_at}, source {source_url})`) and labels its kind `curated-snapshot` — generated text is never presented as a verbatim provider quote.
 - `sourcePassageKind`: `provider-page`, `live-api-field`, `curated-snapshot`, or `redacted` (preview only).
 - `snapshotHash` and `snapshotHashAlgorithm` (`"sha256"`): lowercase hex SHA-256 of the canonical UTF-8 string below. Anyone can recompute it to verify a quote has not been altered:
@@ -103,8 +103,9 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 | `GET` | `/perks` | Free | Perk/RPC/inference/analytics/gateway status page |
 | `GET` | `/health` | Free | Liveness check: `{"ok":true,"service":"rackcite"}` |
 | `GET` | `/api/preview` | Free | Redacted sample quote response (`sourcePassage: null`, redacted `snapshotHash`, no exact prices) |
-| `GET` | `/api/replay` | Free | Deterministic fixed example with exact passages, hashes, and rejected rows |
-| `GET` | `/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand` | x402 | `402` challenge unpaid; comparison + receipt once settled |
+| `GET` | `/api/replay` | Free | Deterministic fixed H100 SXM example with exact passages, hashes, and rejected rows |
+| `GET` | `/api/catalog` | Free | GPU catalog JSON `{gpus:[{gpu,variants:[{variant,memoryGb,providers}]}],count,variantCount}`; `providers` lists live RunPod/Vast.ai mappings only (Lambda is curated-only where present) |
+| `GET` | `/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand` | x402 | `402` challenge unpaid; comparison + receipt once settled (any catalog `gpu`/`variant` supported) |
 | `GET` | `/receipts` | Free | HTML page for browsers; original `{"receipts":[...]}` JSON for API clients (`?format=json\|html` override, `Vary: Accept`) |
 | `GET` | `/api/receipts` | Free | Always JSON `{"receipts":[...]}` |
 | `GET` | `/openapi.json` | Free | OpenAPI specification |
@@ -115,10 +116,19 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 
 Quote parameters:
 
-- `gpu` — GPU model, e.g. `H100`
-- `hours` — rental duration in hours, e.g. `168` (one week)
-- `variant` — GPU variant, e.g. `SXM` or `PCIe` (only matching variants are compared)
-- `billing` — `on-demand` only for now (spot/reserved are rejected with 400 until comparable rows are sourced, so payment never settles for an empty comparison)
+- `gpu` — GPU model from the catalog (default `H100`). Validated against `src/catalog.rs` with case-insensitive, space/hyphen/underscore-normalized matching (`rtx 4090`, `RTX-4090` → `RTX4090`). Invalid GPUs return `400` listing all allowed GPUs.
+- `hours` — rental duration in hours, e.g. `168` (one week); integer `1..=8760`.
+- `variant` — GPU variant valid for that GPU (`variants_for(gpu)`); only matching variants are compared. Default is the first catalog entry for the GPU: `H100` → `SXM`, `A100` → `PCIe-80GB`, `RTX4090` → `standard`. Mismatches (e.g. `gpu=RTX4090&variant=SXM`) return `400` listing allowed variants for that GPU.
+- `billing` — `on-demand` only for now (spot/reserved are rejected with 400 until comparable rows are sourced, so payment never settles for an empty comparison).
+
+### GPU catalog (`GET /api/catalog`, `src/catalog.rs`)
+
+- 39 unique GPUs, 50 `(gpu, variant)` entries with memory GB, optional `runpod_id`, and optional `vast_name` (`"-"`/null = no live mapping for that provider).
+- `/api/catalog` returns `{gpus:[{gpu, variants:[{variant, memoryGb, providers}]}], count, variantCount, notes}` where `providers` contains `"RunPod Secure"` and `"RunPod Community"` only when `runpod_id` is present, and `"Vast.ai"` only when `vast_name` is present.
+- **Live RunPod GraphQL** (`gpuTypes { id secureCloud communityCloud securePrice communityPrice }`, 5s timeout): emits `RunPod Secure` only if `secureCloud == true && securePrice > 0`, and `RunPod Community` only if `communityCloud == true && communityPrice > 0` — placeholder prices on unavailable clouds are never emitted.
+- **Live Vast.ai bundles API** (`GET https://console.vast.ai/api/v0/bundles/?q=<urlencoded json>`, no API key, 5s timeout): queries `verified=true`, `rentable=true`, `num_gpus=1`, exact `gpu_name`, ordered by `dph_total` ascending. Offers are filtered to `gpu_ram` (MB) within **92%..108%** of `memory_gb * 1024` (rejects modded 48GB RTX 4090s and 80GB offers for 40GB variants); the cheapest passing offer wins with full `f64` `dph_total` (output rounded to cents, exact 4dp in `sourcePassage`). This is the cheapest verified marketplace listing at check time (host varies), not a typical rate.
+- **Lambda curated snapshots** in `data/quotes.json` (`https://lambda.com/pricing`, `sourceType: curated`, `sourcePassageKind: provider-page`): H100 SXM $4.89 / PCIe $3.79 plus 1x GPU rows checked `2026-12-24T13:50:00Z` — B200 SXM $7.99, GH200 standard $2.59, A100 SXM-40GB $1.99, A100 PCIe-40GB $1.99, A10 standard $1.29, RTXA6000 standard $1.09, QuadroRTX6000 standard $0.69.
+- Live rows overlay curated/gateway rows only when `provider + gpu + variant + billing` match. Variants with neither `runpod_id` nor `vast_name` (`GH200 standard`, `A10 standard`, `A100 PCIe-40GB`) are curated-only (Lambda rows above); variants with no sourced row return an empty `quotes` array (`cheapestProvider: null`), never an invented price. Prices are never invented.
 
 ### Free replay example (`GET /api/replay`)
 
@@ -160,6 +170,10 @@ curl -s "$BASE/api/preview"
 
 # Free deterministic replay example (exact passages and snapshot hashes)
 curl -s "$BASE/api/replay"
+
+# GPU catalog and a non-H100 comparison
+curl -s "$BASE/api/catalog"
+curl -s "$BASE/api/preview?gpu=A100&hours=24&variant=SXM-80GB"
 
 # Unpaid request: returns HTTP 402 and PAYMENT-REQUIRED header
 curl -i -s "$BASE/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand"
@@ -206,7 +220,7 @@ Variable names only above — never commit values. `/status` reports presence la
 
 ## Snapshot refresh (research gateway)
 
-RackCite can refresh selected non-RunPod rows through a research gateway (`POST {RESEARCH_GATEWAY_URL}/v1/research/fetch`, authenticated with `Authorization: Bearer <key>` and `User-Agent: rackcite/0.1`) and persist them to a local JSON snapshot file. Refreshed rows overlay curated rows in quote comparisons when `provider` + `variant` + `billing` match (case-insensitive). RunPod live GraphQL pricing is unchanged.
+RackCite can refresh selected non-RunPod rows through a research gateway (`POST {RESEARCH_GATEWAY_URL}/v1/research/fetch`, authenticated with `Authorization: Bearer <key>` and `User-Agent: rackcite/0.1`) and persist them to a local JSON snapshot file. Refreshed rows overlay curated rows in quote comparisons when `provider` + `gpu` + `variant` + `billing` match (case-insensitive). Live RunPod GraphQL and live Vast.ai listings then overlay on the same `provider` + `gpu` + `variant` + `billing` key.
 
 ### Environment variables
 
@@ -311,13 +325,13 @@ The Docker image is multi-stage (`rust:1-slim` builder, `debian:bookworm-slim` r
 
 ## Architecture
 
-One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.rs` (router/handlers/OpenAPI), `ui.rs` (server-rendered premium UI, embedded owner assets + vendored Three.js hero), `compare.rs` (comparable-only ranking, hashes, live RunPod + curated fallback, replay), `gateway.rs` (research-gateway snapshot refresh), `x402.rs` (challenge + facilitator verify/settle), `receipts.rs` (atomic file-backed store), `perks.rs`, `inference.rs`, `analytics.rs`. Full diagram and data flow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). API reference: [docs/API.md](docs/API.md) and live [`/docs`](https://rackcite.sieralabs.com/docs).
+One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.rs` (router/handlers/OpenAPI/parameter validation), `catalog.rs` (39 GPUs / 50 variants catalog, fuzzy lookup, provider mappings), `ui.rs` (server-rendered premium UI, embedded owner assets + vendored Three.js hero), `compare.rs` (comparable-only ranking, hashes, live RunPod + live Vast.ai + curated fallback, replay), `gateway.rs` (research-gateway snapshot refresh), `x402.rs` (challenge + facilitator verify/settle), `receipts.rs` (atomic file-backed store), `perks.rs`, `inference.rs`, `analytics.rs`. Full diagram and data flow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). API reference: [docs/API.md](docs/API.md) and live [`/docs`](https://rackcite.sieralabs.com/docs).
 
 ## Limitations
 
-- **Quote freshness and availability:** Live RunPod public pricing is attempted with a short timeout. Non-RunPod rows come from research-gateway evidence (`sourceType: gateway-evidence`) when refreshed, otherwise a curated snapshot (RunPod Secure/Community, Vast.ai, Lambda, checked 2026-12-24). Always inspect `sourceType`, `sourceUrl`, `checkedAt`, `sourcePassage`, `snapshotHash`, and `evidenceId` (when present) per quote row.
-- **Comparability:** Rows are compared only when `variant` and `billing` match the request. Non-comparable rows are excluded from the ranking, returned under `rejectedQuotes` with `rejectionReasons`, and explained in `notes`.
-- **Market variance:** Listed prices do not guarantee inventory, regional availability, spot capacity, or identical network/storage terms at deploy time. Refreshed Vast.ai figures are Aliteq-reported typical on-demand values, and curated Vast.ai values are point-in-time snapshots; marketplace rates fluctuate by host.
+- **Quote freshness and availability:** Live RunPod public GraphQL (cloud-flag gated) and live Vast.ai verified bundles (RAM-filtered cheapest listing) are attempted with a 5s timeout where mapped. Other rows come from research-gateway evidence (`sourceType: gateway-evidence`) when refreshed, otherwise curated snapshots (RunPod/Vast H100 snapshots checked 2026-12-24; Lambda H100 and 1x GPU rows checked 2026-12-24). Always inspect `sourceType`, `sourceUrl`, `checkedAt`, `sourcePassage`, `snapshotHash`, and `evidenceId` (when present) per quote row.
+- **Comparability:** Rows are compared only when `gpu`, `variant`, and `billing` match the request. Non-comparable same-GPU rows are excluded from the ranking, returned under `rejectedQuotes` with `rejectionReasons`, and explained in `notes`. Some catalog variants have only Lambda curated rows or no rows at all (never filled with invented prices).
+- **Market variance:** Listed prices do not guarantee inventory, regional availability, spot capacity, or identical network/storage terms at deploy time. Live Vast.ai rows are one cheapest verified host listing at check time; refreshed Vast.ai figures from the gateway are Aliteq-reported typical on-demand values; curated Vast.ai values are point-in-time snapshots. Marketplace rates fluctuate by host.
 - **Settlement dependency:** Paid access requires a reachable facilitator and Monad mainnet settlement. Facilitator outages fail closed; RackCite never serves paid data without settlement.
 - **File-backed receipts:** Receipts are stored in a local JSON file (`RECEIPTS_FILE`), not a replicated database. Use durable storage in production.
 - **Status endpoint scope:** `/status` reflects environment configuration and fallback labels (`public-fallback`, `pending-approval`), not live RPC health checks or proof of third-party approval.
