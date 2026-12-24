@@ -134,12 +134,29 @@ Catalog variants with no `runpod_id` and no `vast_name` (`GH200 standard`,
 Variants/models with no sourced curated or live row return an empty `quotes`
 array with `cheapestProvider: null` — RackCite never invents a price.
 
-## x402 flow (`exact`, Monad mainnet)
+## x402 flow (`exact`, two rails: Monad primary, Base second)
 
-Constants: network `eip155:143`, USDC asset
-`0x754704Bc059F8C67012fEd69BC8A327a5aafb603` (6 decimals), EIP-712 domain
-`name: "USDC"`, `version: "2"`, price `20000` atomic units = `0.02 USDC`,
-`maxTimeoutSeconds: 300`.
+Unpaid `GET /api/quote` returns HTTP `402` with exactly two `accepts` entries:
+Monad mainnet `eip155:143` first (primary rail) and Base mainnet
+`eip155:8453` second, both scheme `exact`, amount `20000` atomic units
+(0.02 USDC), same EVM `payTo`, `maxTimeoutSeconds: 300`.
+
+- Monad: USDC asset `0x754704Bc059F8C67012fEd69BC8A327a5aafb603` (6 decimals),
+  EIP-712 domain `name: "USDC"`, `version: "2"`.
+- Base: USDC asset `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (6 decimals,
+  verified on-chain name "USD Coin", version "2", symbol "USDC"), EIP-712
+  domain `name: "USD Coin"`, `version: "2"`.
+
+The server routes by the payment payload's network (`paymentPayload.network`
+or `paymentPayload.accepted.network`), rejects unsupported networks (`400
+unsupported_network`) and requirement mismatches (`400
+payment_requirements_mismatch`) before any facilitator call, and uses the
+per-network facilitator (`FACILITATOR_URL` for Monad, `FACILITATOR_URL_BASE`
+for Base). Verify/settle failures, timeouts, and non-success responses fail
+closed with `402` and never return quote data. Receipts record `network`,
+`asset`, `txHash`, and a network-scoped `idempotencyKey`; a replayed payload on
+the same network returns `409 payment_replay_detected` before settlement.
+No settled Base payment is claimed until one is recorded on `/receipts`.
 
 1. Unpaid `GET /api/quote?...` returns HTTP `402` with a base64
    `PAYMENT-REQUIRED` header and the same x402 v2 JSON in the body.
@@ -370,6 +387,9 @@ claimed active.
 | --- | --- | --- |
 | `400` | `invalid_parameters` | Bad/duplicate quote parameters (incl. `spot`/`reserved` billing) |
 | `400` | `invalid_payment_signature` | Malformed `PAYMENT-SIGNATURE` header |
+| `400` | `unsupported_network` | Payment payload network is missing or not eip155:143 / eip155:8453 |
+| `400` | `payment_requirements_mismatch` | Payment payload network/scheme/asset/amount/payTo does not match selected rail |
+| `409` | `payment_replay_detected` | Payment payload already recorded on the same network |
 | `401` | `invalid_api_key` | Presented `X-API-Key`/Bearer key is unknown or revoked |
 | `401` | `unauthorized` | Wrong/missing admin token on `POST /admin/refresh-snapshot` |
 | `402` | `Payment required` | x402 challenge, or verify/settle failure (fails closed) |

@@ -21,6 +21,14 @@ pub struct Receipt {
     pub settled_at: String,
     #[serde(default = "default_status")]
     pub status: String,
+    /// Network-scoped idempotency/replay key ("<network>:<sha256>"); omitted
+    /// from JSON for legacy receipts without one.
+    #[serde(
+        default,
+        rename = "idempotencyKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idempotency_key: Option<String>,
 }
 
 fn default_status() -> String {
@@ -183,6 +191,7 @@ mod tests {
             resource: "http://localhost:4020/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand".to_string(),
             settled_at: x402::rfc3339_now(),
             status: "settled".to_string(),
+            idempotency_key: Some(format!("{}:deadbeef", x402::BASE_NETWORK)),
         };
         store.add(receipt.clone()).await.unwrap();
         store
@@ -208,6 +217,11 @@ mod tests {
         let value: Value = serde_json::from_str(&raw).unwrap();
         assert!(value.is_array());
         assert_eq!(value[0]["txHash"], json_str("0x1234567890abcdef"));
+        assert_eq!(value[0]["network"], json_str(x402::NETWORK));
+        assert_eq!(
+            value[0]["idempotencyKey"],
+            json_str(&format!("{}:deadbeef", x402::BASE_NETWORK))
+        );
         assert!(value[0].get("settledAt").is_some());
         assert!(value[0].get("tx_hash").is_none());
 

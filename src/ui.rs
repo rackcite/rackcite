@@ -544,7 +544,7 @@ fn layout_with_viewer(
   <div class="container footer-inner">
     <div class="footer-brand">
       <span class="footer-logo-tile"><img src="/assets/logo-mark.png" alt="RackCite logo"></span>
-      <div><strong>RackCite</strong><p class="muted">Sourced comparable GPU quotes across the full catalog. Every price cited, paid per query via x402 on Monad.</p></div>
+      <div><strong>RackCite</strong><p class="muted">Sourced comparable GPU quotes across the full catalog. Every price cited, paid per query via x402 on Monad (primary) or Base (second rail).</p></div>
     </div>
     <div class="footer-links">
       <a href="/pricing">Pricing</a>
@@ -807,7 +807,7 @@ pub(crate) fn landing_page(
   <div class="hero-copy">
     <div class="eyebrow-row"><span class="eyebrow">GPU rental intelligence for agents</span><span class="monad-badge mono">Monad · eip155:143</span></div>
     <h1>Know the cheapest <span class="lime-text">comparable</span> GPU quote before you rent.</h1>
-    <p class="hero-wedge">Before an agent rents an H100, H200, B200, A100, RTX 4090, or any of the {gpu_count} GPU models ({variant_count} variants) in the RackCite catalog, it tells you which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad. Explore the <a class="text-link" href="/api/catalog">full catalog JSON</a>, the public <a class="text-link" href="/console">preview console</a>, or your <a class="text-link" href="/dashboard">account dashboard</a>.</p>
+    <p class="hero-wedge">Before an agent rents an H100, H200, B200, A100, RTX 4090, or any of the {gpu_count} GPU models ({variant_count} variants) in the RackCite catalog, it tells you which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad (primary rail; Base eip155:8453 is the second rail). Explore the <a class="text-link" href="/api/catalog">full catalog JSON</a>, the public <a class="text-link" href="/console">preview console</a>, or your <a class="text-link" href="/dashboard">account dashboard</a>.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="/console">Open preview console</a>
       <a class="btn btn-secondary" href="/dashboard">My dashboard</a>
@@ -846,7 +846,7 @@ pub(crate) fn landing_page(
   <ol class="steps-grid">
     <li class="panel step-card"><span class="step-num mono">01 · ASK</span><h3>Ask for a GPU</h3><p><code>GET /api/preview?gpu=H100&amp;variant=SXM&amp;hours=168</code></p><p class="muted">Free real cheapest verdict, limited fields.</p></li>
     <li class="panel step-card"><span class="step-num mono">02 · COMPARE</span><h3>Compare comparable-only</h3><p><code>same variant · same billing · sourced</code></p><p class="muted">Cheaper non-comparable rows are rejected with reasons, never ranked.</p></li>
-    <li class="panel step-card"><span class="step-num mono">03 · PAY</span><h3>Pay the 402</h3><p><code>GET /api/quote → 402 → 0.02 USDC</code></p><p class="muted">x402 v2 exact on Monad. No account required to pay; optional API keys link usage.</p></li>
+    <li class="panel step-card"><span class="step-num mono">03 · PAY</span><h3>Pay the 402</h3><p><code>GET /api/quote → 402 → 0.02 USDC</code></p><p class="muted">x402 v2 exact on Monad (primary, eip155:143) or Base (second rail, eip155:8453). No account required to pay; optional API keys link usage.</p></li>
     <li class="panel step-card"><span class="step-num mono">04 · VERIFY</span><h3>Verify the receipt</h3><p><code>receipt.txHash → Monad RPC</code></p><p class="muted">Source passage + SHA-256 snapshot hash recompute from the row.</p></li>
   </ol>
 </section>
@@ -1290,7 +1290,7 @@ pub(crate) fn render_preview_result(
 
   <section class="panel preview-panel" aria-labelledby="locked-title">
     <div class="preview-head"><div><span class="eyebrow">Limited by design</span><h3 id="locked-title">What stays locked in the free preview</h3></div><span class="badge mono">locked</span></div>
-    <p class="muted">The free preview is limited to the real cheapest comparable verdict above. These items require paid <code>GET /api/quote</code> (0.02 USDC via x402 on <code>eip155:143</code>):</p>
+    <p class="muted">The free preview is limited to the real cheapest comparable verdict above. These items require paid <code>GET /api/quote</code> (0.02 USDC via x402 on <code>eip155:143</code> Monad primary, or <code>eip155:8453</code> Base second rail):</p>
     <ul class="passage-list plain-list">{locked_items}</ul>
   </section>
 
@@ -1302,7 +1302,7 @@ pub(crate) fn render_preview_result(
       <div class="paid-terms">
         <div><span>Price</span><strong class="mono lime-text">0.02 USDC</strong></div>
         <div><span>Atomic amount</span><strong class="mono">{price_atomic} atomic</strong></div>
-        <div><span>Network</span><strong class="mono">eip155:143</strong> <span class="monad-badge">Monad</span></div>
+        <div><span>Network</span><strong class="mono">eip155:143</strong> <span class="monad-badge">Monad</span> <span class="muted">primary · Base eip155:8453 second</span></div>
       </div>
     </div>
     <div class="paid-actions">
@@ -1782,7 +1782,7 @@ pub(crate) fn pricing_page(viewer: Option<&PageViewer>) -> String {
         r##"<section class="page-head">
   <span class="eyebrow">Pricing · honest and pay-per-call</span>
   <h1>Free preview. 0.02 USDC per paid verdict. No subscriptions.</h1>
-  <p class="lead">RackCite charges per request via x402 on Monad mainnet (eip155:143). There is no checkout, no recurring plan, and no fake buy button — only the free preview, the x402 paid endpoint, and a price-alert waitlist that is not live yet.</p>
+  <p class="lead">RackCite charges per request via x402 on Monad mainnet (eip155:143, primary rail) or Base mainnet (eip155:8453, second rail). There is no checkout, no recurring plan, and no fake buy button — only the free preview, the x402 paid endpoint, and a price-alert waitlist that is not live yet.</p>
 </section>
 
 <section class="section-block" aria-labelledby="tiers-title">
@@ -1804,7 +1804,7 @@ pub(crate) fn pricing_page(viewer: Option<&PageViewer>) -> String {
       <span class="badge badge-violet">Paid · x402</span>
       <h3>Full cited verdict</h3>
       <p class="pricing-price mono">0.02 USDC <small>/ call</small></p>
-      <p class="muted">Pay-per-call via x402 v2 exact on Monad mainnet (eip155:143). No subscription, no account required.</p>
+      <p class="muted">Pay-per-call via x402 v2 exact on Monad mainnet (eip155:143, primary) or Base mainnet (eip155:8453, second rail, same payTo). No subscription, no account required.</p>
       <ul>
         <li>Full ranked comparison for the exact variant and billing</li>
         <li>Source URLs, verbatim passages, snapshot hashes</li>
@@ -1832,7 +1832,8 @@ pub(crate) fn pricing_page(viewer: Option<&PageViewer>) -> String {
   <div class="section-heading"><div><span class="eyebrow">Details</span><h2 id="pricing-faq-title">What you pay and what you get</h2></div></div>
   <div class="panel">
     <ul class="plain-list">
-      <li><strong>Paid endpoint:</strong> <code>GET /api/quote?gpu=H100&amp;variant=SXM&amp;hours=168&amp;billing=on-demand</code> returns HTTP 402 with x402 v2 payment requirements until paid (0.02 USDC, 20000 atomic units on Monad eip155:143).</li>
+      <li><strong>Paid endpoint:</strong> <code>GET /api/quote?gpu=H100&amp;variant=SXM&amp;hours=168&amp;billing=on-demand</code> returns HTTP 402 with x402 v2 payment requirements until paid: two accepts entries, Monad eip155:143 first (primary) and Base eip155:8453 second, both 0.02 USDC (20000 atomic units), same payTo.</li>
+      <li><strong>Two rails:</strong> Monad stays the headline rail; Base USDC is accepted alongside it. No settled Base payment is claimed until one is recorded on <a class="text-link" href="/receipts">/receipts</a>.</li>
       <li><strong>No subscription:</strong> there is no recurring billing, no plan checkout, and no stored card. Each paid call settles separately via x402.</li>
       <li><strong>Freshness SLA:</strong> paid verdicts require a fresh live-api row (60 minutes); curated rows are labelled with their checked date and excluded after 30 days.</li>
       <li><strong>Alerts:</strong> price alerts are a waitlist only — not a live feature. Joining does not subscribe you to anything yet.</li>
@@ -1875,9 +1876,13 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
         ("GET", "/api/preview", "Free", "application/json", "Free limited preview JSON (limited: true): real cheapest comparable verdict and cheapest row only (provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable, freshness); full ranking, other provider prices, and source details locked. Freshness SLA: live-api rows older than 60 minutes are stale and excluded; curated rows are labelled curated with checkedDate and excluded after 30 days."),
         ("GET", "/api/catalog", "Free", "application/json", "GPU and variant catalog ({gpus:[{gpu,variants:[{variant,memoryGb,liveProviders,curatedProviders}]}],count,variantCount,notes}); liveProviders lists live RunPod/Vast.ai mappings, curatedProviders lists sourced snapshot providers per gpu+variant, Lambda is curated-snapshot only where listed."),
         ("GET", "/api/replay", "Free", "application/json", "Deterministic 168h H100 SXM on-demand example snapshot checked 2026-12-24 with exact passages, hashes, rejectedQuotes, and proof links."),
-        ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED. Settled responses include receipt, freshness on verdict/rows, and PAYMENT-RESPONSE. Refuses with HTTP 503 no_fresh_live_rows before settlement when no fresh live-api row exists (not charged)."),
+        ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED with two accepts entries (Monad eip155:143 first, Base eip155:8453 second, same payTo). Per-network facilitator routing; fail-closed on mismatch/unsupported network/facilitator error; network-scoped replay key (409 payment_replay_detected). Settled responses include receipt with network + txHash, freshness on verdict/rows, and PAYMENT-RESPONSE. Refuses with HTTP 503 no_fresh_live_rows before settlement when no fresh live-api row exists (not charged)."),
         ("GET", "/status", "Free", "application/json", "combined_status_json(): perk keys plus inference, analytics, and researchGateway (env presence only)."),
-        ("GET", "/api/accuracy", "Free", "application/json", "Live accuracy_report(): deterministic baseline metrics and model status with modelAccuracy null until measured."),
+        ("GET", "/api/accuracy", "Free", "application/json", "Inference accuracy_report(): deterministic baseline metrics and model status with modelAccuracy null until measured. Distinct from /api/verdict-accuracy."),
+        ("GET", "/accuracy", "Free", "text/html", "Verdict-accuracy log page: periodic snapshot and later recheck of the quoted cheapest verdict, hash-chained from zero with honest empty state."),
+        ("GET", "/api/verdict-accuracy", "Free", "application/json", "Verdict-accuracy log JSON: chainValid, snapshotCount, recheckCount, holdsCount, accuracy (null until first recheck), historyBeginsAt, intervalSecs, records[]."),
+        ("GET", "/pricing", "Free", "text/html", "Honest pricing tiers: free limited preview, 0.02 USDC per-call paid verdict via x402, and price-alert waitlist (not live yet)."),
+        ("POST", "/api/waitlist", "Free (rate limited)", "application/json", "Join the price-alert waitlist (email, intent=price_alert, optional gpu/variant/provider). Append-only JSONL in WAITLIST_FILE mode 0600; 5 requests per IP per 10 min; duplicate returns alreadyRegistered:true; no GET listing."),
         ("GET", "/health", "Free", "application/json", "Liveness check {\"ok\":true,\"service\":\"rackcite\"}."),
         ("POST", "/admin/refresh-snapshot", "Admin token", "application/json", "Manual fail-soft refresh of Lambda SXM and Vast.ai typical rows; x-admin-token or Authorization: Bearer."),
         ("GET", "/mcp", "Free", "application/json", "MCP endpoint description (GET with Accept: text/event-stream returns 405)."),
@@ -1904,14 +1909,21 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
     let error_rows = [
         ("400", "invalid_parameters", "Query validation failed on /api/preview, /api/quote, /console, or /partials/preview (gpu not in catalog, variant not allowed for that gpu, bad hours/billing, or duplicate parameter). Message lists allowed GPUs or allowed variants for the chosen GPU. Quote rejects before 402 payment."),
         ("400", "invalid_payment_signature", "/api/quote PAYMENT-SIGNATURE header was missing/oversized for decoding, not valid base64, not JSON, or not an object."),
-        ("402", "Payment required (body field error)", "Unpaid or denied /api/quote. Carries base64 PAYMENT-REQUIRED header and matching JSON body (x402Version 2, scheme exact, network eip155:143, amount 20000). Facilitator verify/settle failure also fails closed with 402 and no quote data."),
+        ("402", "Payment required (body field error)", "Unpaid or denied /api/quote. Carries base64 PAYMENT-REQUIRED header and matching JSON body (x402Version 2, scheme exact, two accepts entries: Monad eip155:143 first and Base eip155:8453 second, amount 20000, same payTo). Facilitator verify/settle failure also fails closed with 402 and no quote data."),
+        ("400", "unsupported_network", "PAYMENT-SIGNATURE payload named a network other than eip155:143 (Monad primary) or eip155:8453 (Base second), or omitted the network. No verify/settle attempted."),
+        ("400", "payment_requirements_mismatch", "PAYMENT-SIGNATURE payload network/asset/amount/payTo/scheme did not match the selected rail requirements. No verify/settle attempted."),
+        ("409", "payment_replay_detected", "PAYMENT-SIGNATURE payload was already recorded on the same network (network-scoped idempotency key). No settlement attempted."),
         ("401", "unauthorized", "POST /admin/refresh-snapshot with wrong token, or invalid login credentials (HTML form with a generic message)."),
         ("401", "invalid_api_key", "Invalid or revoked API key presented via X-API-Key or Authorization: Bearer rc_... on /api/preview, /api/quote, or /partials/preview. JSON body {error:\"invalid_api_key\", message:\"Invalid or revoked API key\"}."),
         ("403", "csrf_rejected", "POST form missing or invalid CSRF token (_csrf field plus rackcite_csrf cookie for anonymous forms, or session-bound token when logged in)."),
-        ("429", "rate_limited", "Login or signup rate limit exceeded (in-memory per-instance counter, resets on restart)."),
+        ("429", "rate_limited", "Login, signup, or waitlist rate limit exceeded (in-memory per-instance counter, resets on restart)."),
         ("503", "admin_not_configured", "POST /admin/refresh-snapshot called when SNAPSHOT_ADMIN_TOKEN is not configured on the server."),
         ("503", "no_fresh_live_rows", "Paid GET /api/quote refused because no live-api price row fresher than 60 minutes exists. The payment signature was verified (non-charging) but settlement was never called, so charged:false and settlementAttempted:false; free /api/preview still shows labelled curated rows when available."),
         ("404", "not_found", "Unknown route; JSON body {error:\"not_found\", message:\"Route not found\"}."),
+        ("400", "invalid_email", "POST /api/waitlist rejected the email address (server-side validation)."),
+        ("400", "invalid_context", "POST /api/waitlist rejected a gpu/variant/provider context field (invalid characters or too long)."),
+        ("500", "waitlist_unavailable", "POST /api/waitlist could not append the waitlist record to WAITLIST_FILE."),
+        ("500", "verdict_accuracy_unavailable", "GET /api/verdict-accuracy could not read VERDICT_ACCURACY_FILE."),
         ("500", "receipts_unavailable", "Receipt store could not be read on /receipts or /api/receipts (JSON returns this code; HTML Accept renders a 500 error page)."),
     ]
     .into_iter()
@@ -1982,25 +1994,25 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
     <a href="/api/catalog" data-search="catalog gpu variants providers">GPU Catalog JSON ↗</a>
     <a href="/status" data-search="status json health">Live Status JSON ↗</a>
   </nav>
-  <p class="docs-side-note mono">0.02 USDC · Monad eip155:143<br>x402 v2 · scheme exact</p>
+  <p class="docs-side-note mono">0.02 USDC · Monad eip155:143 primary<br>Base eip155:8453 second · x402 v2 exact</p>
 </aside>
 <div class="docs-main">
 <section class="page-head docs-hero" id="overview">
   <span class="eyebrow">Documentation</span>
   <h1>RackCite API &amp; agent guide</h1>
-  <p class="lead">Sourced comparable GPU rental quotes across {gpu_count} catalog GPU models ({variant_count} variants) paid per request via x402 on Monad mainnet. Machine-readable OpenAPI 3.1: <a class="text-link" href="/openapi.json">/openapi.json</a>; GPU catalog JSON: <a class="text-link" href="/api/catalog">/api/catalog</a>.</p>
+  <p class="lead">Sourced comparable GPU rental quotes across {gpu_count} catalog GPU models ({variant_count} variants) paid per request via x402 on Monad mainnet (eip155:143, primary rail) or Base mainnet (eip155:8453, second rail). Machine-readable OpenAPI 3.1: <a class="text-link" href="/openapi.json">/openapi.json</a>; GPU catalog JSON: <a class="text-link" href="/api/catalog">/api/catalog</a>.</p>
   <div class="cta-row"><a class="btn btn-primary" href="/console">Public console (no login)</a><a class="btn btn-secondary" href="/dashboard">Account dashboard</a><a class="btn btn-ghost" href="/fixing">Fixing history</a></div>
 </section>
 
 <section class="section-block" id="x402-flow" aria-labelledby="flow-title">
-  <div class="section-heading"><div><span class="eyebrow">Payment protocol</span><h2 id="flow-title">x402 v2 exact flow</h2></div><span class="monad-badge mono">Monad eip155:143</span></div>
+  <div class="section-heading"><div><span class="eyebrow">Payment protocol</span><h2 id="flow-title">x402 v2 exact flow</h2></div><span class="monad-badge mono">Monad eip155:143 primary · Base eip155:8453 second</span></div>
   <div class="prose-panel panel">
-    <p>Paid endpoint: <code>GET /api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</code>. Price is <strong>0.02 USDC</strong> (<code>{price_atomic}</code> atomic units, 6 decimals) on Monad mainnet <code>eip155:143</code>, scheme <code>exact</code>. USDC asset <code>0x754704Bc059F8C67012fEd69BC8A327a5aafb603</code>, EIP-712 domain <code>name: "USDC"</code>, <code>version: "2"</code>, maxTimeoutSeconds 300.</p>
+    <p>Paid endpoint: <code>GET /api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</code>. Price is <strong>0.02 USDC</strong> (<code>{price_atomic}</code> atomic units, 6 decimals), scheme <code>exact</code>, offered on two rails with the same EVM <code>payTo</code>. <strong>Monad mainnet <code>eip155:143</code> is primary:</strong> USDC asset <code>0x754704Bc059F8C67012fEd69BC8A327a5aafb603</code>, EIP-712 domain <code>name: "USDC"</code>, <code>version: "2"</code>. <strong>Base mainnet <code>eip155:8453</code> is the second rail:</strong> USDC asset <code>0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913</code>, EIP-712 domain <code>name: "USD Coin"</code>, <code>version: "2"</code>. maxTimeoutSeconds 300.</p>
     <ol class="doc-steps">
-      <li><strong>Unpaid request:</strong> receive HTTP <code>402</code> with base64 <code>PAYMENT-REQUIRED</code> header and a matching JSON body containing <code>x402Version: 2</code> and <code>accepts</code> requirements.</li>
+      <li><strong>Unpaid request:</strong> receive HTTP <code>402</code> with base64 <code>PAYMENT-REQUIRED</code> header and a matching JSON body containing <code>x402Version: 2</code> and exactly two <code>accepts</code> entries: Monad <code>eip155:143</code> first, Base <code>eip155:8453</code> second.</li>
       <li><strong>Sign:</strong> build and sign the EIP-712 USDC payment payload with an x402 client, then retry with header <code>PAYMENT-SIGNATURE: base64(JSON.stringify(paymentPayload))</code>.</li>
-      <li><strong>Verify and settle:</strong> RackCite posts <code>x402Version: 2</code>, <code>paymentPayload</code>, and <code>paymentRequirements</code> to the facilitator <code>/verify</code> and <code>/settle</code> endpoints. It fails closed: any verify/settle failure or non-success returns another <code>402</code> and never returns paid quotes.</li>
-      <li><strong>Settled response:</strong> returns the comparison JSON plus a <code>receipt</code> object, and the base64 <code>PAYMENT-RESPONSE</code> header carries the facilitator settle result. Before settling, a <code>settlement_attempted</code> record is persisted so ambiguous timeouts can be reconciled.</li>
+      <li><strong>Verify and settle:</strong> RackCite routes by the payment payload's network, rejects unsupported networks and mismatched asset/amount/payTo before any facilitator call, then posts <code>x402Version: 2</code>, <code>paymentPayload</code>, and the selected rail's <code>paymentRequirements</code> to that network's facilitator <code>/verify</code> and <code>/settle</code> endpoints. It fails closed on either rail: any verify/settle failure, timeout, or non-success returns another <code>402</code> and never returns paid quotes. Replay/idempotency keys are network-scoped; a duplicate payload returns <code>409 payment_replay_detected</code> before settlement.</li>
+      <li><strong>Settled response:</strong> returns the comparison JSON plus a <code>receipt</code> object recording the settled <code>network</code> and <code>txHash</code>, and the base64 <code>PAYMENT-RESPONSE</code> header carries the facilitator settle result. Before settling, a <code>settlement_attempted</code> record is persisted so ambiguous timeouts can be reconciled. No Base settlement is claimed until one is actually recorded.</li>
     </ol>
   </div>
 </section>
