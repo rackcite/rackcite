@@ -1631,8 +1631,29 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
     let snapshot_count = summary.get("snapshotCount").and_then(Value::as_u64).unwrap_or(0);
     let recheck_count = summary.get("recheckCount").and_then(Value::as_u64).unwrap_or(0);
     let holds_count = summary.get("holdsCount").and_then(Value::as_u64).unwrap_or(0);
+    let pending_count = summary.get("pendingSnapshotCount").and_then(Value::as_u64).unwrap_or(0);
+    let resolved_count = summary.get("resolvedSnapshotCount").and_then(Value::as_u64).unwrap_or(0);
     let interval = summary.get("intervalSecs").and_then(Value::as_u64).unwrap_or(3600);
     let chain_valid = summary.get("chainValid").and_then(Value::as_bool).unwrap_or(false);
+    let scope = &summary["scope"];
+    let catalog_variants = scope.get("catalogVariantCount").and_then(Value::as_u64).unwrap_or(50);
+    let scope_variants = scope.get("scopeVariantCount").and_then(Value::as_u64).unwrap_or(catalog_variants);
+    let variants_with_snapshots = scope.get("variantsWithSnapshots").and_then(Value::as_u64).unwrap_or(0);
+    let variants_with_rechecks = scope.get("variantsWithRechecks").and_then(Value::as_u64).unwrap_or(0);
+    let first_full_scope = scope.get("firstFullScopeAt").and_then(Value::as_str);
+    let scope_copy = match first_full_scope {
+        Some(at) => format!(
+            "Full-catalog verdict accuracy covers all {scope_variants} catalog variants at 168h on-demand since {at}; earlier history covers only H100 SXM on-demand 168h and remains valid and counted. No history is backfilled."
+        ),
+        None => format!(
+            "Verdict accuracy is configured for all {scope_variants} catalog variants at 168h on-demand; the first full-catalog snapshots appear on the next hourly tick. Earlier history covers only H100 SXM on-demand 168h and remains valid and counted. No history is backfilled."
+        ),
+    };
+    let small_sample_note = if summary.get("smallSample").and_then(Value::as_bool) == Some(true) {
+        " · small sample (n < 5)"
+    } else {
+        ""
+    };
     let chain_badge = if chain_valid {
         "<span class=\"badge badge-lime\">chain valid</span>".to_string()
     } else {
@@ -1643,11 +1664,12 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
         summary.get("accuracy").and_then(Value::as_f64),
     ) {
         (Some(pct), Some(frac)) => format!(
-            "<strong class=\"mono\">{pct:.2}%</strong> <span class=\"muted\">({holds}/{total} holding · ratio {frac:.4})</span>",
+            "<strong class=\"mono\">{pct:.2}%</strong> <span class=\"muted\">({holds}/{total} holding · ratio {frac:.4}{small})</span>",
             pct = pct,
             holds = holds_count,
             total = recheck_count,
             frac = frac,
+            small = small_sample_note,
         ),
         _ => "<strong class=\"mono\">Not measured yet</strong> <span class=\"muted\">(null until the first recheck)</span>".to_string(),
     };
@@ -1656,11 +1678,78 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
         .and_then(Value::as_str)
         .unwrap_or("—");
 
+    let variant_rows: String = summary
+        .get("byVariant")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    let n = r.get("recheckCount").and_then(Value::as_u64).unwrap_or(0);
+                    let acc = match r.get("accuracyPct").and_then(Value::as_f64) {
+                        Some(pct) if n > 0 => format!(
+                            "{pct:.2}% (n={n}{small})",
+                            small = if r.get("smallSample").and_then(Value::as_bool) == Some(true) { ", small sample" } else { "" }
+                        ),
+                        _ => "not enough resolved snapshots yet (n=0)".to_string(),
+                    };
+                    format!(
+                        "<tr><td data-label=\"GPU\" class=\"mono\">{gpu}</td><td data-label=\"Variant\" class=\"mono\">{variant}</td><td data-label=\"Snapshots\" class=\"mono\">{snaps}</td><td data-label=\"Rechecks (n)\" class=\"mono\">{n}</td><td data-label=\"Holds\" class=\"mono\">{holds}</td><td data-label=\"Pending\" class=\"mono\">{pending}</td><td data-label=\"Accuracy\">{acc}</td></tr>",
+                        gpu = esc(str_at(r, "gpu")),
+                        variant = esc(str_at(r, "variant")),
+                        snaps = r.get("snapshotCount").and_then(Value::as_u64).unwrap_or(0),
+                        n = n,
+                        holds = r.get("holdsCount").and_then(Value::as_u64).unwrap_or(0),
+                        pending = r.get("pendingCount").and_then(Value::as_u64).unwrap_or(0),
+                        acc = esc(&acc),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let provider_rows: String = summary
+        .get("byProvider")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    let n = r.get("resolvedCount").and_then(Value::as_u64).unwrap_or(0);
+                    let acc = match r.get("accuracyPct").and_then(Value::as_f64) {
+                        Some(pct) if n > 0 => format!(
+                            "{pct:.2}% (n={n}{small})",
+                            small = if r.get("smallSample").and_then(Value::as_bool) == Some(true) { ", small sample" } else { "" }
+                        ),
+                        _ => "not enough resolved snapshots yet (n=0)".to_string(),
+                    };
+                    format!(
+                        "<tr><td data-label=\"Provider\"><strong>{provider}</strong></td><td data-label=\"Quoted snapshots\" class=\"mono\">{quoted}</td><td data-label=\"Resolved rechecks (n)\" class=\"mono\">{n}</td><td data-label=\"Holds\" class=\"mono\">{holds}</td><td data-label=\"Was recheck cheapest\" class=\"mono\">{rc}</td><td data-label=\"Accuracy\">{acc}</td></tr>",
+                        provider = esc(str_at(r, "provider")),
+                        quoted = r.get("quotedSnapshotCount").and_then(Value::as_u64).unwrap_or(0),
+                        n = n,
+                        holds = r.get("holdsCount").and_then(Value::as_u64).unwrap_or(0),
+                        rc = r.get("recheckCheapestCount").and_then(Value::as_u64).unwrap_or(0),
+                        acc = esc(&acc),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let records = summary
         .get("records")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let total_records = records.len();
+    let shown_records: Vec<Value> = records.iter().rev().take(200).cloned().collect();
+    let records_note = if total_records > shown_records.len() {
+        format!(
+            "Showing the latest {} of {} stored records; the full retained log is in /api/verdict-accuracy.",
+            shown_records.len(),
+            total_records
+        )
+    } else {
+        String::new()
+    };
     let table_html = if records.is_empty() {
         format!(
             r##"<div class="empty-state"><strong>No verdict snapshots recorded yet</strong><p>The periodic job records the first snapshot on its next tick (every {interval} seconds), then rechecks the same query later. History starts from zero — nothing is backfilled or fabricated, so accuracy stays null until a real snapshot/recheck pair exists.</p></div>"##,
@@ -1668,7 +1757,7 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
         )
     } else {
         let mut rows = String::new();
-        for r in records.iter().rev() {
+        for r in &shown_records {
             let kind = str_at(r, "kind");
             let quoted_provider = r.get("provider").and_then(Value::as_str).unwrap_or("—");
             let quoted_price = r
@@ -1721,7 +1810,8 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
             ));
         }
         format!(
-            "<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Recorded</th><th>Kind</th><th>Query</th><th>Quoted</th><th>Recheck</th><th>Holds</th><th>Price delta</th><th>Source / freshness</th><th>Hash</th></tr></thead><tbody>{rows}</tbody></table></div>"
+            "<p class=\"muted small-note\">{note}</p><div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Recorded</th><th>Kind</th><th>Query</th><th>Quoted</th><th>Recheck</th><th>Holds</th><th>Price delta</th><th>Source / freshness</th><th>Hash</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            note = esc(&records_note)
         )
     };
 
@@ -1729,20 +1819,32 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
         r##"<section class="page-head">
   <span class="eyebrow">Verdict accuracy · starts from zero</span>
   <h1>Did the quoted cheapest verdict still hold later?</h1>
-  <p class="lead">A periodic job snapshots the quoted cheapest comparable verdict (gpu, variant, billing, provider, price, timestamp, sourceType, freshness) and later rechecks the same query, recording whether the quoted cheapest still holds and the price delta. Records are append-only and SHA-256 hash-chained. Nothing is backfilled or invented.</p>
-  <p class="muted small-note">This is <strong>verdict accuracy</strong> (did quoted prices stay cheapest at recheck). It is distinct from <a class="text-link" href="/api/accuracy">/api/accuracy</a>, which reports inference parser/model accuracy.</p>
+  <p class="lead">A periodic job snapshots the quoted cheapest comparable verdict (gpu, variant, billing, provider, price, timestamp, sourceType, freshness) for all catalog variants at 168h on-demand and later rechecks the same queries, recording whether the quoted cheapest still holds and the price delta. Records are append-only and SHA-256 hash-chained. Nothing is backfilled or invented.</p>
+  <p class="muted small-note">{scope_copy} This is <strong>verdict accuracy</strong> (did quoted prices stay cheapest at recheck). It is distinct from <a class="text-link" href="/api/accuracy">/api/accuracy</a>, which reports inference parser/model accuracy.</p>
 </section>
 
 <section class="metric-strip receipt-stats" aria-label="Verdict accuracy counters">
   <div class="panel mini-stat"><span>Snapshots</span><strong class="mono">{snapshots}</strong></div>
   <div class="panel mini-stat"><span>Rechecks</span><strong class="mono">{rechecks}</strong></div>
   <div class="panel mini-stat"><span>Still holds</span><strong class="mono">{holds}</strong></div>
+  <div class="panel mini-stat"><span>Pending / resolved snapshots</span><strong class="mono">{pending} / {resolved}</strong></div>
   <div class="panel mini-stat"><span>Chain</span><strong>{chain_badge}</strong></div>
 </section>
 
 <section class="section-block" aria-labelledby="va-metric-title">
   <div class="section-heading"><div><span class="eyebrow">Measured from logged records only</span><h2 id="va-metric-title">Accuracy</h2></div><span class="badge mono">interval {interval}s</span></div>
-  <div class="panel"><p>{accuracy_html}</p><p class="muted small-note">History begins at <span class="mono">{history_begins}</span>. stillHolds means the same provider was still cheapest at the same price at recheck time; priceDeltaUsd is recheck price minus quoted price.</p></div>
+  <div class="panel"><p>{accuracy_html}</p><p class="muted small-note">History begins at <span class="mono">{history_begins}</span>. Scope: {variants_with_snapshots} of {catalog_variants} catalog variants have snapshots; {variants_with_rechecks} have resolved rechecks. stillHolds means the same provider was still cheapest at the same price at recheck time; priceDeltaUsd is recheck price minus quoted price. Every percentage is shown with n (holds/rechecks); small-sample results (n&lt;5) are labelled.</p></div>
+</section>
+
+<section class="section-block" aria-labelledby="va-variant-title">
+  <div class="section-heading"><div><span class="eyebrow">Per-variant breakdown</span><h2 id="va-variant-title">By catalog variant</h2></div><span class="badge mono">{scope_variants} variants in scope</span></div>
+  <div class="panel table-panel"><table class="data-table"><thead><tr><th>GPU</th><th>Variant</th><th>Snapshots</th><th>Rechecks (n)</th><th>Holds</th><th>Pending</th><th>Accuracy</th></tr></thead><tbody>{variant_rows}</tbody></table></div>
+</section>
+
+<section class="section-block" aria-labelledby="va-provider-title">
+  <div class="section-heading"><div><span class="eyebrow">Per-provider accuracy</span><h2 id="va-provider-title">Where verdict-accuracy data supports it</h2></div><span class="badge mono">counts with n</span></div>
+  <div class="panel table-panel"><table class="data-table"><thead><tr><th>Provider</th><th>Quoted snapshots</th><th>Resolved rechecks (n)</th><th>Holds</th><th>Was recheck cheapest</th><th>Accuracy</th></tr></thead><tbody>{provider_rows}</tbody></table></div>
+  <p class="muted small-note">Per-provider accuracy counts only logged snapshot/recheck pairs where that provider was the quoted cheapest; it is not inferred from fixing data. Zero resolved pairs show "not enough resolved snapshots yet (n=0)".</p>
 </section>
 
 <section class="section-block" aria-labelledby="va-log-title">
@@ -1754,10 +1856,19 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
         snapshots = snapshot_count,
         rechecks = recheck_count,
         holds = holds_count,
+        pending = pending_count,
+        resolved = resolved_count,
         chain_badge = chain_badge,
         interval = interval,
         accuracy_html = accuracy_html,
         history_begins = esc(history_begins),
+        scope_copy = esc(&scope_copy),
+        variants_with_snapshots = variants_with_snapshots,
+        variants_with_rechecks = variants_with_rechecks,
+        catalog_variants = catalog_variants,
+        scope_variants = scope_variants,
+        variant_rows = variant_rows,
+        provider_rows = provider_rows,
         table_html = table_html,
     );
     layout_with_viewer(
@@ -1880,8 +1991,8 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
         ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED with two accepts entries (Monad eip155:143 first, Base eip155:8453 second, same payTo). Per-network facilitator routing; fail-closed on mismatch/unsupported network/facilitator error; network-scoped replay key (409 payment_replay_detected). Settled responses include receipt with network + txHash, freshness on verdict/rows, and PAYMENT-RESPONSE (network fallback). Atomic replay reservation: settled/in-flight duplicate 409; clean settle failure releases payload; settlement_pending/timeout/5xx allows identical-body reconcile retry that re-submits /settle directly without a second /verify; X-PAYMENT fallback accepted; 402 has Cache-Control no-store. Refuses with HTTP 503 no_fresh_live_rows before settlement when no fresh live-api row exists (not charged)."),
         ("GET", "/status", "Free", "application/json", "combined_status_json(): perk keys plus inference, analytics, and researchGateway (env presence only)."),
         ("GET", "/api/accuracy", "Free", "application/json", "Inference accuracy_report(): deterministic baseline metrics and model status with modelAccuracy null until measured. Distinct from /api/verdict-accuracy."),
-        ("GET", "/accuracy", "Free", "text/html", "Verdict-accuracy log page: periodic snapshot and later recheck of the quoted cheapest verdict, hash-chained from zero with honest empty state."),
-        ("GET", "/api/verdict-accuracy", "Free", "application/json", "Verdict-accuracy log JSON: chainValid, snapshotCount, recheckCount, holdsCount, accuracy (null until first recheck), historyBeginsAt, intervalSecs, records[]."),
+        ("GET", "/accuracy", "Free", "text/html", "Verdict-accuracy log page: periodic snapshot and later recheck of the quoted cheapest verdict for all 50 catalog variants at 168h on-demand (legacy H100-only history retained), per-variant and per-provider breakdowns with n, small-sample labels, hash-chained from zero with honest empty state."),
+        ("GET", "/api/verdict-accuracy", "Free", "application/json", "Verdict-accuracy log JSON: chainValid, snapshotCount, recheckCount, holdsCount, accuracy (null until first recheck), pendingSnapshotCount, resolvedSnapshotCount, scope, byVariant[], byProvider[], historyBeginsAt, intervalSecs, records[]."),
         ("GET", "/pricing", "Free", "text/html", "Honest pricing tiers: free limited preview, 0.02 USDC per-call paid verdict via x402, and price-alert waitlist (not live yet)."),
         ("POST", "/api/waitlist", "Free (rate limited)", "application/json", "Join the price-alert waitlist (email, intent=price_alert, optional gpu/variant/provider). Append-only JSONL in WAITLIST_FILE mode 0600; 5 requests per IP per 10 min; duplicate returns alreadyRegistered:true; no GET listing."),
         ("GET", "/health", "Free", "application/json", "Liveness check {\"ok\":true,\"service\":\"rackcite\"}."),

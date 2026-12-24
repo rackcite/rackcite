@@ -749,6 +749,24 @@ pub fn replay_example() -> Value {
     out
 }
 
+/// Distinct provider names present in the curated snapshot (plus live providers
+/// for completeness), in first-seen order. Derived at request time from
+/// data/quotes.json — never hardcoded counts.
+pub fn provider_names() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for row in load_curated_rows().unwrap_or_default() {
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(&row.provider)) {
+            out.push(row.provider);
+        }
+    }
+    for live in ["RunPod Secure", "RunPod Community", "Vast.ai"] {
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(live)) {
+            out.push(live.to_string());
+        }
+    }
+    out
+}
+
 pub(crate) fn load_curated_rows() -> Result<Vec<QuoteRow>, String> {
     if let Ok(raw) = std::fs::read_to_string("data/quotes.json") {
         if let Ok(parsed) = serde_json::from_str::<CuratedFile>(&raw) {

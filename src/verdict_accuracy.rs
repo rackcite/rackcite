@@ -2,6 +2,7 @@
 //! later recheck of the same query, persisted as an append-only SHA-256
 //! hash-chained JSON log. History starts from zero — nothing is backfilled.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,11 +18,22 @@ pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 pub const DEFAULT_INTERVAL_SECS: u64 = 3600;
 pub const MIN_INTERVAL_SECS: u64 = 60;
-pub const MAX_RECORDS: usize = 2000;
+/// Retention cap. With all 50 catalog variants tracked hourly, one cycle adds
+/// at most 50 snapshots + 50 rechecks (~100 records/hour, ~90KB/hour measured
+/// at ~900 bytes/record pretty JSON); 4000 records is ~40 hours (~3.6MB).
+pub const MAX_RECORDS: usize = 4000;
+pub const SMALL_SAMPLE_THRESHOLD: usize = 5;
 pub const DEFAULT_QUERY_GPU: &str = "H100";
 pub const DEFAULT_QUERY_VARIANT: &str = "SXM";
 pub const DEFAULT_QUERY_BILLING: &str = "on-demand";
 pub const DEFAULT_QUERY_HOURS: u64 = 168;
+
+/// Verdict-accuracy scope: every catalog variant at 168h on-demand, derived
+/// from the same catalog list the fixing sweep uses. Variants with no
+/// comparable quote at snapshot time are simply not snapshotted (never invented).
+pub fn scope_pairs() -> Vec<(String, String)> {
+    crate::fixing::fixing_scope_pairs()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -422,6 +434,7 @@ impl VerdictAccuracyStore {
         self.read_all().await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub async fn record_snapshot_if_due(
         &self,
@@ -451,6 +464,7 @@ impl VerdictAccuracyStore {
         Ok(Some(record))
     }
 
+    #[cfg(test)]
     pub async fn record_recheck(
         &self,
         snapshot_id: &str,
@@ -477,10 +491,62 @@ impl VerdictAccuracyStore {
         self.write_all(&entries).await?;
         Ok(Some(record))
     }
+
+    /// One batch cycle: resolve every pending snapshot against `current` (a
+    /// missing entry means no comparable quote now, recorded honestly as
+    /// stillHolds=false with nulls), then snapshot every due variant in
+    /// `scope_pairs` that has a current cheapest quote. Persists at most once.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_cycle(
+        &self,
+        scope_pairs: &[(String, String)],
+        billing: &str,
+        hours: u64,
+        current: &[(String, String, CheapestQuote)],
+        now_unix: i64,
+        interval_secs: u64,
+    ) -> Result<usize, String> {
+        let _guard = self.lock.lock().await;
+        let mut entries = self.read_all().await?;
+        let now_text = rfc3339_from_unix(now_unix);
+        let current_map: HashMap<(String, String), &CheapestQuote> = current
+            .iter()
+            .map(|(gpu, variant, quote)| ((gpu.to_ascii_lowercase(), variant.to_ascii_lowercase()), quote))
+            .collect();
+        let mut appended = 0usize;
+        let pending = pending_snapshots(&entries);
+        for snap in pending {
+            if !snap.billing.eq_ignore_ascii_case(billing) || snap.hours != hours {
+                continue;
+            }
+            let key = (snap.gpu.to_ascii_lowercase(), snap.variant.to_ascii_lowercase());
+            let current_quote = current_map.get(&key).copied();
+            let outcome = evaluate_recheck(&snap, current_quote);
+            append_recheck(&mut entries, &snap, &outcome, now_text.clone())?;
+            appended += 1;
+        }
+        for (gpu, variant) in scope_pairs {
+            if !should_snapshot(&entries, gpu, variant, billing, hours, now_unix, interval_secs) {
+                continue;
+            }
+            let key = (gpu.to_ascii_lowercase(), variant.to_ascii_lowercase());
+            let Some(quote) = current_map.get(&key) else {
+                continue;
+            };
+            append_snapshot(&mut entries, gpu, variant, billing, hours, quote, now_text.clone())?;
+            appended += 1;
+        }
+        if appended > 0 {
+            self.write_all(&entries).await?;
+        }
+        Ok(appended)
+    }
 }
 
 /// JSON payload for `GET /api/verdict-accuracy`. Counts and accuracy come only
 /// from real logged records; accuracy is null until at least one recheck exists.
+/// Existing summary fields are unchanged; per-variant/per-provider breakdowns,
+/// pending/resolved counts, scope metadata, and smallSample flags are additive.
 pub fn summary_json(entries: &[VerdictRecord], interval_secs: u64) -> Value {
     let snapshot_count = entries.iter().filter(|e| e.kind == "snapshot").count();
     let rechecks: Vec<&VerdictRecord> = entries.iter().filter(|e| e.kind == "recheck").collect();
@@ -501,6 +567,152 @@ pub fn summary_json(entries: &[VerdictRecord], interval_secs: u64) -> Value {
     };
     let history_begins_at = entries.first().map(|e| json!(e.recorded_at)).unwrap_or(Value::Null);
     let chain_valid = verify_chain(entries);
+    let pending = pending_snapshots(entries);
+    let pending_snapshot_count = pending.len();
+    let resolved_ids: HashSet<&str> = rechecks
+        .iter()
+        .filter_map(|e| e.snapshot_id.as_deref())
+        .collect();
+    let resolved_snapshot_count = entries
+        .iter()
+        .filter(|e| e.kind == "snapshot" && resolved_ids.contains(e.id.as_str()))
+        .count();
+    let small_sample = recheck_count > 0 && recheck_count < SMALL_SAMPLE_THRESHOLD;
+
+    let scope_pairs_list = scope_pairs();
+    let catalog_variants = crate::catalog::CATALOG.len();
+    let first_full_scope_at = entries
+        .iter()
+        .filter(|e| e.kind == "snapshot")
+        .find(|e| {
+            !(e.gpu.eq_ignore_ascii_case(DEFAULT_QUERY_GPU)
+                && e.variant.eq_ignore_ascii_case(DEFAULT_QUERY_VARIANT))
+        })
+        .map(|e| e.recorded_at.clone());
+    let distinct_pairs = |kind: &str| -> HashSet<(String, String)> {
+        entries
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| (e.gpu.to_ascii_lowercase(), e.variant.to_ascii_lowercase()))
+            .collect()
+    };
+    let snapshot_pairs = distinct_pairs("snapshot");
+    let recheck_pairs = distinct_pairs("recheck");
+
+    // Per-variant breakdown: every catalog pair in scope order (zeros when no
+    // records yet) plus any extra query pairs found in records.
+    let mut breakdown_pairs: Vec<(String, String)> = scope_pairs_list.clone();
+    for e in entries {
+        if !breakdown_pairs
+            .iter()
+            .any(|(g, v)| g.eq_ignore_ascii_case(&e.gpu) && v.eq_ignore_ascii_case(&e.variant))
+        {
+            breakdown_pairs.push((e.gpu.clone(), e.variant.clone()));
+        }
+    }
+    let mut by_variant: Vec<Value> = Vec::new();
+    for (gpu, variant) in &breakdown_pairs {
+        let matches_query = |e: &&VerdictRecord| {
+            e.gpu.eq_ignore_ascii_case(gpu)
+                && e.variant.eq_ignore_ascii_case(variant)
+                && e.billing.eq_ignore_ascii_case(DEFAULT_QUERY_BILLING)
+                && e.hours == DEFAULT_QUERY_HOURS
+        };
+        let snaps: Vec<&VerdictRecord> = entries
+            .iter()
+            .filter(|e| e.kind == "snapshot")
+            .filter(matches_query)
+            .collect();
+        let recs: Vec<&VerdictRecord> = entries
+            .iter()
+            .filter(|e| e.kind == "recheck")
+            .filter(matches_query)
+            .collect();
+        let n = recs.len();
+        let holds = recs.iter().filter(|e| e.still_holds == Some(true)).count();
+        let pending_n = snaps
+            .iter()
+            .filter(|s| !resolved_ids.contains(s.id.as_str()))
+            .count();
+        let acc = if n == 0 {
+            Value::Null
+        } else {
+            json!((holds as f64 / n as f64 * 10000.0).round() / 10000.0)
+        };
+        let acc_pct = if n == 0 {
+            Value::Null
+        } else {
+            json!((holds as f64 / n as f64 * 10000.0).round() / 100.0)
+        };
+        by_variant.push(json!({
+            "gpu": gpu,
+            "variant": variant,
+            "billing": DEFAULT_QUERY_BILLING,
+            "hours": DEFAULT_QUERY_HOURS,
+            "snapshotCount": snaps.len(),
+            "recheckCount": n,
+            "holdsCount": holds,
+            "pendingCount": pending_n,
+            "accuracy": acc,
+            "accuracyPct": acc_pct,
+            "smallSample": n > 0 && n < SMALL_SAMPLE_THRESHOLD,
+        }));
+    }
+
+    // Per-provider accuracy: counts only where logged records support it.
+    let mut providers: Vec<String> = crate::compare::provider_names();
+    for e in entries {
+        for candidate in [e.provider.as_deref(), e.recheck_provider.as_deref()].into_iter().flatten() {
+            if !candidate.is_empty() && !providers.iter().any(|p| p.eq_ignore_ascii_case(candidate)) {
+                providers.push(candidate.to_string());
+            }
+        }
+    }
+    let mut by_provider: Vec<Value> = Vec::new();
+    for provider in providers {
+        let quoted_snapshots = entries
+            .iter()
+            .filter(|e| e.kind == "snapshot")
+            .filter(|e| e.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)))
+            .count();
+        let resolved: Vec<&VerdictRecord> = rechecks
+            .iter()
+            .filter(|e| e.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)))
+            .copied()
+            .collect();
+        let n = resolved.len();
+        let holds = resolved.iter().filter(|e| e.still_holds == Some(true)).count();
+        let recheck_cheapest_count = rechecks
+            .iter()
+            .filter(|e| {
+                e.recheck_provider
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&provider))
+            })
+            .count();
+        let acc = if n == 0 {
+            Value::Null
+        } else {
+            json!((holds as f64 / n as f64 * 10000.0).round() / 10000.0)
+        };
+        let acc_pct = if n == 0 {
+            Value::Null
+        } else {
+            json!((holds as f64 / n as f64 * 10000.0).round() / 100.0)
+        };
+        by_provider.push(json!({
+            "provider": provider,
+            "quotedSnapshotCount": quoted_snapshots,
+            "resolvedCount": n,
+            "holdsCount": holds,
+            "recheckCheapestCount": recheck_cheapest_count,
+            "accuracy": acc,
+            "accuracyPct": acc_pct,
+            "smallSample": n > 0 && n < SMALL_SAMPLE_THRESHOLD,
+            "insufficientSample": n == 0,
+        }));
+    }
+
     json!({
         "kind": "verdict_accuracy",
         "distinctFrom": "/api/accuracy (inference parser/model accuracy; this endpoint tracks quoted cheapest verdict rechecks)",
@@ -511,10 +723,31 @@ pub fn summary_json(entries: &[VerdictRecord], interval_secs: u64) -> Value {
         "holdsCount": holds_count,
         "accuracy": accuracy,
         "accuracyPct": accuracy_pct,
+        "smallSample": small_sample,
+        "pendingSnapshotCount": pending_snapshot_count,
+        "resolvedSnapshotCount": resolved_snapshot_count,
         "historyBeginsAt": history_begins_at,
         "intervalSecs": interval_secs,
+        "scope": {
+            "catalogVariantCount": catalog_variants,
+            "scopeVariantCount": scope_pairs_list.len(),
+            "billing": DEFAULT_QUERY_BILLING,
+            "hours": DEFAULT_QUERY_HOURS,
+            "variantsWithSnapshots": snapshot_pairs.len(),
+            "variantsWithRechecks": recheck_pairs.len(),
+            "firstFullScopeAt": first_full_scope_at,
+            "legacyQuery": {
+                "gpu": DEFAULT_QUERY_GPU,
+                "variant": DEFAULT_QUERY_VARIANT,
+                "billing": DEFAULT_QUERY_BILLING,
+                "hours": DEFAULT_QUERY_HOURS
+            },
+            "note": "Verdict accuracy snapshots the quoted cheapest comparable verdict for all 50 catalog variants at 168h on-demand (variants with no comparable quote are not snapshotted). Earlier history covers only H100 SXM on-demand 168h and remains valid and counted; firstFullScopeAt is derived from stored records (null until a non-legacy snapshot exists). No history is backfilled."
+        },
+        "byVariant": by_variant,
+        "byProvider": by_provider,
         "records": entries,
-        "note": "Verdict accuracy is computed only from logged snapshot/recheck pairs. History starts from zero with no backfill; accuracy is null until the first recheck is recorded. stillHolds means the same provider was still the cheapest at the same price at recheck time; priceDeltaUsd is recheckPrice - quotedPrice."
+        "note": "Verdict accuracy is computed only from logged snapshot/recheck pairs. History starts from zero with no backfill; accuracy is null until the first recheck is recorded (and per-variant/per-provider accuracy is null with n=0). stillHolds means the same provider was still the cheapest at the same price at recheck time; priceDeltaUsd is recheckPrice - quotedPrice. Every percentage is accompanied by n (holds/rechecks); smallSample marks n<5."
     })
 }
 
@@ -748,6 +981,172 @@ mod tests {
         assert_eq!(pending_snapshots(&entries).len(), 0);
         assert!(should_snapshot(&entries, "H100", "SXM", "on-demand", 168, now + 3600, 3600));
         assert!(!should_snapshot(&entries, "H100", "SXM", "on-demand", 168, now + 3599, 3600));
+    }
+
+    const LEGACY_VERDICT_FIXTURE: &str = r#"[
+{"id":"a249650f-17bf-4cb7-90ad-e8f735c60e45","kind":"snapshot","recordedAt":"2026-12-24T18:38:19Z","gpu":"H100","variant":"SXM","billing":"on-demand","hours":168,"provider":"Vast.ai","pricePerHourUsd":2.34,"totalUsd":392.37,"checkedAt":"2026-12-24T18:38:19Z","sourceType":"live-api","freshness":{"ageSeconds":0,"checkedAt":"2026-12-24T18:38:19Z","checkedDate":"2026-12-24","sourceType":"live-api","status":"fresh","thresholdSeconds":3600},"snapshotId":null,"stillHolds":null,"recheckProvider":null,"recheckPricePerHourUsd":null,"priceDeltaUsd":null,"prevHash":"0000000000000000000000000000000000000000000000000000000000000000","hash":"7243e7c05222e226be657e171371a3b3117f523ca2817c214218d877bbe85032"},
+{"id":"70ee0c71-adff-439e-8145-79247804a111","kind":"recheck","recordedAt":"2026-12-24T18:49:15Z","gpu":"H100","variant":"SXM","billing":"on-demand","hours":168,"provider":"Vast.ai","pricePerHourUsd":2.34,"totalUsd":392.37,"checkedAt":"2026-12-24T18:38:19Z","sourceType":"live-api","freshness":{"ageSeconds":0,"checkedAt":"2026-12-24T18:38:19Z","checkedDate":"2026-12-24","sourceType":"live-api","status":"fresh","thresholdSeconds":3600},"snapshotId":"a249650f-17bf-4cb7-90ad-e8f735c60e45","stillHolds":true,"recheckProvider":"Vast.ai","recheckPricePerHourUsd":2.34,"priceDeltaUsd":0.0,"prevHash":"7243e7c05222e226be657e171371a3b3117f523ca2817c214218d877bbe85032","hash":"50b21079fd9231b447efd19598b8916e799254313d2d97a90fad182fc314ef95"},
+{"id":"b163e8d2-16ca-49b2-a792-7e9967e9d3f6","kind":"snapshot","recordedAt":"2026-12-24T19:42:08Z","gpu":"H100","variant":"SXM","billing":"on-demand","hours":168,"provider":"RunPod Community","pricePerHourUsd":2.69,"totalUsd":451.92,"checkedAt":"2026-12-24T19:42:07Z","sourceType":"live-api","freshness":{"ageSeconds":1,"checkedAt":"2026-12-24T19:42:07Z","checkedDate":"2026-12-24","sourceType":"live-api","status":"fresh","thresholdSeconds":3600},"snapshotId":null,"stillHolds":null,"recheckProvider":null,"recheckPricePerHourUsd":null,"priceDeltaUsd":null,"prevHash":"50b21079fd9231b447efd19598b8916e799254313d2d97a90fad182fc314ef95","hash":"0d5c8cb6b6ee8b71dece4c669f902019bb03662494f74f97b7e5fa7a8927a994"},
+{"id":"8fcb7ab8-f034-42ae-bef7-db09a6c21c17","kind":"recheck","recordedAt":"2026-12-24T19:43:48Z","gpu":"H100","variant":"SXM","billing":"on-demand","hours":168,"provider":"RunPod Community","pricePerHourUsd":2.69,"totalUsd":451.92,"checkedAt":"2026-12-24T19:42:07Z","sourceType":"live-api","freshness":{"ageSeconds":1,"checkedAt":"2026-12-24T19:42:07Z","checkedDate":"2026-12-24","sourceType":"live-api","status":"fresh","thresholdSeconds":3600},"snapshotId":"b163e8d2-16ca-49b2-a792-7e9967e9d3f6","stillHolds":true,"recheckProvider":"RunPod Community","recheckPricePerHourUsd":2.69,"priceDeltaUsd":0.0,"prevHash":"0d5c8cb6b6ee8b71dece4c669f902019bb03662494f74f97b7e5fa7a8927a994","hash":"2a1ac17bd318a8a04a94c1021f7124949cd326ebd73aca552a8d185ecb2f60e4"}
+]"#;
+
+    #[test]
+    fn scope_is_catalog_derived_and_covers_all_50_variants() {
+        let pairs = scope_pairs();
+        let expected: Vec<(String, String)> = crate::catalog::CATALOG
+            .iter()
+            .map(|v| (v.gpu.to_string(), v.variant.to_string()))
+            .collect();
+        assert_eq!(pairs, expected);
+        assert_eq!(pairs.len(), 50);
+    }
+
+    #[test]
+    fn legacy_single_variant_fixture_summarizes_identically_and_stays_valid() {
+        let entries: Vec<VerdictRecord> = serde_json::from_str(LEGACY_VERDICT_FIXTURE).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(verify_chain(&entries));
+        let summary = summary_json(&entries, 3600);
+        // Existing fields keep their exact legacy semantics.
+        assert_eq!(summary["snapshotCount"], 2);
+        assert_eq!(summary["recheckCount"], 2);
+        assert_eq!(summary["holdsCount"], 2);
+        assert_eq!(summary["accuracy"], 1.0);
+        assert_eq!(summary["accuracyPct"], 100.0);
+        assert_eq!(summary["historyBeginsAt"], "2026-12-24T18:38:19Z");
+        assert_eq!(summary["chainValid"], true);
+        assert_eq!(summary["pendingSnapshotCount"], 0);
+        assert_eq!(summary["resolvedSnapshotCount"], 2);
+        // Additive scope: legacy history is H100-only, so first full scope is null.
+        assert!(summary["scope"]["firstFullScopeAt"].is_null());
+        assert_eq!(summary["scope"]["scopeVariantCount"], 50);
+        assert_eq!(summary["scope"]["catalogVariantCount"], 50);
+        assert_eq!(summary["scope"]["variantsWithSnapshots"], 1);
+        // Per-variant and per-provider math derived from the fixture.
+        let h100 = summary["byVariant"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["gpu"] == "H100" && v["variant"] == "SXM")
+            .unwrap();
+        assert_eq!(h100["snapshotCount"], 2);
+        assert_eq!(h100["recheckCount"], 2);
+        assert_eq!(h100["holdsCount"], 2);
+        assert_eq!(h100["accuracyPct"], 100.0);
+        assert_eq!(h100["smallSample"], true);
+        let vast = summary["byProvider"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "Vast.ai")
+            .unwrap();
+        assert_eq!(vast["quotedSnapshotCount"], 1);
+        assert_eq!(vast["resolvedCount"], 1);
+        assert_eq!(vast["holdsCount"], 1);
+        assert_eq!(vast["accuracyPct"], 100.0);
+        assert_eq!(vast["smallSample"], true);
+        let lambda = summary["byProvider"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "Lambda")
+            .unwrap();
+        assert_eq!(lambda["resolvedCount"], 0);
+        assert!(lambda["accuracy"].is_null());
+        assert_eq!(lambda["insufficientSample"], true);
+    }
+
+    #[tokio::test]
+    async fn batch_cycle_snapshots_multi_variant_and_resolves_pending() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rackcite-verdict-cycle-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let store = VerdictAccuracyStore::new(dir.join("verdict-accuracy.json"));
+        let pairs = vec![
+            ("H100".to_string(), "SXM".to_string()),
+            ("L40".to_string(), "standard".to_string()),
+            ("GH200".to_string(), "standard".to_string()), // no quote -> absent
+        ];
+        let now = 1_800_000_000;
+        let current = vec![
+            ("H100".to_string(), "SXM".to_string(), quote("RunPod Community", 2.5)),
+            ("L40".to_string(), "standard".to_string(), quote("Hyperstack", 1.0)),
+        ];
+        let appended = store
+            .record_cycle(&pairs, "on-demand", 168, &current, now, 3600)
+            .await
+            .unwrap();
+        assert_eq!(appended, 2, "two variants with quotes, absent GH200 skipped");
+        let entries = store.list().await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.kind == "snapshot"));
+        assert!(entries.iter().any(|e| e.gpu == "L40" && e.provider.as_deref() == Some("Hyperstack")));
+        assert!(!entries.iter().any(|e| e.gpu == "GH200"), "absent variant must not be invented");
+        // Too soon for new snapshots, but pending snapshots resolve against the
+        // current cheapest: H100 holds, L40 changed provider/price.
+        let current2 = vec![
+            ("H100".to_string(), "SXM".to_string(), quote("RunPod Community", 2.5)),
+            ("L40".to_string(), "standard".to_string(), quote("RunPod Community", 0.9)),
+        ];
+        let appended = store
+            .record_cycle(&pairs, "on-demand", 168, &current2, now + 60, 3600)
+            .await
+            .unwrap();
+        assert_eq!(appended, 2, "two pending snapshots resolved, no new snapshots due");
+        // After the interval: no pending left, two fresh snapshots recorded.
+        let appended = store
+            .record_cycle(&pairs, "on-demand", 168, &current2, now + 3600, 3600)
+            .await
+            .unwrap();
+        assert_eq!(appended, 2, "2 new snapshots after interval");
+        let entries = store.list().await.unwrap();
+        assert_eq!(entries.len(), 6);
+        assert!(verify_chain(&entries));
+        let summary = summary_json(&entries, 3600);
+        assert_eq!(summary["snapshotCount"], 4);
+        assert_eq!(summary["recheckCount"], 2);
+        assert_eq!(summary["holdsCount"], 1);
+        assert_eq!(summary["accuracy"], 0.5);
+        assert_eq!(summary["pendingSnapshotCount"], 2);
+        assert_eq!(summary["resolvedSnapshotCount"], 2);
+        assert_eq!(summary["scope"]["firstFullScopeAt"], "2027-01-15T08:00:00Z");
+        assert_eq!(summary["scope"]["variantsWithSnapshots"], 2);
+        let h100 = summary["byVariant"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["gpu"] == "H100")
+            .unwrap();
+        assert_eq!(h100["snapshotCount"], 2);
+        assert_eq!(h100["recheckCount"], 1);
+        assert_eq!(h100["holdsCount"], 1);
+        assert_eq!(h100["accuracyPct"], 100.0);
+        assert_eq!(h100["pendingCount"], 1);
+        let l40 = summary["byVariant"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["gpu"] == "L40")
+            .unwrap();
+        assert_eq!(l40["snapshotCount"], 2);
+        assert_eq!(l40["recheckCount"], 1);
+        assert_eq!(l40["holdsCount"], 0);
+        assert_eq!(l40["accuracyPct"], 0.0);
+        assert_eq!(l40["pendingCount"], 1);
+        let gh200 = summary["byVariant"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["gpu"] == "GH200")
+            .unwrap();
+        assert_eq!(gh200["snapshotCount"], 0);
+        assert!(gh200["accuracy"].is_null());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
