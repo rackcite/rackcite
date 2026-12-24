@@ -254,7 +254,6 @@ pub fn snapshot_hash(
 
 /// Entry point required by the backend contract.
 pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str) -> Value {
-    let generated_at = now_rfc3339();
     let mut notes = Vec::new();
 
     let mut candidates = match load_curated_rows() {
@@ -386,6 +385,9 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
             .to_string(),
     );
 
+    // Evaluate freshness after provider requests finish so ranking uses the
+    // current time, not the request start time.
+    let generated_at = now_rfc3339();
     build_comparison(
         gpu,
         hours,

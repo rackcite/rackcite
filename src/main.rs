@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 mod accounts;
 mod analytics;
 mod catalog;
@@ -2340,7 +2341,7 @@ fn build_openapi_base() -> Value {
                         },
                         "503": {
                             "description": "Explicit paid refusal when no fresh live-api row exists: no_fresh_live_rows. Settlement is not called, so no payment is charged (facilitator.verify is a non-charging signature check).",
-                            "content": { "application/json": { "schema": { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false }, "freshness": { "$ref": "#/components/schemas/Freshness" } } } } }
+                            "content": { "application/json": { "schema": { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false }, "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] } } } } }
                         },
                     },
                 },
@@ -2474,7 +2475,7 @@ fn build_openapi_base() -> Value {
                         "rejectedCount": { "type": "integer", "minimum": 0 },
                         "checkedAt": { "type": ["string", "null"] },
                         "sourceType": { "type": ["string", "null"] },
-                        "freshness": { "$ref": "#/components/schemas/Freshness" }
+                        "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] }
                     },
                     "required": ["cheapestProvider", "pricePerHourUsd", "totalUsd", "savingsVsMostExpensiveUsd", "quoteCount", "rejectedCount", "checkedAt", "sourceType", "freshness"]
                 },
@@ -2492,7 +2493,7 @@ fn build_openapi_base() -> Value {
                         "verdict": { "$ref": "#/components/schemas/PreviewVerdict" },
                         "cheapestProvider": { "type": ["string", "null"] },
                         "savingsVsMostExpensiveUsd": { "type": ["number", "null"] },
-                        "freshness": { "$ref": "#/components/schemas/Freshness" },
+                        "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] },
                         "quotes": { "type": "array", "maxItems": 1, "items": { "$ref": "#/components/schemas/PreviewQuote" } },
                         "locked": { "type": "array", "items": { "type": "string" }, "example": ["full ranking", "other provider prices", "sourceUrl", "sourcePassage", "snapshotHash", "rejectedQuotes detail"] },
                         "notes": { "type": "array", "items": { "type": "string" } }
