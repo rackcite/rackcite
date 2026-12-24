@@ -34,8 +34,8 @@ use serde_json::{json, Value};
 
 use receipts::{new_receipt_id, Receipt, ReceiptStore};
 use x402::{
-    encode_base64_json, rfc3339_now, Facilitator, X402Config, DEFAULT_PRICE_ATOMIC, NETWORK,
-    USDC_ASSET,
+    encode_base64_json, rfc3339_now, Facilitator, X402Config, BASE_NETWORK, BASE_USDC_ASSET,
+    DEFAULT_PRICE_ATOMIC, NETWORK, USDC_ASSET,
 };
 
 struct AppState {
@@ -1661,10 +1661,47 @@ async fn refresh_snapshot_admin(
 
 
 async fn llms_txt() -> impl IntoResponse {
-    ([(CONTENT_TYPE, "text/plain; charset=utf-8")], "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, Monad eip155:143; unpaid returns HTTP 402)\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history: page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n")
+    ([(CONTENT_TYPE, "text/plain; charset=utf-8")], "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries)\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history: page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n")
 }
 async fn well_known_x402(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(json!({"x402Version":2,"service":"RackCite","description":"Cheapest comparable GPU quote, cited","resources":[{"resource":"https://rackcite.sieralabs.com/api/quote","method":"GET","scheme":"exact","network":NETWORK,"asset":USDC_ASSET,"amount":state.cfg.price_atomic,"priceUsdc":"0.02","payTo":state.cfg.pay_to}],"free":["/api/preview","/api/replay","/api/catalog","/llms.txt","/openapi.json"],"mcp":"https://rackcite.sieralabs.com/mcp"}))
+    let monad = state.cfg.payment_requirements_for(NETWORK).unwrap_or(Value::Null);
+    let base = state.cfg.payment_requirements_for(BASE_NETWORK).unwrap_or(Value::Null);
+    Json(json!({
+        "x402Version": 2,
+        "service": "RackCite",
+        "description": "Cheapest comparable GPU quote, cited",
+        "resources": [
+            {
+                "resource": "https://rackcite.sieralabs.com/api/quote",
+                "method": "GET",
+                "scheme": "exact",
+                "network": NETWORK,
+                "asset": USDC_ASSET,
+                "amount": state.cfg.price_atomic,
+                "priceUsdc": "0.02",
+                "payTo": state.cfg.pay_to,
+                "role": "primary",
+                "facilitatorUrl": state.cfg.facilitator_url
+            },
+            {
+                "resource": "https://rackcite.sieralabs.com/api/quote",
+                "method": "GET",
+                "scheme": "exact",
+                "network": BASE_NETWORK,
+                "asset": BASE_USDC_ASSET,
+                "amount": state.cfg.price_atomic,
+                "priceUsdc": "0.02",
+                "payTo": state.cfg.pay_to,
+                "role": "secondary",
+                "facilitatorUrl": state.cfg.facilitator_url_base
+            }
+        ],
+        "accepts": [monad, base],
+        "primaryNetwork": NETWORK,
+        "secondaryNetwork": BASE_NETWORK,
+        "free": ["/api/preview", "/api/replay", "/api/catalog", "/llms.txt", "/openapi.json"],
+        "mcp": "https://rackcite.sieralabs.com/mcp"
+    }))
 }
 async fn mcp_info(headers: axum::http::HeaderMap) -> Response {
     // Streamable HTTP clients probe GET for an event stream; this server
@@ -1697,7 +1734,7 @@ async fn mcp(State(state): State<Arc<AppState>>, Json(req): Json<Value>) -> impl
             {"name":"gpu_catalog","description":"List catalog GPU models and variants (free)","inputSchema":{"type":"object","properties":{}}},
             {"name":"preview_verdict","description":"Free real cheapest comparable verdict, limited fields","inputSchema":{"type":"object","properties":{"gpu":{"type":"string"},"variant":{"type":"string"},"hours":{"type":"integer"}},"required":["gpu"]}},
             {"name":"replay_example","description":"Free deterministic replay with source passages and snapshot hashes","inputSchema":{"type":"object","properties":{}}},
-            {"name":"quote_challenge","description":"Paid full cited ranking via x402 0.02 USDC on Monad; returns the unpaid 402 challenge terms, payment happens over HTTP GET /api/quote","inputSchema":{"type":"object","properties":{"gpu":{"type":"string"},"variant":{"type":"string"},"hours":{"type":"integer"}},"required":["gpu"]}},
+            {"name":"quote_challenge","description":"Paid full cited ranking via x402 0.02 USDC; returns unpaid 402 challenge terms with two accepts entries (Monad eip155:143 primary, Base eip155:8453 second); payment happens over HTTP GET /api/quote","inputSchema":{"type":"object","properties":{"gpu":{"type":"string"},"variant":{"type":"string"},"hours":{"type":"integer"}},"required":["gpu"]}},
             {"name":"rackcite_fixing","description":"Latest hash-chained fixing snapshot, chain verification status, and recent fixing history (free)","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
             {"name":"rackcite_live","description":"Live market board feed: real cheapest ticker rows, counters, recent real activity, and fixing summary (free)","inputSchema":{"type":"object","properties":{}}}
         ]}),
@@ -1714,7 +1751,24 @@ async fn mcp(State(state): State<Arc<AppState>>, Json(req): Json<Value>) -> impl
                     let q=format!("gpu={gpu}&variant={variant}&hours={hours}&billing=on-demand");
                     match parse_quote_params(Some(&q)) { Ok(params)=>{let c=compare::compare_quotes(&params.gpu,params.hours,&params.variant,&params.billing).await; preview_from_comparison(&c,&params).to_string()} Err(e)=>json!({"error":"invalid_parameters","message":e}).to_string() }
                 }
-                "quote_challenge" => json!({"x402Version":2,"scheme":"exact","network":NETWORK,"asset":USDC_ASSET,"amount":state.cfg.price_atomic,"priceUsdc":"0.02","payTo":state.cfg.pay_to,"resource":"https://rackcite.sieralabs.com/api/quote","note":"Call GET /api/quote unpaid for HTTP 402 PAYMENT-REQUIRED, then retry with PAYMENT-SIGNATURE."}).to_string(),
+                "quote_challenge" => {
+                    let monad = state.cfg.payment_requirements_for(NETWORK).unwrap_or(Value::Null);
+                    let base = state.cfg.payment_requirements_for(BASE_NETWORK).unwrap_or(Value::Null);
+                    json!({
+                        "x402Version": 2,
+                        "accepts": [monad, base],
+                        "primaryNetwork": NETWORK,
+                        "secondaryNetwork": BASE_NETWORK,
+                        "network": NETWORK,
+                        "asset": USDC_ASSET,
+                        "amount": state.cfg.price_atomic,
+                        "priceUsdc": "0.02",
+                        "payTo": state.cfg.pay_to,
+                        "resource": "https://rackcite.sieralabs.com/api/quote",
+                        "note": "Call GET /api/quote unpaid for HTTP 402 PAYMENT-REQUIRED (accepts: Monad eip155:143 first, Base eip155:8453 second), then retry with PAYMENT-SIGNATURE. No Base settlement is claimed until one is recorded."
+                    })
+                    .to_string()
+                }
                 "rackcite_fixing" | "fixing" => {
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
                     match state.fixings.list().await {
@@ -1906,7 +1960,7 @@ pub(crate) fn preview_from_comparison(comparison: &Value, params: &QuoteParams) 
             "Free limited preview shows the real cheapest comparable verdict for this exact gpu+variant+hours (gpu={} variant={} hours={} billing={}). Full ranking, other provider prices, sourceUrl, sourcePassage, snapshotHash and rejectedQuotes detail are locked.",
             params.gpu, params.variant, params.hours, params.billing
         ),
-        "Paid GET /api/quote unlocks full sourced detail for 0.02 USDC (20000 atomic units) on eip155:143 via x402 v2.".to_string(),
+        "Paid GET /api/quote unlocks full sourced detail for 0.02 USDC (20000 atomic units) via x402 v2 on Monad eip155:143 (primary) or Base eip155:8453 (second rail, same payTo and price).".to_string(),
         "Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with their checked date and excluded entirely after 30 days. Paid /api/quote refuses with no_fresh_live_rows when no fresh live-api row exists.".to_string(),
         "Free GET /api/replay is a fixed example with exact passages/hashes.".to_string(),
     ];
@@ -2067,7 +2121,6 @@ async fn quote(
     let resource_url = format!("{proto}://{host}{path_and_query}");
 
     let challenge = state.cfg.challenge(&resource_url, "Payment required");
-    let requirements = state.cfg.payment_requirements();
 
     let signature_header = headers
         .get("payment-signature")
@@ -2092,7 +2145,88 @@ async fn quote(
         }
     };
 
-    let facilitator = Facilitator::new(state.http_client.clone(), &state.cfg.facilitator_url);
+    // Route by the payment payload's network (Monad primary, Base second).
+    // Unsupported networks and requirement mismatches fail closed before any
+    // facilitator call; nothing is verified, settled, or served.
+    let payment_network = match x402::payload_network(&payment_payload) {
+        Some(n) => n,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "unsupported_network",
+                    "message": "PAYMENT-SIGNATURE payload is missing a supported network (expected eip155:143 or eip155:8453)."
+                })),
+            )
+                .into_response();
+        }
+    };
+    let requirements = match state.cfg.payment_requirements_for(&payment_network) {
+        Some(r) => r,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "unsupported_network",
+                    "message": format!("Unsupported payment network {payment_network}; supported networks are eip155:143 (Monad, primary) and eip155:8453 (Base)."),
+                    "supportedNetworks": [NETWORK, BASE_NETWORK]
+                })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(msg) = x402::validate_payment_payload(&payment_payload, &requirements) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "payment_requirements_mismatch",
+                "message": msg
+            })),
+        )
+            .into_response();
+    }
+    let facilitator_url = state
+        .cfg
+        .facilitator_url_for(&payment_network)
+        .unwrap_or(state.cfg.facilitator_url.as_str())
+        .to_string();
+    let facilitator = Facilitator::new(state.http_client.clone(), &facilitator_url);
+
+    // Network-scoped replay/idempotency guard: reject a payload that already
+    // produced a receipt (settled or attempted) on this network before any
+    // verify or settle call.
+    let idempotency_key = x402::payment_idempotency_key(&payment_network, &payment_payload);
+    match state.store.list().await {
+        Ok(existing) => {
+            if existing
+                .iter()
+                .any(|r| r.idempotency_key.as_deref() == Some(idempotency_key.as_str()))
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "payment_replay_detected",
+                        "message": "This payment payload was already used on this network. No settlement was attempted; check /receipts.",
+                        "network": payment_network,
+                        "charged": false,
+                        "settlementAttempted": false
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        Err(err) => {
+            eprintln!("failed to read receipts for replay check: {err}");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": "receipts_unavailable",
+                    "message": "Could not check payment replay state; no settlement was attempted."
+                })),
+            )
+                .into_response();
+        }
+    }
 
     // Step 1: verify via facilitator. Fail closed on any error or rejection.
     let verify_result = match facilitator.verify(&payment_payload, &requirements).await {
@@ -2167,11 +2301,12 @@ async fn quote(
         tx_hash: String::new(),
         payer: x402::extract_payer(&verify_result, &verify_result, &payment_payload),
         amount: state.cfg.price_atomic.clone(),
-        network: NETWORK.to_string(),
-        asset: USDC_ASSET.to_string(),
+        network: payment_network.clone(),
+        asset: requirements["asset"].as_str().unwrap_or("").to_string(),
         resource: resource_url.clone(),
         settled_at: rfc3339_now(),
         status: "settlement_attempted".to_string(),
+        idempotency_key: Some(idempotency_key.clone()),
     };
     if let Err(err) = state.store.add(attempt).await {
         eprintln!("failed to record settlement attempt {attempt_id}: {err}");
@@ -2189,11 +2324,12 @@ async fn quote(
                 tx_hash: String::new(),
                 payer: x402::extract_payer(&verify_result, &verify_result, &payment_payload),
                 amount: state.cfg.price_atomic.clone(),
-                network: NETWORK.to_string(),
-                asset: USDC_ASSET.to_string(),
+                network: payment_network.clone(),
+                asset: requirements["asset"].as_str().unwrap_or("").to_string(),
                 resource: resource_url.clone(),
                 settled_at: rfc3339_now(),
                 status: format!("settlement_unknown:{attempt_id}"),
+                idempotency_key: Some(idempotency_key.clone()),
             };
             let _ = state.store.add(unknown).await;
             let denied = state.cfg.challenge(
@@ -2215,11 +2351,12 @@ async fn quote(
                 tx_hash: tx,
                 payer: x402::extract_payer(&settle_result, &verify_result, &payment_payload),
                 amount: state.cfg.price_atomic.clone(),
-                network: NETWORK.to_string(),
-                asset: USDC_ASSET.to_string(),
+                network: payment_network.clone(),
+                asset: requirements["asset"].as_str().unwrap_or("").to_string(),
                 resource: resource_url.clone(),
                 settled_at: rfc3339_now(),
                 status: format!("settlement_pending:{attempt_id}"),
+                idempotency_key: Some(idempotency_key.clone()),
             };
             let _ = state.store.add(pending).await;
         }
@@ -2236,11 +2373,12 @@ async fn quote(
         tx_hash,
         payer: x402::extract_payer(&settle_result, &verify_result, &payment_payload),
         amount: state.cfg.price_atomic.clone(),
-        network: NETWORK.to_string(),
-        asset: USDC_ASSET.to_string(),
+        network: payment_network.clone(),
+        asset: requirements["asset"].as_str().unwrap_or("").to_string(),
         resource: resource_url,
         settled_at: rfc3339_now(),
         status: "settled".to_string(),
+        idempotency_key: Some(idempotency_key.clone()),
     };
 
     if let Err(err) = state.store.add(receipt.clone()).await {
@@ -2583,7 +2721,7 @@ fn build_openapi_base() -> Value {
         "info": {
             "title": "RackCite API",
             "version": "1.0.0",
-            "description": "Sourced, comparable GPU rental quotes across a multi-model catalog (H100, H200, B200, A100, RTX 4090 and more) paid via x402 (0.02 USDC on Monad mainnet eip155:143), plus server-rendered HTML UI routes.",
+            "description": "Sourced, comparable GPU rental quotes across a multi-model catalog (H100, H200, B200, A100, RTX 4090 and more) paid via x402 (0.02 USDC on Monad mainnet eip155:143 primary; Base mainnet eip155:8453 second rail, same payTo and price), plus server-rendered HTML UI routes.",
         },
         "paths": {
             "/": {
@@ -2645,15 +2783,16 @@ fn build_openapi_base() -> Value {
             },
             "/api/quote": {
                 "get": {
-                    "summary": "Comparable sourced GPU quote comparison (x402 v2 paid)", "x-payment-info": {"protocol":"x402","version":2,"scheme":"exact","network":"eip155:143","asset":"USDC","amount":"20000","priceUsdc":"0.02","discovery":"/.well-known/x402"},
-                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage), snapshotHashAlgorithm, and freshness {status, ageSeconds, thresholdSeconds, sourceType, checkedAt, checkedDate}. Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with checked date and excluded after 30 days. If no fresh live-api row exists, the paid verdict is explicitly refused with HTTP 503 {error:no_fresh_live_rows, charged:false, settlementAttempted:false}: the payment signature was verified but settlement was never called, so no payment is charged. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
+                    "summary": "Comparable sourced GPU quote comparison (x402 v2 paid)", "x-payment-info": {"protocol":"x402","version":2,"scheme":"exact","network":"eip155:143","networks":["eip155:143","eip155:8453"],"primaryNetwork":"eip155:143","secondaryNetwork":"eip155:8453","asset":"USDC","amount":"20000","priceUsdc":"0.02","discovery":"/.well-known/x402","accepts":[{"scheme":"exact","network":"eip155:143","asset":"0x754704Bc059F8C67012fEd69BC8A327a5aafb603","amount":"20000","payTo":"0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D","extra":{"name":"USDC","version":"2"}},{"scheme":"exact","network":"eip155:8453","asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","amount":"20000","payTo":"0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D","extra":{"name":"USD Coin","version":"2"}}]},
+                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage), snapshotHashAlgorithm, and freshness {status, ageSeconds, thresholdSeconds, sourceType, checkedAt, checkedDate}. Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with checked date and excluded after 30 days. If no fresh live-api row exists, the paid verdict is explicitly refused with HTTP 503 {error:no_fresh_live_rows, charged:false, settlementAttempted:false}: the payment signature was verified but settlement was never called, so no payment is charged. Two x402 rails: unpaid 402 challenge accepts exactly two entries, Monad eip155:143 first (primary) and Base eip155:8453 second, both exact, 0.02 USDC (20000 atomic units), same EVM payTo. The server routes by the payment payload network, validates asset/amount/payTo/network before calling the per-network facilitator, and fails closed on mismatch, unsupported network, facilitator error, or timeout. Receipts record network and txHash; replay/idempotency keys are network-scoped (duplicate payload returns 409 payment_replay_detected before settlement). No Base settlement is claimed until one is recorded. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
                     "parameters": quote_parameters_schema(),
                     "responses": {
                         "200": {
                             "description": "Paid comparison with sourcePassage, snapshotHash, freshness and settlement receipt",
                             "headers": { "PAYMENT-RESPONSE": { "description": "Base64-encoded x402 settle result", "schema": { "type": "string" } } },
                         },
-                        "400": { "description": "Invalid query parameters (invalid_parameters) or malformed PAYMENT-SIGNATURE (invalid_payment_signature)", "content": error_content },
+                        "400": { "description": "Invalid query parameters (invalid_parameters), malformed PAYMENT-SIGNATURE (invalid_payment_signature), unsupported_network, or payment_requirements_mismatch (wrong network/asset/amount/payTo); no verify/settle is attempted on mismatch", "content": error_content },
+                        "409": { "description": "payment_replay_detected: the same payment payload was already used on this network; no settlement was attempted", "content": error_content },
                         "402": {
                             "description": "x402 payment required (or payment failed verification/settlement; fails closed)",
                             "headers": { "PAYMENT-REQUIRED": { "description": "Base64-encoded payment requirements", "schema": { "type": "string" } } },
@@ -2827,8 +2966,9 @@ fn build_openapi_base() -> Value {
                         "txHash": { "type": "string", "description": "Transaction hash, or empty string until a transaction is known" },
                         "payer": { "type": ["string", "null"] },
                         "amount": { "type": "string", "example": DEFAULT_PRICE_ATOMIC },
-                        "network": { "type": "string", "example": NETWORK },
-                        "asset": { "type": "string", "example": USDC_ASSET },
+                        "network": { "type": "string", "example": NETWORK, "description": "Settled rail network: eip155:143 (Monad primary) or eip155:8453 (Base second)" },
+                        "asset": { "type": "string", "example": USDC_ASSET, "description": "USDC contract for the settled network (Base: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913)" },
+                        "idempotencyKey": { "type": "string", "description": "Network-scoped replay key (<network>:<sha256>); omitted on legacy receipts" },
                         "resource": { "type": "string" },
                         "settledAt": { "type": "string", "format": "date-time" },
                         "status": { "type": "string", "example": "settled", "description": "Lifecycle status: settled, settlement_attempted, settlement_unknown:<attemptId>, or settlement_pending:<attemptId>" }
@@ -3238,6 +3378,11 @@ mod tests {
         let info = &spec["paths"]["/api/quote"]["get"]["x-payment-info"];
         assert_eq!(info["protocol"], "x402");
         assert_eq!(info["network"], "eip155:143");
+        assert_eq!(info["primaryNetwork"], "eip155:143");
+        assert_eq!(info["secondaryNetwork"], "eip155:8453");
+        assert_eq!(info["accepts"].as_array().unwrap().len(), 2);
+        assert_eq!(info["accepts"][0]["network"], "eip155:143");
+        assert_eq!(info["accepts"][1]["network"], "eip155:8453");
         assert_eq!(info["priceUsdc"], "0.02");
     }
 
@@ -3410,6 +3555,10 @@ mod tests {
     }
 
     async fn spawn_test_server() -> TestServer {
+        spawn_test_server_with_cfg(X402Config::from_env()).await
+    }
+
+    async fn spawn_test_server_with_cfg(cfg: X402Config) -> TestServer {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -3420,7 +3569,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let state = Arc::new(AppState {
-            cfg: X402Config::from_env(),
+            cfg,
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -4437,5 +4586,298 @@ mod tests {
         let spec = build_openapi();
         assert!(spec["paths"]["/accuracy"].is_object());
         assert!(spec["paths"]["/api/verdict-accuracy"].is_object());
+    }
+
+    struct MockFacilitatorState {
+        verify_calls: std::sync::atomic::AtomicUsize,
+        settle_calls: std::sync::atomic::AtomicUsize,
+        verify_code: std::sync::atomic::AtomicU16,
+        verify_body: std::sync::Mutex<Value>,
+        settle_code: std::sync::atomic::AtomicU16,
+        settle_body: std::sync::Mutex<Value>,
+    }
+
+    async fn mock_verify_handler(
+        State(st): State<Arc<MockFacilitatorState>>,
+        Json(_body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        st.verify_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let code = st.verify_code.load(std::sync::atomic::Ordering::SeqCst);
+        let body = st.verify_body.lock().unwrap().clone();
+        (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(body))
+    }
+
+    async fn mock_settle_handler(
+        State(st): State<Arc<MockFacilitatorState>>,
+        Json(_body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        st.settle_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let code = st.settle_code.load(std::sync::atomic::Ordering::SeqCst);
+        let body = st.settle_body.lock().unwrap().clone();
+        (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(body))
+    }
+
+    async fn spawn_mock_facilitator() -> (String, Arc<MockFacilitatorState>) {
+        let st = Arc::new(MockFacilitatorState {
+            verify_calls: std::sync::atomic::AtomicUsize::new(0),
+            settle_calls: std::sync::atomic::AtomicUsize::new(0),
+            verify_code: std::sync::atomic::AtomicU16::new(200),
+            verify_body: std::sync::Mutex::new(json!({"isValid": true, "payer": "0xmockpayer"})),
+            settle_code: std::sync::atomic::AtomicU16::new(200),
+            settle_body: std::sync::Mutex::new(json!({"success": true, "transaction": "0xmocktx"})),
+        });
+        let app = Router::new()
+            .route("/verify", post(mock_verify_handler))
+            .route("/settle", post(mock_settle_handler))
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), st)
+    }
+
+    fn payment_payload_for(network: &str, nonce: &str) -> Value {
+        let (asset, name) = if network == BASE_NETWORK {
+            (BASE_USDC_ASSET, "USD Coin")
+        } else {
+            (USDC_ASSET, "USDC")
+        };
+        json!({
+            "x402Version": 2,
+            "accepted": {
+                "scheme": "exact",
+                "network": network,
+                "amount": "20000",
+                "asset": asset,
+                "payTo": x402::DEFAULT_PAY_TO,
+                "maxTimeoutSeconds": 300,
+                "extra": {"name": name, "version": "2"}
+            },
+            "payload": {
+                "signature": format!("0xsig-{network}-{nonce}"),
+                "authorization": {
+                    "from": "0x1111111111111111111111111111111111111111",
+                    "to": x402::DEFAULT_PAY_TO,
+                    "value": "20000",
+                    "validAfter": "0",
+                    "validBefore": "9999999999",
+                    "nonce": nonce
+                }
+            }
+        })
+    }
+
+    fn write_fresh_gh200_snapshot(path: &std::path::Path) {
+        let now = rfc3339_now();
+        let snapshot = json!({
+            "updatedAt": now,
+            "rows": [{
+                "provider": "Lambda",
+                "gpu": "GH200",
+                "variant": "standard",
+                "billing": "on-demand",
+                "pricePerHourUsd": 2.59,
+                "sourceUrl": "https://lambda.com/pricing",
+                "checkedAt": now,
+                "sourceType": "gateway-evidence",
+                "sourcePassage": "NVIDIA GH200 96 GB ... PRICE/GPU/HR $2.59 (1x GPU instance)",
+                "sourcePassageKind": "curated-snapshot"
+            }],
+            "attempts": []
+        });
+        std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_rail_quote_routing_receipts_replay_and_fail_closed() {
+        let (monad_url, monad_mock) = spawn_mock_facilitator().await;
+        let (base_url, base_mock) = spawn_mock_facilitator().await;
+        base_mock.settle_body.lock().unwrap().clone_from(&json!({"success": true, "transaction": "0xbase_tx_1"}));
+        monad_mock.settle_body.lock().unwrap().clone_from(&json!({"success": true, "transaction": "0xmonad_tx_1"}));
+        let cfg = X402Config {
+            pay_to: x402::DEFAULT_PAY_TO.to_string(),
+            facilitator_url: monad_url,
+            facilitator_url_base: base_url,
+            price_atomic: "20000".to_string(),
+        };
+        let snap_path = std::env::temp_dir().join(format!(
+            "rackcite-a3-snapshot-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_fresh_gh200_snapshot(&snap_path);
+        std::env::set_var("SNAPSHOT_FILE", &snap_path);
+        let srv = spawn_test_server_with_cfg(cfg).await;
+        let client = test_client();
+
+        // Unpaid challenge offers exactly two accepts: Monad first, Base second.
+        let unpaid = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168&billing=on-demand", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpaid.status(), 402);
+        let challenge: Value = unpaid.json().await.unwrap();
+        let accepts = challenge["accepts"].as_array().unwrap();
+        assert_eq!(accepts.len(), 2);
+        assert_eq!(accepts[0]["network"], "eip155:143");
+        assert_eq!(accepts[1]["network"], "eip155:8453");
+        assert_eq!(accepts[0]["payTo"], accepts[1]["payTo"]);
+        assert_eq!(accepts[1]["asset"], BASE_USDC_ASSET);
+        assert_eq!(accepts[1]["extra"]["name"], "USD Coin");
+
+        // Discovery and MCP quote_challenge advertise both rails, Monad first.
+        let wk: Value = client
+            .get(format!("{}/.well-known/x402", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wk["resources"].as_array().unwrap().len(), 2);
+        assert_eq!(wk["resources"][0]["network"], "eip155:143");
+        assert_eq!(wk["resources"][1]["network"], "eip155:8453");
+        assert_eq!(wk["accepts"].as_array().unwrap().len(), 2);
+        let mcp = client
+            .post(format!("{}/mcp", srv.base))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"quote_challenge","arguments":{}}}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let mcp_text = mcp["result"]["content"][0]["text"].as_str().unwrap();
+        let mcp_json: Value = serde_json::from_str(mcp_text).unwrap();
+        assert_eq!(mcp_json["accepts"].as_array().unwrap().len(), 2);
+        assert_eq!(mcp_json["accepts"][0]["network"], "eip155:143");
+        assert_eq!(mcp_json["accepts"][1]["network"], "eip155:8453");
+
+        // Base rail: verify+settle routed to the Base facilitator; receipt records network.
+        let base_payload = payment_payload_for(BASE_NETWORK, "0xbase1");
+        let base_header = encode_base64_json(&base_payload);
+        let paid_base = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168&billing=on-demand", srv.base))
+            .header("payment-signature", &base_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paid_base.status(), 200);
+        let base_body: Value = paid_base.json().await.unwrap();
+        assert_eq!(base_body["receipt"]["network"], "eip155:8453");
+        assert_eq!(base_body["receipt"]["txHash"], "0xbase_tx_1");
+        assert_eq!(base_body["receipt"]["asset"], BASE_USDC_ASSET);
+        assert!(base_body["receipt"]["idempotencyKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("eip155:8453:"));
+        assert_eq!(base_body["quotes"][0]["freshness"]["status"], "fresh");
+        assert_eq!(base_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(monad_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(monad_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Replay of the same payload on the same network is rejected before settle.
+        let replay = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168&billing=on-demand", srv.base))
+            .header("payment-signature", &base_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 409);
+        let replay_body: Value = replay.json().await.unwrap();
+        assert_eq!(replay_body["error"], "payment_replay_detected");
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Same nonce/signature on Monad is a different network-scoped key and
+        // routes to the Monad facilitator; receipt records eip155:143.
+        let monad_payload = payment_payload_for(NETWORK, "0xbase1");
+        let monad_header = encode_base64_json(&monad_payload);
+        let paid_monad = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168&billing=on-demand", srv.base))
+            .header("payment-signature", &monad_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paid_monad.status(), 200);
+        let monad_body: Value = paid_monad.json().await.unwrap();
+        assert_eq!(monad_body["receipt"]["network"], "eip155:143");
+        assert_eq!(monad_body["receipt"]["txHash"], "0xmonad_tx_1");
+        assert_eq!(monad_body["receipt"]["asset"], USDC_ASSET);
+        assert_eq!(monad_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(monad_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Unsupported network and requirement mismatch fail closed with no calls.
+        let bad_net = payment_payload_for("eip155:1", "0xbadnet");
+        let r = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base))
+            .header("payment-signature", encode_base64_json(&bad_net))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"], "unsupported_network");
+
+        let mut mismatch = payment_payload_for(BASE_NETWORK, "0xmismatch");
+        mismatch["accepted"]["asset"] = json!(USDC_ASSET);
+        let r = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base))
+            .header("payment-signature", encode_base64_json(&mismatch))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"], "payment_requirements_mismatch");
+        assert_eq!(base_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Facilitator verify rejection fails closed (402, no settle, no quote data).
+        *base_mock.verify_body.lock().unwrap() = json!({"isValid": false, "invalidReason": "bad sig"});
+        let denied_payload = payment_payload_for(BASE_NETWORK, "0xdenied");
+        let r = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base))
+            .header("payment-signature", encode_base64_json(&denied_payload))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Facilitator settle failure fails closed too; attempt receipt keeps network.
+        *base_mock.verify_body.lock().unwrap() = json!({"isValid": true, "payer": "0xmockpayer"});
+        *base_mock.settle_body.lock().unwrap() = json!({"success": false, "errorReason": "insufficient funds"});
+        let settle_fail_payload = payment_payload_for(BASE_NETWORK, "0xsettlefail");
+        let r = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base))
+            .header("payment-signature", encode_base64_json(&settle_fail_payload))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let receipts = srv.state.store.list().await.unwrap();
+        let attempt = receipts
+            .iter()
+            .find(|x| x.status == "settlement_attempted" && x.network == "eip155:8453")
+            .expect("settlement attempt receipt with Base network");
+        assert!(attempt.idempotency_key.as_deref().unwrap().starts_with("eip155:8453:"));
+
+        // Facilitator HTTP error fails closed.
+        base_mock.verify_code.store(500, std::sync::atomic::Ordering::SeqCst);
+        let err_payload = payment_payload_for(BASE_NETWORK, "0xverr");
+        let r = client
+            .get(format!("{}/api/quote?gpu=GH200&variant=standard&hours=168", srv.base))
+            .header("payment-signature", encode_base64_json(&err_payload))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        std::env::remove_var("SNAPSHOT_FILE");
+        let _ = std::fs::remove_file(&snap_path);
     }
 }

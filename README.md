@@ -278,6 +278,16 @@ curl -s "$BASE/api/fixing"
 curl -s "$BASE/api/fixing/history?limit=5"
 ```
 
+## x402 two rails: Monad primary, Base second
+
+- Unpaid `GET /api/quote` returns HTTP 402 with exactly two `accepts` entries: Monad mainnet `eip155:143` first (primary, existing rail) and Base mainnet `eip155:8453` second. Both use scheme `exact`, amount `20000` atomic (0.02 USDC), and the same EVM `payTo`.
+- Monad USDC asset `0x754704Bc059F8C67012fEd69BC8A327a5aafb603`, EIP-712 domain `name: "USDC"`, `version: "2"`.
+- Base USDC asset `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (verified on-chain via `mainnet.base.org` `name()` = "USD Coin", `version()` = "2", `symbol()` = "USDC", `decimals()` = 6), EIP-712 domain `name: "USD Coin"`, `version: "2"`.
+- Per-network facilitator routing (`FACILITATOR_URL` for Monad, `FACILITATOR_URL_BASE` for Base). The default Base facilitator is keyless and its `/supported` endpoint lists `x402Version: 2, scheme: exact, network: eip155:8453`.
+- The quote handler routes by the payment payload's network, validates network/scheme/asset/amount/payTo before any facilitator call, and fails closed on mismatch, unsupported network, facilitator error, or timeout on either rail.
+- Receipts record the settled `network` and `txHash` (plus `asset` and network-scoped `idempotencyKey`). Replay/idempotency keys are network-scoped: reusing the same payload on the same network returns `409 payment_replay_detected` before settlement, while the same signature shape on the other rail is a distinct key.
+- No settled Base payment is claimed until one is actually recorded on `/receipts`.
+
 ## Configuration
 
 All configuration is via environment variables. Never commit API keys or RPC URLs containing credentials.
@@ -286,7 +296,8 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | --- | --- | --- | --- |
 | `PORT` | `4020` | No | HTTP listen port |
 | `PAY_TO` | `0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D` | No | USDC recipient address |
-| `FACILITATOR_URL` | `https://x402-facilitator.molandak.org` | No | x402 facilitator base URL |
+| `FACILITATOR_URL` | `https://x402-facilitator.molandak.org` | No | x402 facilitator base URL for Monad eip155:143 (primary rail) |
+| `FACILITATOR_URL_BASE` | `https://facilitator.payai.network` | No | x402 facilitator base URL for Base eip155:8453 (second rail; keyless, lists eip155:8453 exact in /supported) |
 | `PRICE_ATOMIC` | `20000` | No | Price in USDC atomic units (6 decimals) |
 | `RECEIPTS_FILE` | `data/receipts.json` | No | JSON file used to persist settled receipts |
 | `ACCOUNT_STORE_FILE` | `data/accounts.json` | No | JSON file for accounts, sessions (hashed tokens), API keys (hashed), watchlist, usage history |
