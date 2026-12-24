@@ -25,7 +25,7 @@ Live: **[rackcite.sieralabs.com](https://rackcite.sieralabs.com)** ·
 
 RackCite is a paid GPU rental quote comparison API (39 catalog GPU models, 50 variants — H100/H200/B200/A100/RTX 4090 and more) plus a premium web UI, built in Rust with [axum](https://github.com/tokio-rs/axum) as a single binary (server-rendered HTML, embedded assets, no frontend build step), settled via [x402](https://x402.org/) on **Monad mainnet** (`eip155:143`).
 
-An agent requests a quote for a specific GPU variant and billing mode, pays **0.02 USDC** through x402, and receives a comparable price comparison. Every quote row carries its own `sourceUrl`, `checkedAt` timestamp, exact `sourcePassage`, and a recomputable SHA-256 `snapshotHash`. Cheaper non-comparable rows (different variant or billing) are never ranked — they appear only in `rejectedQuotes` with reasons. A free redacted preview and a free fixed replay example with full passages and hashes are available without payment.
+An agent requests a quote for a specific GPU variant and billing mode, pays **0.02 USDC** through x402, and receives a comparable price comparison. Every quote row carries its own `sourceUrl`, `checkedAt` timestamp, exact `sourcePassage`, and a recomputable SHA-256 `snapshotHash`. Cheaper non-comparable rows (different variant or billing) are never ranked — they appear only in `rejectedQuotes` with reasons. A free limited preview (real cheapest comparable verdict, with other provider prices and source details locked) and a free fixed replay example with full passages and hashes are available without payment.
 
 <p align="center">
   <img src="docs/screenshot-desktop.png" alt="RackCite landing page on desktop: cheapest comparable H100 verdict" width="920">
@@ -51,7 +51,7 @@ Hyperstack saves **$92.40** over 168 hours. Rejected as non-comparable: Hypersta
 | Page | What it shows |
 | --- | --- |
 | [`/`](https://rackcite.sieralabs.com/) | Wedge, verdict above the comparable table, rejected rows, gateway evidence, proof strip, how 402 works, curl examples |
-| [`/dashboard`](https://rackcite.sieralabs.com/dashboard) | Redacted preview console (gpu/variant/hours/billing) with fragment swap, paid-quote panel, perk status summary — no fake wallet |
+| [`/dashboard`](https://rackcite.sieralabs.com/dashboard) | Limited preview console (gpu/variant/hours/billing) showing the real cheapest verdict with other provider prices and source details locked, plus fragment swap, locked items list, paid-quote panel, and perk status summary — no fake wallet |
 | [`/receipts`](https://rackcite.sieralabs.com/receipts) | Mainnet receipts + settlement attempts (honest empty state), labelled testnet-only proof; JSON for API clients |
 | [`/perks`](https://rackcite.sieralabs.com/perks) | Fortytwo/Z.ai/QuickNode/Chainstack/Alchemy/research-gateway/PostHog status exactly as `/status` reports it |
 | [`/docs`](https://rackcite.sieralabs.com/docs) | Full API guide: x402 flow, endpoints, curl, validation, errors, hashes, freshness, honesty semantics |
@@ -59,20 +59,20 @@ Hyperstack saves **$92.40** over 168 hours. Rejected as non-comparable: Hypersta
 
 ## Source passages and snapshot hashes
 
-Each row in `quotes` (and in `rejectedQuotes`) includes:
+Each row in `quotes` (and in `rejectedQuotes`) from paid `GET /api/quote` and free `GET /api/replay` includes:
 
 - `sourcePassage`: the evidence behind the price.
   - `provider-page` rows carry the verbatim provider passage (e.g. from a curated or replay snapshot).
   - `live-api-field` rows carry the exact API field reference: RunPod GraphQL `gpuTypes[id="NVIDIA H100 80GB HBM3"].securePrice = 4.39` / `...communityPrice = 2.69`, or Vast.ai `offers[id=<id>].dph_total = <4dp> (gpu_name="...", gpu_ram=...MB, num_gpus=1, verified=true, rentable=true; cheapest verified listing, marketplace host varies)`.
   - If a curated row has no stored passage, RackCite synthesizes a deterministic summary (`{provider} {gpu} {variant} {billing}: ${price:.2} per GPU-hour (checked {checked_at}, source {source_url})`) and labels its kind `curated-snapshot` — generated text is never presented as a verbatim provider quote.
-- `sourcePassageKind`: `provider-page`, `live-api-field`, `curated-snapshot`, or `redacted` (preview only).
+- `sourcePassageKind`: `provider-page`, `live-api-field`, or `curated-snapshot`.
 - `snapshotHash` and `snapshotHashAlgorithm` (`"sha256"`): lowercase hex SHA-256 of the canonical UTF-8 string below. Anyone can recompute it to verify a quote has not been altered:
 
 ```text
 provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage
 ```
 
-Fields are joined with `|` in the exact order above, and `priceCents` is the rounded integer cents of the hourly price (`round(pricePerHourUsd * 100)`). In `/api/preview` responses, each row carries `sourcePassage: null`, `sourcePassageKind: "redacted"`, and a `snapshotHash` computed over fixed redacted-sample fields (`priceCents` `0`, empty URL/passage strings) — no exact price or passage is exposed or hashed.
+Fields are joined with `|` in the exact order above, and `priceCents` is the rounded integer cents of the hourly price (`round(pricePerHourUsd * 100)`). Free `GET /api/preview` returns `limited: true` with the real cheapest comparable verdict and at most one `quotes` row carrying only `provider`, `pricePerHourUsd`, `totalUsd`, `checkedAt`, `sourceType`, and `comparable` — `sourceUrl`, `sourcePassage`, and `snapshotHash` keys are omitted (locked) rather than faked, and no other provider's price is exposed. Paid `GET /api/quote` (0.02 USDC via x402 on `eip155:143`) unlocks every sourced row with its full passage and recomputable hash.
 
 Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Rows refreshed through the research gateway carry `sourceType: "gateway-evidence"` and include `evidenceId` and `requestId` when the gateway supplied them (in both `quotes` and `rejectedQuotes`). Rows rejected for variant mismatch, billing mismatch, or invalid price (and matching the requested GPU) appear in `rejectedQuotes` with `comparable: false` and a `rejectionReasons` array of strings. Rejected rows are never ranked or mixed into `quotes`, and the human-readable `notes` array still explains rejections.
 
@@ -98,11 +98,11 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 | Method | Path | Payment | Description |
 | --- | --- | --- | --- |
 | `GET` | `/` | Free | Landing page: Three.js GPU-rack hero (lazy, reduced-motion safe), verdict, comparable/rejected tables, gateway evidence |
-| `GET` | `/dashboard` | Free | Redacted preview console (400 with rendered error panel on invalid params) |
-| `GET` | `/partials/preview` | Free | HTML fragment of the redacted preview result |
+| `GET` | `/dashboard` | Free | Limited preview console rendering the real cheapest comparable verdict with other prices and sources locked (400 with rendered error panel on invalid params) |
+| `GET` | `/partials/preview` | Free | HTML fragment of the real limited verdict (cheapest row only), locked items list, and paid panel |
 | `GET` | `/perks` | Free | Perk/RPC/inference/analytics/gateway status page |
 | `GET` | `/health` | Free | Liveness check: `{"ok":true,"service":"rackcite"}` |
-| `GET` | `/api/preview` | Free | Redacted sample quote response (`sourcePassage: null`, redacted `snapshotHash`, no exact prices) |
+| `GET` | `/api/preview` | Free | Limited preview JSON (`limited: true`): real cheapest comparable verdict and cheapest row only; full ranking, other provider prices, and source details locked |
 | `GET` | `/api/replay` | Free | Deterministic fixed H100 SXM example with exact passages, hashes, and rejected rows |
 | `GET` | `/api/catalog` | Free | GPU catalog JSON `{gpus:[{gpu,variants:[{variant,memoryGb,providers}]}],count,variantCount}`; `providers` lists live RunPod/Vast.ai mappings only (Lambda is curated-only where present) |
 | `GET` | `/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand` | x402 | `402` challenge unpaid; comparison + receipt once settled (any catalog `gpu`/`variant` supported) |
@@ -129,6 +129,19 @@ Quote parameters:
 - **Live Vast.ai bundles API** (`GET https://console.vast.ai/api/v0/bundles/?q=<urlencoded json>`, no API key, 5s timeout): queries `verified=true`, `rentable=true`, `num_gpus=1`, exact `gpu_name`, ordered by `dph_total` ascending. Offers are filtered to `gpu_ram` (MB) within **92%..108%** of `memory_gb * 1024` (rejects modded 48GB RTX 4090s and 80GB offers for 40GB variants); the cheapest passing offer wins with full `f64` `dph_total` (output rounded to cents, exact 4dp in `sourcePassage`). This is the cheapest verified marketplace listing at check time (host varies), not a typical rate.
 - **Lambda curated snapshots** in `data/quotes.json` (`https://lambda.com/pricing`, `sourceType: curated`, `sourcePassageKind: provider-page`): H100 SXM $4.89 / PCIe $3.79 plus 1x GPU rows checked `2026-12-24T13:50:00Z` — B200 SXM $7.99, GH200 standard $2.59, A100 SXM-40GB $1.99, A100 PCIe-40GB $1.99, A10 standard $1.29, RTXA6000 standard $1.09, QuadroRTX6000 standard $0.69.
 - Live rows overlay curated/gateway rows only when `provider + gpu + variant + billing` match. Variants with neither `runpod_id` nor `vast_name` (`GH200 standard`, `A10 standard`, `A100 PCIe-40GB`) are curated-only (Lambda rows above); variants with no sourced row return an empty `quotes` array (`cheapestProvider: null`), never an invented price. Prices are never invented.
+
+### Free limited preview (`GET /api/preview`)
+
+`GET /api/preview` runs the exact same comparison engine as paid `GET /api/quote` (`compare_quotes`: live RunPod/Vast.ai where mapped plus curated/gateway overlay, comparable-only ranking) and projects the result into a limited view:
+
+- `limited: true`, `redacted: false`, plus the requested `gpu`, `variant`, `hours`, `billing` and `generatedAt`.
+- `verdict` from the real cheapest comparable row (`quotes[0]`): `cheapestProvider`, `pricePerHourUsd`, `totalUsd`, `savingsVsMostExpensiveUsd` (from the comparison's best-vs-highest comparable savings), `quoteCount` (comparable quotes checked), `rejectedCount` (non-comparable rows rejected), `checkedAt`, and `sourceType`. Top-level `cheapestProvider` and `savingsVsMostExpensiveUsd` mirror the same values for compatibility.
+- `quotes` contains **only** that cheapest row (an empty array when none) and only the fields `provider`, `pricePerHourUsd`, `totalUsd`, `checkedAt`, `sourceType`, `comparable`. `sourceUrl`, `sourcePassage`, `sourcePassageKind`, `snapshotHash`, `snapshotHashAlgorithm`, `evidenceId`, and `requestId` keys are never emitted.
+- `locked` lists exactly: `"full ranking"`, `"other provider prices"`, `"sourceUrl"`, `"sourcePassage"`, `"snapshotHash"`, `"rejectedQuotes detail"`.
+- `notes` are honest preview notes (never the full comparison's `notes`, which can mention other providers and prices).
+- When no comparable quote is found, the verdict price/provider/timestamp fields are `null`, `quoteCount` is `0`, `quotes` is empty, and the note states honestly that nothing was invented.
+
+Full ranking, other provider prices, source URLs, passages, and snapshot hashes are unlocked by paid `GET /api/quote` for **0.02 USDC** (`20000` atomic units) on `eip155:143` via x402 v2. Free `GET /api/replay` remains a fixed example with exact passages and hashes.
 
 ### Free replay example (`GET /api/replay`)
 
@@ -165,13 +178,13 @@ BASE=http://localhost:4020
 # Health check
 curl -s "$BASE/health"
 
-# Free redacted preview
+# Free limited preview (real cheapest verdict; other prices and sources locked)
 curl -s "$BASE/api/preview"
 
 # Free deterministic replay example (exact passages and snapshot hashes)
 curl -s "$BASE/api/replay"
 
-# GPU catalog and a non-H100 comparison
+# GPU catalog and a non-H100 limited preview
 curl -s "$BASE/api/catalog"
 curl -s "$BASE/api/preview?gpu=A100&hours=24&variant=SXM-80GB"
 

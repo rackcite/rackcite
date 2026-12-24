@@ -172,17 +172,53 @@ async fn docs(State(state): State<Arc<AppState>>) -> Html<String> {
     ))
 }
 
+async fn preview_fragment(
+    raw_query: Option<&str>,
+    price_atomic: &str,
+) -> (StatusCode, String) {
+    match parse_quote_params(raw_query) {
+        Ok(params) => {
+            let comparison = crate::compare::compare_quotes(
+                &params.gpu,
+                params.hours,
+                &params.variant,
+                &params.billing,
+            )
+            .await;
+            let preview = preview_from_comparison(&comparison, &params);
+            (
+                StatusCode::OK,
+                ui::render_preview_result(&params, &preview, price_atomic),
+            )
+        }
+        Err(message) => ui::render_preview_error(&message),
+    }
+}
+
 async fn dashboard(
     State(state): State<Arc<AppState>>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let status = combined_status_json(&state.gateway_cfg, &state.snapshot_store).await;
-    let (code, html) = ui::dashboard_page(
-        raw_query.as_deref(),
-        &rfc3339_now(),
-        &status,
-        &state.cfg.price_atomic,
-    );
+    // No-JS GPU change: "load variants" drops the previous GPU's variant so
+    // validation uses the selected GPU's default variant instead of HTTP 400.
+    let load_variants = raw_query
+        .as_deref()
+        .map(|q| q.split('&').any(|pair| pair == "action=load-variants"))
+        .unwrap_or(false);
+    let effective_query = if load_variants {
+        raw_query
+            .as_deref()
+            .unwrap_or("")
+            .split('&')
+            .filter(|pair| !pair.starts_with("variant=") && *pair != "action=load-variants")
+            .collect::<Vec<_>>()
+            .join("&")
+    } else {
+        raw_query.unwrap_or_default()
+    };
+    let fragment = preview_fragment(Some(&effective_query), &state.cfg.price_atomic).await;
+    let (code, html) = ui::dashboard_page(Some(&effective_query), &status, fragment);
     (code, Html(html)).into_response()
 }
 
@@ -190,11 +226,8 @@ async fn preview_partial(
     State(state): State<Arc<AppState>>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
-    let (code, html) = ui::preview_partial(
-        raw_query.as_deref(),
-        &rfc3339_now(),
-        &state.cfg.price_atomic,
-    );
+    let (code, html) =
+        preview_fragment(raw_query.as_deref(), &state.cfg.price_atomic).await;
     (code, Html(html)).into_response()
 }
 
@@ -330,7 +363,14 @@ async fn preview(RawQuery(raw_query): RawQuery) -> Response {
         }
     };
     analytics::capture("quote_preview", json!({"$lib": "rackcite-rust"}));
-    Json(preview_json(&rfc3339_now(), &params)).into_response()
+    let comparison = crate::compare::compare_quotes(
+        &params.gpu,
+        params.hours,
+        &params.variant,
+        &params.billing,
+    )
+    .await;
+    Json(preview_from_comparison(&comparison, &params)).into_response()
 }
 
 async fn replay() -> impl IntoResponse {
@@ -385,60 +425,113 @@ async fn api_catalog() -> impl IntoResponse {
     Json(catalog_json())
 }
 
-pub(crate) fn preview_json(now: &str, params: &QuoteParams) -> Value {
-    let samples = [
-        "sample-provider-a (redacted)",
-        "sample-provider-b (redacted)",
-    ];
-    let quotes: Vec<Value> = samples
-        .iter()
-        .map(|provider| {
-            // Redacted-sample canonical hash: priceCents = 0 and empty URL/passage
-            // placeholders match the null sourceUrl / sourcePassage fields below.
-            let hash = compare::snapshot_hash(
-                provider,
-                &params.gpu,
-                &params.variant,
-                &params.billing,
-                0,
-                "",
-                now,
-                "curated",
-                "redacted",
-                "",
-            );
-            json!({
-                "provider": provider,
-                "pricePerHourUsd": null,
-                "totalUsd": null,
-                "sourceUrl": null,
-                "checkedAt": now,
-                "sourceType": "curated",
-                "sourcePassage": null,
-                "sourcePassageKind": "redacted",
-                "snapshotHash": hash,
-                "snapshotHashAlgorithm": "sha256",
-                "comparable": true,
-                "redacted": true,
-            })
+const PREVIEW_LOCKED: [&str; 6] = [
+    "full ranking",
+    "other provider prices",
+    "sourceUrl",
+    "sourcePassage",
+    "snapshotHash",
+    "rejectedQuotes detail",
+];
+
+/// Pure projection of a full comparison into the free limited preview:
+/// real cheapest comparable verdict only, no source URLs, passages, or hashes.
+pub(crate) fn preview_from_comparison(comparison: &Value, params: &QuoteParams) -> Value {
+    let quotes = comparison.get("quotes").and_then(Value::as_array);
+    let quote_count = quotes.map(Vec::len).unwrap_or(0);
+    let rejected_count = comparison
+        .get("rejectedQuotes")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let first = quotes.and_then(|rows| rows.first());
+
+    let (cheapest_provider, price_per_hour, total_usd, savings_usd, checked_at, source_type) =
+        match first {
+            Some(row) => (
+                row.get("provider").cloned().unwrap_or(Value::Null),
+                row.get("pricePerHourUsd").cloned().unwrap_or(Value::Null),
+                row.get("totalUsd").cloned().unwrap_or(Value::Null),
+                comparison
+                    .get("savingsVsMostExpensiveUsd")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                row.get("checkedAt").cloned().unwrap_or(Value::Null),
+                row.get("sourceType").cloned().unwrap_or(Value::Null),
+            ),
+            None => (
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+        };
+
+    let preview_quotes: Vec<Value> = first
+        .map(|row| {
+            vec![json!({
+                "provider": row.get("provider").cloned().unwrap_or(Value::Null),
+                "pricePerHourUsd": row.get("pricePerHourUsd").cloned().unwrap_or(Value::Null),
+                "totalUsd": row.get("totalUsd").cloned().unwrap_or(Value::Null),
+                "checkedAt": row.get("checkedAt").cloned().unwrap_or(Value::Null),
+                "sourceType": row.get("sourceType").cloned().unwrap_or(Value::Null),
+                "comparable": row.get("comparable").cloned().unwrap_or(json!(true)),
+            })]
         })
-        .collect();
+        .unwrap_or_default();
+
+    let generated_at = comparison
+        .get("generatedAt")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or_else(|| {
+            first
+                .and_then(|row| row.get("checkedAt"))
+                .filter(|v| !v.is_null())
+                .cloned()
+        })
+        .unwrap_or(Value::Null);
+
+    let mut notes = vec![
+        format!(
+            "Free limited preview shows the real cheapest comparable verdict for this exact gpu+variant+hours (gpu={} variant={} hours={} billing={}). Full ranking, other provider prices, sourceUrl, sourcePassage, snapshotHash and rejectedQuotes detail are locked.",
+            params.gpu, params.variant, params.hours, params.billing
+        ),
+        "Paid GET /api/quote unlocks full sourced detail for 0.02 USDC (20000 atomic units) on eip155:143 via x402 v2.".to_string(),
+        "Free GET /api/replay is a fixed example with exact passages/hashes.".to_string(),
+    ];
+    if quote_count == 0 {
+        notes.push(format!(
+            "No comparable quote was found for this gpu+variant+billing right now (gpu={} variant={} billing={}); nothing was invented.",
+            params.gpu, params.variant, params.billing
+        ));
+    }
 
     json!({
-        "redacted": true,
+        "limited": true,
+        "redacted": false,
         "gpu": params.gpu,
-        "hours": params.hours,
         "variant": params.variant,
+        "hours": params.hours,
         "billing": params.billing,
-        "generatedAt": now,
-        "quotes": quotes,
-        "cheapestProvider": null,
-        "savingsVsMostExpensiveUsd": null,
-        "notes": [
-            "Redacted free preview: the two sample rows illustrate the response shape only and are not actual providers, prices, or a provider count for this GPU. Exact prices, rankings, passages, and provider source URLs are omitted; see GET /api/catalog for live/curated provider coverage per gpu+variant.",
-            "See the free GET /api/replay example with exact sourcePassage passages and verifiable snapshotHash hashes (no payment required).",
-            "Unlock full sourced comparable quotes with sourcePassage and snapshotHash for 0.02 USDC (20000 atomic units) on eip155:143 via GET /api/quote using x402 v2."
-        ],
+        "generatedAt": generated_at,
+        "verdict": {
+            "cheapestProvider": cheapest_provider,
+            "pricePerHourUsd": price_per_hour,
+            "totalUsd": total_usd,
+            "savingsVsMostExpensiveUsd": savings_usd,
+            "quoteCount": quote_count,
+            "rejectedCount": rejected_count,
+            "checkedAt": checked_at,
+            "sourceType": source_type,
+        },
+        "cheapestProvider": cheapest_provider,
+        "savingsVsMostExpensiveUsd": savings_usd,
+        "quotes": preview_quotes,
+        "locked": PREVIEW_LOCKED,
+        "notes": notes,
     })
 }
 
@@ -911,21 +1004,22 @@ fn build_openapi() -> Value {
             },
             "/dashboard": {
                 "get": {
-                    "summary": "Server-rendered redacted preview console",
-                    "description": "Form GET target. Renders the redacted preview fragment or, on invalid parameters, a friendly rendered error panel with HTTP 400.",
+                    "summary": "Server-rendered limited preview console",
+                    "description": "Form GET target. Runs the same comparison engine as paid /api/quote and renders the real cheapest comparable verdict (limited:true): provider, $/h, total, savings vs most expensive, comparable and rejected counts, checkedAt, and sourceType, while full ranking, other provider prices, source URLs, passages, and hashes stay locked. Renders an error panel with HTTP 400 on invalid parameters.",
                     "parameters": quote_parameters_schema(),
                     "responses": {
-                        "200": html_response("HTML dashboard with redacted preview result"),
+                        "200": html_response("HTML dashboard with the real limited cheapest verdict, locked items list, and paid unlock panel"),
                         "400": html_response("HTML dashboard with rendered invalid_parameters error panel")
                     }
                 }
             },
             "/partials/preview": {
                 "get": {
-                    "summary": "HTML fragment of the redacted preview result",
+                    "summary": "HTML fragment of the limited preview verdict",
+                    "description": "Runs the real comparison engine and returns a limited:true HTML fragment with the real cheapest comparable verdict (provider, hourly price, total, savings, counts, checkedAt, sourceType), the locked items list, and the paid unlock panel. Full ranking and other provider prices and sources stay locked.",
                     "parameters": quote_parameters_schema(),
                     "responses": {
-                        "200": html_response("HTML fragment of redacted preview rows and paid panel"),
+                        "200": html_response("HTML fragment of the real limited cheapest verdict, locked items list, and paid panel"),
                         "400": html_response("HTML error fragment with invalid_parameters message")
                     }
                 }
@@ -939,11 +1033,14 @@ fn build_openapi() -> Value {
             "/health": { "get": { "summary": "Health check", "responses": { "200": { "description": "Healthy" } } } },
             "/api/preview": {
                 "get": {
-                    "summary": "Free redacted sample comparison",
-                    "description": "Redacted sample with no exact prices or passages: rows have sourcePassage: null, sourcePassageKind: \"redacted\", snapshotHash (SHA-256 over redacted sample fields with priceCents 0), and snapshotHashAlgorithm: \"sha256\".",
+                    "summary": "Free limited preview with the real cheapest verdict",
+                    "description": "Runs the same comparison engine as paid GET /api/quote and returns limited:true and redacted:false. Exposes the real cheapest comparable verdict plus at most one quotes row (only provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable). Full ranking, other provider prices, sourceUrl, sourcePassage, snapshotHash and rejectedQuotes detail are locked and omitted as keys. When no comparable quote exists, verdict price fields are null and quotes is empty.",
                     "parameters": quote_parameters_schema(),
                     "responses": {
-                        "200": { "description": "Redacted sample with sourcePassage null and redacted snapshotHash (no exact prices)" },
+                        "200": {
+                            "description": "Limited preview JSON (limited:true, redacted:false) with the real cheapest verdict and cheapest row only; other provider prices and source details locked",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Preview" } } }
+                        },
                         "400": { "description": "Invalid query parameters", "content": error_content }
                     }
                 }
@@ -1038,7 +1135,7 @@ fn build_openapi() -> Value {
                 },
                 "Quote": {
                     "type": "object",
-                    "description": "Accepted, rejected, or redacted quote row. Preview rows use null for pricePerHourUsd, totalUsd, sourceUrl, and sourcePassage; rejected rows add rejectionReasons and comparable false.",
+                    "description": "Accepted or rejected quote row from paid /api/quote or the free /api/replay example. Rejected rows add rejectionReasons and set comparable false. Free /api/preview rows use the reduced PreviewQuote shape instead.",
                     "properties": {
                         "provider": { "type": "string" },
                         "gpu": { "type": "string", "example": "H100" },
@@ -1050,16 +1147,63 @@ fn build_openapi() -> Value {
                         "checkedAt": { "type": "string" },
                         "sourceType": { "type": "string" },
                         "sourcePassage": { "type": ["string", "null"] },
-                        "sourcePassageKind": { "type": "string", "enum": ["provider-page", "live-api-field", "curated-snapshot", "redacted"] },
+                        "sourcePassageKind": { "type": "string", "enum": ["provider-page", "live-api-field", "curated-snapshot"] },
                         "snapshotHash": { "type": "string", "description": "Lowercase hex SHA-256 of canonical snapshot fields" },
                         "snapshotHashAlgorithm": { "type": "string", "example": "sha256" },
                         "comparable": { "type": "boolean" },
-                        "redacted": { "type": "boolean", "description": "True only on redacted preview rows" },
                         "rejectionReasons": { "type": "array", "items": { "type": "string" }, "description": "Present on rejectedQuotes rows only" },
                         "evidenceId": { "type": ["string", "null"], "description": "Research-gateway evidence id when refreshed via gateway" },
                         "requestId": { "type": ["string", "null"], "description": "Research-gateway request id when refreshed via gateway" }
                     },
                     "required": ["provider", "gpu", "variant", "billing", "pricePerHourUsd", "totalUsd", "sourceUrl", "checkedAt", "sourceType", "sourcePassage", "sourcePassageKind", "snapshotHash", "snapshotHashAlgorithm"]
+                },
+                "PreviewQuote": {
+                    "type": "object",
+                    "description": "Reduced cheapest-only row in free /api/preview: source URL, passage, hash, evidence IDs, and gpu/variant/billing repeat fields are omitted.",
+                    "additionalProperties": false,
+                    "properties": {
+                        "provider": { "type": ["string", "null"] },
+                        "pricePerHourUsd": { "type": ["number", "null"] },
+                        "totalUsd": { "type": ["number", "null"] },
+                        "checkedAt": { "type": ["string", "null"] },
+                        "sourceType": { "type": ["string", "null"] },
+                        "comparable": { "type": "boolean" }
+                    },
+                    "required": ["provider", "pricePerHourUsd", "totalUsd", "checkedAt", "sourceType", "comparable"]
+                },
+                "PreviewVerdict": {
+                    "type": "object",
+                    "properties": {
+                        "cheapestProvider": { "type": ["string", "null"] },
+                        "pricePerHourUsd": { "type": ["number", "null"] },
+                        "totalUsd": { "type": ["number", "null"] },
+                        "savingsVsMostExpensiveUsd": { "type": ["number", "null"] },
+                        "quoteCount": { "type": "integer", "minimum": 0 },
+                        "rejectedCount": { "type": "integer", "minimum": 0 },
+                        "checkedAt": { "type": ["string", "null"] },
+                        "sourceType": { "type": ["string", "null"] }
+                    },
+                    "required": ["cheapestProvider", "pricePerHourUsd", "totalUsd", "savingsVsMostExpensiveUsd", "quoteCount", "rejectedCount", "checkedAt", "sourceType"]
+                },
+                "Preview": {
+                    "type": "object",
+                    "description": "Free limited preview payload: real cheapest comparable verdict with other prices, full ranking, and source details locked.",
+                    "properties": {
+                        "limited": { "type": "boolean", "const": true },
+                        "redacted": { "type": "boolean", "const": false },
+                        "gpu": { "type": "string" },
+                        "variant": { "type": "string" },
+                        "hours": { "type": "integer" },
+                        "billing": { "type": "string" },
+                        "generatedAt": { "type": ["string", "null"] },
+                        "verdict": { "$ref": "#/components/schemas/PreviewVerdict" },
+                        "cheapestProvider": { "type": ["string", "null"] },
+                        "savingsVsMostExpensiveUsd": { "type": ["number", "null"] },
+                        "quotes": { "type": "array", "maxItems": 1, "items": { "$ref": "#/components/schemas/PreviewQuote" } },
+                        "locked": { "type": "array", "items": { "type": "string" }, "example": ["full ranking", "other provider prices", "sourceUrl", "sourcePassage", "snapshotHash", "rejectedQuotes detail"] },
+                        "notes": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["limited", "redacted", "gpu", "variant", "hours", "billing", "generatedAt", "verdict", "cheapestProvider", "savingsVsMostExpensiveUsd", "quotes", "locked", "notes"]
                 },
                 "Receipt": {
                     "type": "object",
@@ -1131,50 +1275,257 @@ mod tests {
         assert!(parse_quote_params(Some("hours=1&hours=2")).is_err());
     }
 
+    fn fixture_comparison() -> Value {
+        json!({
+            "gpu": "H100",
+            "hours": 168,
+            "variant": "SXM",
+            "billing": "on-demand",
+            "generatedAt": "2026-12-24T12:00:00Z",
+            "quotes": [
+                {
+                    "provider": "AlphaCheapestFixture",
+                    "gpu": "H100",
+                    "variant": "SXM",
+                    "billing": "on-demand",
+                    "pricePerHourUsd": 2.31,
+                    "totalUsd": 388.08,
+                    "sourceUrl": "https://alpha-cheapest.fixture/secret-page",
+                    "checkedAt": "2026-12-24T11:59:00Z",
+                    "sourceType": "live-api",
+                    "sourcePassage": "SECRET_ALPHA_PASSAGE_TEXT",
+                    "sourcePassageKind": "live-api-field",
+                    "snapshotHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "snapshotHashAlgorithm": "sha256",
+                    "comparable": true,
+                    "evidenceId": "ev_secret_alpha_999",
+                    "requestId": "req_secret_alpha_999"
+                },
+                {
+                    "provider": "ZuluExpensiveFixture",
+                    "gpu": "H100",
+                    "variant": "SXM",
+                    "billing": "on-demand",
+                    "pricePerHourUsd": 5.17,
+                    "totalUsd": 868.56,
+                    "sourceUrl": "https://zulu-expensive.fixture/secret-page",
+                    "checkedAt": "2026-12-24T11:58:00Z",
+                    "sourceType": "curated",
+                    "sourcePassage": "SECRET_ZULU_PASSAGE_TEXT",
+                    "sourcePassageKind": "provider-page",
+                    "snapshotHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "snapshotHashAlgorithm": "sha256",
+                    "comparable": true,
+                    "evidenceId": "ev_secret_zulu_888"
+                }
+            ],
+            "rejectedQuotes": [
+                {
+                    "provider": "RejectedCheapFixture",
+                    "gpu": "H100",
+                    "variant": "PCIe",
+                    "billing": "on-demand",
+                    "pricePerHourUsd": 1.19,
+                    "totalUsd": 199.92,
+                    "sourceUrl": "https://rejected.fixture/secret-page",
+                    "checkedAt": "2026-12-24T11:57:00Z",
+                    "sourceType": "curated",
+                    "sourcePassage": "SECRET_REJECTED_PASSAGE_TEXT",
+                    "sourcePassageKind": "provider-page",
+                    "snapshotHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "snapshotHashAlgorithm": "sha256",
+                    "comparable": false,
+                    "rejectionReasons": ["variant PCIe != SXM"]
+                }
+            ],
+            "cheapestProvider": "AlphaCheapestFixture",
+            "savingsVsMostExpensiveUsd": 480.48,
+            "notes": ["ZuluExpensiveFixture at 5.17/h vs RejectedCheapFixture at 1.19/h"]
+        })
+    }
+
+    fn fixture_params() -> QuoteParams {
+        QuoteParams {
+            gpu: "H100".to_string(),
+            hours: 168,
+            variant: "SXM".to_string(),
+            billing: "on-demand".to_string(),
+        }
+    }
+
+    fn assert_no_locked_keys(value: &Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    assert!(
+                        !matches!(
+                            key.as_str(),
+                            "sourceUrl"
+                                | "sourcePassage"
+                                | "sourcePassageKind"
+                                | "snapshotHash"
+                                | "snapshotHashAlgorithm"
+                                | "evidenceId"
+                                | "requestId"
+                                | "rejectedQuotes"
+                        ),
+                        "locked key leaked in preview: {key}"
+                    );
+                    assert_no_locked_keys(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_no_locked_keys(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
-    fn preview_json_redacts_prices_and_passages_but_includes_hashes() {
-        let out = preview_json(
-            "2026-12-24T00:00:00Z",
-            &QuoteParams {
-                gpu: "H100".to_string(),
-                hours: 168,
-                variant: "SXM".to_string(),
-                billing: "on-demand".to_string(),
-            },
+    fn preview_from_comparison_exposes_real_cheapest_only() {
+        let out = preview_from_comparison(&fixture_comparison(), &fixture_params());
+        assert_eq!(out["limited"], true);
+        assert_eq!(out["redacted"], false);
+        assert_eq!(out["gpu"], "H100");
+        assert_eq!(out["variant"], "SXM");
+        assert_eq!(out["hours"], 168);
+        assert_eq!(out["billing"], "on-demand");
+        assert_eq!(out["generatedAt"], "2026-12-24T12:00:00Z");
+
+        let verdict = &out["verdict"];
+        assert_eq!(verdict["cheapestProvider"], "AlphaCheapestFixture");
+        assert_eq!(verdict["pricePerHourUsd"], 2.31);
+        assert_eq!(verdict["totalUsd"], 388.08);
+        assert_eq!(verdict["savingsVsMostExpensiveUsd"], 480.48);
+        assert_eq!(verdict["quoteCount"], 2);
+        assert_eq!(verdict["rejectedCount"], 1);
+        assert_eq!(verdict["checkedAt"], "2026-12-24T11:59:00Z");
+        assert_eq!(verdict["sourceType"], "live-api");
+        assert_eq!(out["cheapestProvider"], verdict["cheapestProvider"]);
+        assert_eq!(
+            out["savingsVsMostExpensiveUsd"],
+            verdict["savingsVsMostExpensiveUsd"]
         );
+
         let rows = out["quotes"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
-        for row in rows {
-            assert!(row["sourcePassage"].is_null());
-            assert_eq!(row["sourcePassageKind"], "redacted");
-            assert_eq!(row["snapshotHashAlgorithm"], "sha256");
-            assert_eq!(row["comparable"], true);
-            let hash = row["snapshotHash"].as_str().unwrap();
-            assert_eq!(hash.len(), 64);
-            assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
-            let expected = compare::snapshot_hash(
-                row["provider"].as_str().unwrap(),
-                out["gpu"].as_str().unwrap(),
-                out["variant"].as_str().unwrap(),
-                out["billing"].as_str().unwrap(),
-                0,
-                "",
-                row["checkedAt"].as_str().unwrap(),
-                row["sourceType"].as_str().unwrap(),
-                row["sourcePassageKind"].as_str().unwrap(),
-                "",
+        assert_eq!(rows.len(), 1);
+        let mut keys: Vec<&str> = rows[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "checkedAt",
+                "comparable",
+                "pricePerHourUsd",
+                "provider",
+                "sourceType",
+                "totalUsd"
+            ]
+        );
+        assert_eq!(rows[0]["provider"], "AlphaCheapestFixture");
+        assert_eq!(rows[0]["comparable"], true);
+
+        assert_eq!(
+            out["locked"],
+            json!([
+                "full ranking",
+                "other provider prices",
+                "sourceUrl",
+                "sourcePassage",
+                "snapshotHash",
+                "rejectedQuotes detail"
+            ])
+        );
+
+        assert_no_locked_keys(&out);
+        let serialized = serde_json::to_string(&out).unwrap();
+        for forbidden in [
+            "ZuluExpensiveFixture",
+            "5.17",
+            "868.56",
+            "RejectedCheapFixture",
+            "1.19",
+            "199.92",
+            "SECRET_",
+            "alpha-cheapest.fixture",
+            "zulu-expensive.fixture",
+            "rejected.fixture",
+            "ev_secret_",
+            "req_secret_",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccc",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "preview leaked forbidden content: {forbidden}"
             );
-            assert_eq!(hash, expected);
         }
 
-        let serialized = serde_json::to_string(&out).unwrap();
-        assert!(!serialized.contains("3.84"));
-        assert!(!serialized.contains("4.39"));
-        assert!(out["notes"]
+        let notes = serde_json::to_string(&out["notes"]).unwrap();
+        for expected in [
+            "real cheapest comparable verdict",
+            "sourceUrl, sourcePassage, snapshotHash and rejectedQuotes detail are locked",
+            "0.02 USDC",
+            "20000 atomic units",
+            "eip155:143",
+            "x402 v2",
+            "GET /api/replay",
+        ] {
+            assert!(notes.contains(expected), "notes missing {expected}: {notes}");
+        }
+    }
+
+    #[test]
+    fn preview_from_comparison_empty_quotes_nulls_verdict_honestly() {
+        let mut comparison = fixture_comparison();
+        comparison["quotes"] = json!([]);
+        comparison["savingsVsMostExpensiveUsd"] = json!(0.0);
+        comparison["cheapestProvider"] = Value::Null;
+        comparison["notes"] = json!(["ZuluExpensiveFixture leaked note 5.17"]);
+
+        let out = preview_from_comparison(&comparison, &fixture_params());
+        assert_eq!(out["limited"], true);
+        assert_eq!(out["redacted"], false);
+        let verdict = &out["verdict"];
+        for field in [
+            "cheapestProvider",
+            "pricePerHourUsd",
+            "totalUsd",
+            "savingsVsMostExpensiveUsd",
+            "checkedAt",
+            "sourceType",
+        ] {
+            assert!(verdict[field].is_null(), "expected null verdict.{field}");
+        }
+        assert_eq!(verdict["quoteCount"], 0);
+        assert_eq!(verdict["rejectedCount"], 1);
+        assert!(out["cheapestProvider"].is_null());
+        assert!(out["savingsVsMostExpensiveUsd"].is_null());
+        assert_eq!(out["quotes"], json!([]));
+        assert_eq!(out["locked"], json!(PREVIEW_LOCKED));
+
+        let notes: Vec<&str> = out["notes"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|n| n.as_str().unwrap().contains("GET /api/replay")));
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(notes.iter().any(|n| n
+            .to_lowercase()
+            .contains("no comparable quote was found")));
+        assert!(notes.iter().any(|n| n.contains("nothing was invented")));
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("ZuluExpensiveFixture"));
+        assert!(!serialized.contains("RejectedCheapFixture"));
+        assert_no_locked_keys(&out);
     }
 
     #[test]
@@ -1204,6 +1555,53 @@ mod tests {
         assert!(docs_html.contains("/api/replay"));
         assert!(docs_html.contains("priceCents"));
         assert!(docs_html.contains("/api/catalog"));
+    }
+
+    #[test]
+    fn openapi_preview_and_dashboard_describe_real_limited_verdict() {
+        let spec = build_openapi();
+        let preview_get = &spec["paths"]["/api/preview"]["get"];
+        let preview_text = format!(
+            "{} {} {}",
+            preview_get["summary"].as_str().unwrap(),
+            preview_get["description"].as_str().unwrap(),
+            preview_get["responses"]["200"]["description"]
+                .as_str()
+                .unwrap()
+        );
+        assert!(preview_text.contains("limited"));
+        assert!(preview_text.contains("cheapest"));
+        assert!(!preview_text.contains("redacted sample"));
+        assert!(!preview_text.contains("sample-provider"));
+
+        for path in ["/dashboard", "/partials/preview"] {
+            let get = &spec["paths"][path]["get"];
+            let text = format!(
+                "{} {} {}",
+                get["summary"].as_str().unwrap_or(""),
+                get["description"].as_str().unwrap_or(""),
+                get["responses"]["200"]["description"]
+                    .as_str()
+                    .unwrap_or("")
+            );
+            assert!(
+                !text.to_lowercase().contains("redacted"),
+                "{path} OpenAPI copy still mentions redacted: {text}"
+            );
+            assert!(text.contains("cheapest"), "{path} should mention cheapest");
+        }
+
+        let quote_schema = &spec["components"]["schemas"]["Quote"];
+        assert!(quote_schema["properties"]["redacted"].is_null());
+        let kinds = quote_schema["properties"]["sourcePassageKind"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(!kinds.iter().any(|k| k == "redacted"));
+        assert!(spec["components"]["schemas"]["Preview"]["properties"]["quotes"]
+            .is_object());
+        let docs_html =
+            ui::docs_page(&inference::accuracy_report_with_keys(None, None), "20000");
+        assert!(!docs_html.to_lowercase().contains("redacted"));
     }
 
     #[test]

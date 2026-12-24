@@ -1,6 +1,7 @@
 //! Server-rendered premium HTML UI. Pure rendering functions keep data sourcing explicit:
-//! quote figures come from replay_example/preview_json, statuses from combined_status_json,
-//! gateway rows from SnapshotStore::load, and receipt rows from ReceiptStore.
+//! landing figures come from replay_example, preview figures are passed in from
+//! preview_from_comparison, statuses from combined_status_json, gateway rows from
+//! SnapshotStore::load, and receipt rows from ReceiptStore.
 
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -8,7 +9,7 @@ use serde_json::Value;
 use crate::catalog;
 use crate::compare::QuoteRow;
 use crate::receipts::Receipt;
-use crate::{form_decode, parse_quote_params, preview_json, QuoteParams};
+use crate::{form_decode, QuoteParams};
 
 pub(crate) const LOGO_MARK_PNG: &[u8] = include_bytes!("../assets/logo-mark.png");
 pub(crate) const LOGO_OWNER_PNG: &[u8] = include_bytes!("../assets/logo-owner.png");
@@ -883,32 +884,28 @@ fn render_status_summary(status: &Value) -> String {
     out
 }
 
-/// Both dashboard_page and preview_partial return HTTP 400 with rendered error HTML
-/// for invalid parameters so partial swaps and direct full-page loads share semantics.
+/// Pure error fragment renderer: handlers pair the 400 status with this HTML
+/// for both full-page loads and partial swaps.
+pub(crate) fn render_preview_error(message: &str) -> (StatusCode, String) {
+    (
+        StatusCode::BAD_REQUEST,
+        format!(
+            r##"<section class="panel error-panel" role="alert">
+  <div class="error-icon mono" aria-hidden="true">400</div>
+  <div><span class="eyebrow">invalid_parameters</span><h2>We couldn’t validate those quote parameters</h2><p class="error-message">{message}</p><p class="muted">Use a catalog <code>gpu</code> (e.g. <code>H100</code>, <code>A100</code>, <code>RTX4090</code> — full list at <a class="text-link" href="/api/catalog">/api/catalog</a>), a <code>variant</code> valid for that GPU, <code>hours</code> between 1 and 8760, and <code>billing=on-demand</code>. Spot and reserved rates are not sourced yet and are rejected before any payment challenge.</p></div>
+</section>"##,
+            message = esc(message)
+        ),
+    )
+}
+
+/// Pure full-page dashboard renderer around an already-rendered preview fragment.
 pub(crate) fn dashboard_page(
     raw_query: Option<&str>,
-    now: &str,
     status: &Value,
-    price_atomic: &str,
+    fragment: (StatusCode, String),
 ) -> (StatusCode, String) {
-    // No-JS GPU change: "load variants" drops the previous GPU's variant so
-    // validation uses the selected GPU's default variant instead of HTTP 400.
-    let load_variants = raw_query
-        .map(|q| q.split('&').any(|pair| pair == "action=load-variants"))
-        .unwrap_or(false);
-    let effective_query;
-    let raw_query = if load_variants {
-        effective_query = raw_query
-            .unwrap_or("")
-            .split('&')
-            .filter(|pair| !pair.starts_with("variant=") && *pair != "action=load-variants")
-            .collect::<Vec<_>>()
-            .join("&");
-        Some(effective_query.as_str())
-    } else {
-        raw_query
-    };
-    let (code, fragment) = preview_partial(raw_query, now, price_atomic);
+    let (code, fragment_html) = fragment;
     let gpu_raw = raw_form_value(raw_query, "gpu", "H100");
     let hours_raw = raw_form_value(raw_query, "hours", "168");
     let variant_raw = raw_form_value(raw_query, "variant", "SXM");
@@ -941,7 +938,7 @@ pub(crate) fn dashboard_page(
     let (gpu_count, variant_count) = catalog::catalog_count();
     let form = format!(
         r##"<form class="panel console-form" method="get" action="/dashboard" data-preview-form>
-  <div class="form-head"><div><span class="eyebrow">Redacted preview console</span><h2>Shape your quote request</h2></div><span class="badge mono">GET /dashboard</span></div>
+  <div class="form-head"><div><span class="eyebrow">Limited preview console</span><h2>Shape your quote request</h2></div><span class="badge mono">GET /dashboard</span></div>
   <div class="form-grid">
     <label class="field"><span>GPU model</span><select name="gpu" onchange="window.location.href='/dashboard?gpu='+encodeURIComponent(this.value)">{gpu_options}</select><small>{gpu_count} catalog GPU models; changing GPU reloads its variants</small></label>
     <label class="field"><span>Variant</span><select name="variant">{variant_options}</select><small>Variants for {selected_gpu} (of {variant_count} catalog variants); only matching variants rank together</small></label>
@@ -949,9 +946,9 @@ pub(crate) fn dashboard_page(
     <label class="field"><span>Billing mode</span><select name="billing"><option value="on-demand" {billing_sel}>on-demand</option></select><small>on-demand only; spot/reserved are not sourced yet → HTTP 400</small></label>
   </div>
   <div class="form-actions">
-    <button type="submit" class="btn btn-primary">Run redacted preview</button>
+    <button type="submit" class="btn btn-primary">Run free preview</button>
     <button type="submit" class="btn" name="action" value="load-variants" formnovalidate>Load variants for selected GPU</button>
-    <span class="muted form-note">Works without JavaScript. Free preview never exposes exact prices or source URLs.</span>
+    <span class="muted form-note">Works without JavaScript. Free preview shows the real cheapest verdict; full ranking, other provider prices, and source details stay locked.</span>
   </div>
 </form>"##,
         gpu_options = gpu_options,
@@ -966,18 +963,18 @@ pub(crate) fn dashboard_page(
     let content = format!(
         r##"<section class="page-head">
   <span class="eyebrow">Dashboard</span>
-  <h1>Inspect the shape. Keep the price sealed.</h1>
-  <p class="lead">The free preview validates the exact request shape used by paid <code>/api/quote</code> and returns redacted placeholder rows. Provider ranking, exact prices, source URLs, and passages stay hidden until x402 settlement.</p>
+  <h1>Real cheapest verdict. Other prices and sources locked.</h1>
+  <p class="lead">The free preview runs the same comparison engine as paid <code>/api/quote</code> and shows the real cheapest comparable quote for your exact GPU, variant, hours, and billing — hourly rate, total, and savings. Full ranking, other provider prices, source URLs, passages, and hashes stay locked until x402 settlement.</p>
 </section>
 {form}
-<div id="preview-result" class="preview-result" aria-live="polite">{fragment}</div>
+<div id="preview-result" class="preview-result" aria-live="polite">{fragment_html}</div>
 <section class="section-block" aria-labelledby="dash-status-title">
   <div class="section-heading"><div><span class="eyebrow">Runtime configuration</span><h2 id="dash-status-title">Provider &amp; perk status</h2></div><a class="text-link" href="/perks">Full status &amp; evidence</a></div>
   <div class="status-chip-grid">{chips}</div>
   <p class="muted small-note">Statuses come from <code>combined_status_json()</code> environment presence only. They do not prove credits, live RPC health, or active third-party perks.</p>
 </section>"##,
         form = form,
-        fragment = fragment,
+        fragment_html = fragment_html,
         chips = render_status_summary(status),
     );
 
@@ -986,69 +983,37 @@ pub(crate) fn dashboard_page(
         layout(
             "Dashboard — RackCite preview console",
             "/dashboard",
-            "Run a free redacted GPU quote preview across the catalog, inspect validation, and open an unpaid x402 402 challenge.",
+            "Run a free limited GPU quote preview showing the real cheapest comparable verdict across the catalog, and open an unpaid x402 402 challenge.",
             "dashboard-page",
             &content,
         ),
     )
 }
 
-pub(crate) fn preview_partial(
-    raw_query: Option<&str>,
-    now: &str,
+/// Pure renderer for a preview payload produced by `preview_from_comparison`.
+pub(crate) fn render_preview_result(
+    params: &QuoteParams,
+    preview: &Value,
     price_atomic: &str,
-) -> (StatusCode, String) {
-    let params = match parse_quote_params(raw_query) {
-        Ok(p) => p,
-        Err(message) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!(
-                    r##"<section class="panel error-panel" role="alert">
-  <div class="error-icon mono" aria-hidden="true">400</div>
-  <div><span class="eyebrow">invalid_parameters</span><h2>We couldn’t validate those quote parameters</h2><p class="error-message">{message}</p><p class="muted">Use a catalog <code>gpu</code> (e.g. <code>H100</code>, <code>A100</code>, <code>RTX4090</code> — full list at <a class="text-link" href="/api/catalog">/api/catalog</a>), a <code>variant</code> valid for that GPU, <code>hours</code> between 1 and 8760, and <code>billing=on-demand</code>. Spot and reserved rates are not sourced yet and are rejected before any payment challenge.</p></div>
-</section>"##,
-                    message = esc(&message)
-                ),
-            );
-        }
-    };
+) -> String {
+    let verdict = &preview["verdict"];
+    let quote_count = verdict["quoteCount"].as_u64().unwrap_or(0);
+    let rejected_count = verdict["rejectedCount"].as_u64().unwrap_or(0);
+    let hours = preview["hours"].as_u64().unwrap_or(params.hours);
 
-    let preview = preview_json(now, &params);
-    let rows = preview
-        .get("quotes")
-        .and_then(Value::as_array)
-        .cloned()
+    let locked_items = preview["locked"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| format!("<li><code>{}</code></li>", esc(item)))
+                .collect::<String>()
+        })
         .unwrap_or_default();
-    let mut row_html = String::new();
-    for row in &rows {
-        row_html.push_str(&format!(
-            r##"<tr>
-  <td data-label="Sample slot"><strong>{provider}</strong><span class="block-note">Not ranked</span></td>
-  <td data-label="Variant / billing"><span class="mono">{variant} · {billing}</span></td>
-  <td data-label="$/h"><span class="redacted-pill">Redacted</span></td>
-  <td data-label="Total {hours}h"><span class="redacted-pill">Redacted</span></td>
-  <td data-label="Source URL"><span class="muted">Omitted (<code>null</code>)</span></td>
-  <td data-label="sourcePassage"><span class="mono small-mono">null · redacted</span></td>
-  <td data-label="checkedAt" class="mono small-mono">{checked}</td>
-  <td data-label="snapshotHash">{hash}</td>
-</tr>"##,
-            provider = esc(str_at(row, "provider")),
-            variant = esc(str_at(&preview, "variant")),
-            billing = esc(str_at(&preview, "billing")),
-            hours = params.hours,
-            checked = esc(str_at(row, "checkedAt")),
-            hash = hash_html(str_at(row, "snapshotHash")),
-        ));
-    }
 
-    let query = quote_query(&params);
-    let quote_href = format!("/api/quote?{query}");
-    let preview_href = format!("/api/preview?{query}");
-    let generated_at = str_at(&preview, "generatedAt");
-    let notes = preview
-        .get("notes")
-        .and_then(Value::as_array)
+    let notes = preview["notes"]
+        .as_array()
         .map(|items| {
             items
                 .iter()
@@ -1058,22 +1023,89 @@ pub(crate) fn preview_partial(
         })
         .unwrap_or_default();
 
-    let html = format!(
-        r##"<div class="preview-stack">
-  <section class="panel preview-panel" aria-labelledby="preview-heading">
+    let verdict_panel = if quote_count > 0 {
+        let cheapest = str_at(verdict, "cheapestProvider");
+        let checked_at = str_at(verdict, "checkedAt");
+        let source_type = str_at(verdict, "sourceType");
+        let generated_at = str_at(preview, "generatedAt");
+        format!(
+            r##"<section class="panel preview-panel" aria-labelledby="preview-heading">
     <div class="preview-head">
-      <div><span class="eyebrow eyebrow-lime">Free preview · HTTP 200</span><h2 id="preview-heading">Redacted request shape validated</h2></div>
+      <div><span class="eyebrow eyebrow-lime">Free limited preview · Real cheapest verdict</span><h2 id="preview-heading">{cheapest} leads for {gpu} {variant} · {billing}</h2></div>
       <span class="badge mono">{gpu} · {variant} · {hours}h · {billing}</span>
     </div>
-    <div class="honesty-note"><strong>Prices and ranking are intentionally hidden.</strong> These two sample slots are not a cheapest-to-priciest ordering; <code>cheapestProvider</code> and <code>savingsVsMostExpensiveUsd</code> are <code>null</code>. Redacted hashes use <code>priceCents = 0</code> and empty source placeholders — they do not commit to a hidden price.</div>
-    <div class="table-panel flush-table">
-      <table class="data-table preview-table">
-        <thead><tr><th>Sample slot</th><th>Variant / billing</th><th>$/h</th><th>Total {hours}h</th><th>Source URL</th><th>sourcePassage</th><th>checkedAt</th><th>snapshotHash</th></tr></thead>
-        <tbody>{row_html}</tbody>
-      </table>
+    <p class="snapshot-label">Comparison result from the real quote engine — only the cheapest comparable row is shown in the free preview.</p>
+    <div class="verdict-metrics">
+      <div class="metric"><span class="metric-label">Hourly rate ($/h)</span><strong class="metric-value lime mono">{rate}<small>/h</small></strong><span class="metric-sub">Cheapest provider: {cheapest}</span></div>
+      <div class="metric"><span class="metric-label">Total for {hours} hours</span><strong class="metric-value mono">{total}</strong><span class="metric-sub">{variant} · {billing}</span></div>
+      <div class="metric"><span class="metric-label">Savings vs most expensive</span><strong class="metric-value lime mono">{savings}</strong><span class="metric-sub">Best minus highest comparable quote total</span></div>
     </div>
-    <div class="preview-meta mono">generatedAt: {generated}<br>sourcePassageKind: redacted · snapshotHashAlgorithm: sha256</div>
+    <div class="metric-strip">
+      <div class="mini-stat"><span>Comparable quotes checked (quoteCount)</span><strong class="mono">{quote_count}</strong></div>
+      <div class="mini-stat"><span>Rejected as non-comparable (rejectedCount)</span><strong class="mono">{rejected_count}</strong></div>
+      <div class="mini-stat"><span>Comparability</span><strong class="mono">matching variant</strong></div>
+    </div>
+    <dl class="mini-meta">
+      <div><dt>Cheapest provider</dt><dd>{cheapest}</dd></div>
+      <div><dt>checkedAt</dt><dd class="mono">{checked_at}</dd></div>
+      <div><dt>sourceType</dt><dd class="mono">{source_type}</dd></div>
+      <div><dt>generatedAt</dt><dd class="mono">{generated_at}</dd></div>
+    </dl>
     <details class="evidence-details"><summary>Preview notes</summary><ul class="passage-list plain-list">{notes}</ul></details>
+  </section>"##,
+            cheapest = esc(cheapest),
+            gpu = esc(&params.gpu),
+            variant = esc(&params.variant),
+            hours = hours,
+            billing = esc(&params.billing),
+            rate = money(&verdict["pricePerHourUsd"]),
+            total = money(&verdict["totalUsd"]),
+            savings = money(&verdict["savingsVsMostExpensiveUsd"]),
+            quote_count = quote_count,
+            rejected_count = rejected_count,
+            checked_at = esc(checked_at),
+            source_type = esc(source_type),
+            generated_at = esc(generated_at),
+            notes = notes,
+        )
+    } else {
+        format!(
+            r##"<section class="panel preview-panel" aria-labelledby="preview-heading">
+    <div class="preview-head">
+      <div><span class="eyebrow eyebrow-lime">Free limited preview · HTTP 200</span><h2 id="preview-heading">No comparable quote found</h2></div>
+      <span class="badge mono">{gpu} · {variant} · {hours}h · {billing}</span>
+    </div>
+    <div class="honesty-note"><strong>No comparable quote was found for this gpu+variant+billing right now.</strong> Nothing was invented: there is no cheapest provider, hourly price, total, or savings to report, and rejected non-comparable rows are not substituted into the verdict.</div>
+    <div class="metric-strip">
+      <div class="mini-stat"><span>Comparable quotes checked (quoteCount)</span><strong class="mono">{quote_count}</strong></div>
+      <div class="mini-stat"><span>Rejected as non-comparable (rejectedCount)</span><strong class="mono">{rejected_count}</strong></div>
+      <div class="mini-stat"><span>Verdict price</span><strong class="mono">none</strong></div>
+    </div>
+    <p class="muted small-note">checkedAt and sourceType are unavailable for an empty verdict. You can still open the unpaid 402 challenge or inspect the free fixed replay example below.</p>
+    <details class="evidence-details"><summary>Preview notes</summary><ul class="passage-list plain-list">{notes}</ul></details>
+  </section>"##,
+            gpu = esc(&params.gpu),
+            variant = esc(&params.variant),
+            hours = hours,
+            billing = esc(&params.billing),
+            quote_count = quote_count,
+            rejected_count = rejected_count,
+            notes = notes,
+        )
+    };
+
+    let query = quote_query(params);
+    let quote_href = format!("/api/quote?{query}");
+    let preview_href = format!("/api/preview?{query}");
+
+    format!(
+        r##"<div class="preview-stack">
+  {verdict_panel}
+
+  <section class="panel preview-panel" aria-labelledby="locked-title">
+    <div class="preview-head"><div><span class="eyebrow">Limited by design</span><h3 id="locked-title">What stays locked in the free preview</h3></div><span class="badge mono">locked</span></div>
+    <p class="muted">The free preview is limited to the real cheapest comparable verdict above. These items require paid <code>GET /api/quote</code> (0.02 USDC via x402 on <code>eip155:143</code>):</p>
+    <ul class="passage-list plain-list">{locked_items}</ul>
   </section>
 
   <aside class="paid-panel panel" aria-labelledby="paid-title">
@@ -1097,18 +1129,12 @@ pub(crate) fn preview_partial(
     </div>
   </aside>
 </div>"##,
-        gpu = esc(&params.gpu),
-        variant = esc(&params.variant),
-        hours = params.hours,
-        billing = esc(&params.billing),
-        row_html = row_html,
-        generated = esc(generated_at),
-        notes = notes,
+        verdict_panel = verdict_panel,
+        locked_items = locked_items,
         price_atomic = esc(price_atomic),
         quote_href_esc = esc(&quote_href),
         preview_href_esc = esc(&preview_href),
-    );
-    (StatusCode::OK, html)
+    )
 }
 
 pub(crate) fn receipts_page(receipts: &[Receipt], _price_atomic: &str) -> String {
@@ -1382,14 +1408,14 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value) -> String {
 pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
     let endpoints = [
         ("GET", "/", "Free", "text/html", "Premium landing page with replay verdict, comparable/rejected tables, gateway evidence, and 402 explainer."),
-        ("GET", "/dashboard", "Free", "text/html", "Redacted preview console form and server-rendered preview (HTTP 400 with rendered error panel on invalid parameters)."),
-        ("GET", "/partials/preview", "Free", "text/html fragment", "Preview result fragment for progressive enhancement; HTTP 200 on valid params, HTTP 400 with error fragment on invalid params."),
+        ("GET", "/dashboard", "Free", "text/html", "Limited preview console form and server-rendered real cheapest verdict with locked ranking/sources and paid panel (HTTP 400 with rendered error panel on invalid parameters)."),
+        ("GET", "/partials/preview", "Free", "text/html fragment", "Limited preview verdict fragment for progressive enhancement: real cheapest comparable verdict, locked items list, and paid panel; HTTP 200 on valid params, HTTP 400 with error fragment on invalid params."),
         ("GET", "/receipts", "Free", "text/html or application/json", "Content-negotiated receipts page or unchanged {receipts:[...]} JSON; ?format=html / ?format=json override Accept."),
         ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),
         ("GET", "/perks", "Free", "text/html", "Integration, RPC, inference, analytics, and research-gateway status cards with honest pills and evidence ids."),
         ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
         ("GET", "/openapi.json", "Free", "application/json", "OpenAPI 3.1 machine-readable specification."),
-        ("GET", "/api/preview", "Free", "application/json", "Redacted sample JSON: sourcePassage null, pricePerHourUsd/totalUsd/sourceUrl null, redacted SHA-256 hashes."),
+        ("GET", "/api/preview", "Free", "application/json", "Free limited preview JSON (limited: true): real cheapest comparable verdict and cheapest row only (provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable); full ranking, other provider prices, and source details locked."),
         ("GET", "/api/catalog", "Free", "application/json", "GPU and variant catalog ({gpus:[{gpu,variants:[{variant,memoryGb,liveProviders,curatedProviders}]}],count,variantCount,notes}); liveProviders lists live RunPod/Vast.ai mappings, curatedProviders lists sourced snapshot providers per gpu+variant, Lambda is curated-snapshot only where listed."),
         ("GET", "/api/replay", "Free", "application/json", "Deterministic 168h H100 SXM on-demand example snapshot checked 2026-12-24 with exact passages, hashes, rejectedQuotes, and proof links."),
         ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED. Settled responses include receipt and PAYMENT-RESPONSE."),
@@ -1552,10 +1578,10 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
   <div class="section-heading"><div><span class="eyebrow">Ranking rules</span><h2 id="comp-title">Comparable-only ranking, passages &amp; snapshotHash</h2></div></div>
   <div class="prose-panel panel">
     <p><strong>Comparable-only rule:</strong> only rows for the requested GPU with matching <code>variant</code> and <code>billing</code> and a finite positive price enter <code>quotes</code>, sorted by total price, hourly price, then provider. Matching-GPU rows that fail variant, billing, or price checks appear in <code>rejectedQuotes</code> with <code>comparable: false</code> and a <code>rejectionReasons</code> string array, and are explained in <code>notes</code>. They are never ranked or mixed into <code>quotes</code>, even when cheaper. Rows for other GPU models are ignored and counted in <code>notes</code>.</p>
-    <p>Every accepted and rejected comparison row carries <code>sourcePassage</code>, <code>sourcePassageKind</code> (<code>provider-page</code>, <code>live-api-field</code>, <code>curated-snapshot</code>, or <code>redacted</code> in previews), <code>snapshotHash</code>, and <code>snapshotHashAlgorithm: "sha256"</code>. Provider-page rows carry verbatim provider text; live-api-field rows carry exact GraphQL field references; curated rows lacking a stored passage receive a clearly labelled synthesized summary with kind <code>curated-snapshot</code>.</p>
+    <p>Every accepted and rejected comparison row from <code>/api/quote</code> and <code>/api/replay</code> carries <code>sourcePassage</code>, <code>sourcePassageKind</code> (<code>provider-page</code>, <code>live-api-field</code>, or <code>curated-snapshot</code>), <code>snapshotHash</code>, and <code>snapshotHashAlgorithm: "sha256"</code>. Provider-page rows carry verbatim provider text; live-api-field rows carry exact GraphQL field references; curated rows lacking a stored passage receive a clearly labelled synthesized summary with kind <code>curated-snapshot</code>.</p>
     <p>Canonical hash input (UTF-8, <code>|</code>-separated in exact order, where <code>priceCents</code> is rounded integer cents):</p>
     <pre class="canonical-pre"><code>provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage</code></pre>
-    <p><code>priceCents</code> is <code>round(pricePerHourUsd * 100)</code>. Recompute lowercase hex SHA-256 over those exact bytes to verify a row. Gateway-refreshed rows use <code>sourceType: "gateway-evidence"</code> and include <code>evidenceId</code> and <code>requestId</code> when supplied. In <code>/api/preview</code> redacted rows, <code>priceCents</code> in the hash is fixed to <code>0</code> with empty URL and passage placeholders — no real price is hashed or leaked.</p>
+    <p><code>priceCents</code> is <code>round(pricePerHourUsd * 100)</code>. Recompute lowercase hex SHA-256 over those exact bytes to verify a row. Gateway-refreshed rows use <code>sourceType: "gateway-evidence"</code> and include <code>evidenceId</code> and <code>requestId</code> when supplied. Free <code>/api/preview</code> returns <code>limited: true</code> with the real cheapest comparable verdict and a single-row <code>quotes</code> array containing only <code>provider</code>, <code>pricePerHourUsd</code>, <code>totalUsd</code>, <code>checkedAt</code>, <code>sourceType</code>, and <code>comparable</code> — <code>sourceUrl</code>, <code>sourcePassage</code>, and <code>snapshotHash</code> are omitted (locked), not faked, and other providers' prices are never returned. Paid <code>GET /api/quote</code> (0.02 USDC via x402 on <code>eip155:143</code>) unlocks the full sourced comparison with hashes.</p>
   </div>
 </section>
 
@@ -1626,7 +1652,7 @@ if('IntersectionObserver' in window){{var io=new IntersectionObserver(function(e
         gpu_allowed = esc(&gpu_allowed),
         variant_allowed = esc(&variant_allowed),
         per_gpu_rows = per_gpu_rows,
-        curl_preview = code_block("Free redacted preview", "curl -s 'https://rackcite.sieralabs.com/api/preview?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
+        curl_preview = code_block("Free limited preview (real cheapest verdict)", "curl -s 'https://rackcite.sieralabs.com/api/preview?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
         curl_replay = code_block("Free deterministic replay (/api/replay)", "curl -s https://rackcite.sieralabs.com/api/replay"),
         curl_402 = code_block("Unpaid quote → 402 + PAYMENT-REQUIRED", "curl -i -s 'https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand'\n\n# Paid retry with an x402 client-signed payload:\n# curl -i -s -H \"PAYMENT-SIGNATURE: $PAYMENT_SIGNATURE\" 'https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
         curl_receipts = code_block("Receipts JSON (curl Accept gets JSON)", "curl -s https://rackcite.sieralabs.com/receipts\ncurl -s https://rackcite.sieralabs.com/api/receipts\n# Force HTML / JSON explicitly:\ncurl -s 'https://rackcite.sieralabs.com/receipts?format=html'"),
@@ -1897,7 +1923,6 @@ html.js .js-only { display: inline-flex !important; }
 .preview-head h2 { margin-bottom: 0; }
 .preview-panel { display: grid; gap: 16px; }
 .honesty-note { background: rgba(163,230,53,.055); border: 1px solid var(--lime-line); border-radius: 11px; padding: 14px 16px; color: #DCE5D4; font-size: .88rem; }
-.redacted-pill { display: inline-flex; align-items: center; min-height: 30px; padding: 3px 10px; border-radius: 7px; background: repeating-linear-gradient(-45deg, rgba(255,255,255,.08), rgba(255,255,255,.08) 5px, rgba(255,255,255,.13) 5px, rgba(255,255,255,.13) 10px); border: 1px solid var(--line-strong); font-size: .76rem; font-weight: 700; letter-spacing: .06em; color: #D7DEE9; }
 .block-note { display: block; font-size: .74rem; color: var(--muted); margin-top: 4px; }
 .preview-meta { color: var(--muted); font-size: .76rem; overflow-wrap: anywhere; }
 .paid-panel { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); gap: 24px; border-color: var(--lime-line); background: linear-gradient(120deg, rgba(163,230,53,.07), transparent 60%), var(--panel); }
@@ -2271,53 +2296,169 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_partial_is_redacted_and_handles_invalid_params() {
-        let (code, partial) = preview_partial(None, fixed_now(), "20000");
-        assert_eq!(code, StatusCode::OK);
-        assert!(!partial.contains("3.84"));
-        assert!(!partial.contains("4.39"));
-        assert!(partial.contains("Redacted"));
-        assert!(partial.contains("href=\"/api/replay\""));
-        assert!(partial.contains("/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand"));
-        assert!(partial.contains("0.02 USDC"));
-        assert!(partial.contains("20000 atomic"));
-        assert!(partial.contains("eip155:143"));
+    fn dashboard_renders_real_limited_verdict_and_handles_invalid_params() {
+        let params = QuoteParams {
+            gpu: "H100".to_string(),
+            hours: 168,
+            variant: "SXM".to_string(),
+            billing: "on-demand".to_string(),
+        };
+        let comparison = json!({
+            "gpu": "H100",
+            "hours": 168,
+            "variant": "SXM",
+            "billing": "on-demand",
+            "generatedAt": fixed_now(),
+            "quotes": [
+                {
+                    "provider": "RealCheapProvider",
+                    "gpu": "H100",
+                    "variant": "SXM",
+                    "billing": "on-demand",
+                    "pricePerHourUsd": 2.31,
+                    "totalUsd": 388.08,
+                    "sourceUrl": "https://cheap.example/secret",
+                    "checkedAt": "2026-12-24T11:59:00Z",
+                    "sourceType": "live-api",
+                    "sourcePassage": "REAL_SECRET_PASSAGE",
+                    "sourcePassageKind": "live-api-field",
+                    "snapshotHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "comparable": true
+                },
+                {
+                    "provider": "OtherPricierProvider",
+                    "gpu": "H100",
+                    "variant": "SXM",
+                    "billing": "on-demand",
+                    "pricePerHourUsd": 5.17,
+                    "totalUsd": 868.56,
+                    "sourceUrl": "https://other.example/secret",
+                    "checkedAt": "2026-12-24T11:58:00Z",
+                    "sourceType": "curated",
+                    "sourcePassage": "OTHER_SECRET_PASSAGE",
+                    "sourcePassageKind": "provider-page",
+                    "snapshotHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "comparable": true
+                }
+            ],
+            "rejectedQuotes": [{
+                "provider": "RejectedProvider",
+                "pricePerHourUsd": 1.19,
+                "comparable": false,
+                "rejectionReasons": ["variant PCIe != SXM"]
+            }],
+            "savingsVsMostExpensiveUsd": 480.48,
+            "cheapestProvider": "RealCheapProvider",
+            "notes": ["OtherPricierProvider at 5.17"]
+        });
+        let preview = crate::preview_from_comparison(&comparison, &params);
+        let partial = render_preview_result(&params, &preview, "20000");
+        for expected in [
+            "RealCheapProvider",
+            "$2.31",
+            "$388.08",
+            "$480.48",
+            "quoteCount",
+            ">2</strong>",
+            "rejectedCount",
+            "2026-12-24T11:59:00Z",
+            "live-api",
+            "full ranking",
+            "other provider prices",
+            "sourceUrl",
+            "sourcePassage",
+            "snapshotHash",
+            "rejectedQuotes detail",
+            "href=\"/api/replay\"",
+            "href=\"/api/preview?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand\"",
+            "/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand",
+            "0.02 USDC",
+            "20000 atomic",
+            "eip155:143",
+        ] {
+            assert!(partial.contains(expected), "partial missing {expected}");
+        }
+        for forbidden in [
+            "sample-provider",
+            "Redacted",
+            "redacted",
+            "OtherPricierProvider",
+            "5.17",
+            "868.56",
+            "RejectedProvider",
+            "https://cheap.example/secret",
+            "REAL_SECRET_PASSAGE",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(
+                !partial.contains(forbidden),
+                "partial contains forbidden content {forbidden}"
+            );
+        }
 
-        let (code, pcie) = preview_partial(
-            Some("gpu=H100&hours=24&variant=PCIe&billing=on-demand"),
-            fixed_now(),
-            "20000",
-        );
-        assert_eq!(code, StatusCode::OK);
+        let pcie_params = QuoteParams {
+            gpu: "H100".to_string(),
+            hours: 24,
+            variant: "PCIe".to_string(),
+            billing: "on-demand".to_string(),
+        };
+        let mut pcie_comparison = comparison.clone();
+        pcie_comparison["hours"] = json!(24);
+        pcie_comparison["variant"] = json!("PCIe");
+        let pcie_preview = crate::preview_from_comparison(&pcie_comparison, &pcie_params);
+        let pcie = render_preview_result(&pcie_params, &pcie_preview, "20000");
         assert!(pcie.contains("hours=24&amp;variant=PCIe"));
-        assert!(!pcie.contains("3.84"));
 
-        let (code, bad_partial) = preview_partial(Some("hours=0"), fixed_now(), "20000");
+        let mut empty_comparison = comparison.clone();
+        empty_comparison["quotes"] = json!([]);
+        let empty_preview = crate::preview_from_comparison(&empty_comparison, &params);
+        let empty_html = render_preview_result(&params, &empty_preview, "20000");
+        assert!(empty_html.contains("No comparable quote found"));
+        assert!(empty_html
+            .contains("(quoteCount)</span><strong class=\"mono\">0</strong>"));
+        assert!(empty_html
+            .contains("(rejectedCount)</span><strong class=\"mono\">1</strong>"));
+        assert!(!empty_html.contains("$0.00"));
+        assert!(empty_html.contains("0.02 USDC"));
+        assert!(empty_html.contains("What stays locked"));
+
+        let hours_err = crate::parse_quote_params(Some("hours=0")).unwrap_err();
+        let (code, bad_partial) = render_preview_error(&hours_err);
         assert_eq!(code, StatusCode::BAD_REQUEST);
-        assert!(bad_partial.contains("Parameter &#39;hours&#39; must be an integer between 1 and 8760"));
+        assert!(bad_partial
+            .contains("Parameter &#39;hours&#39; must be an integer between 1 and 8760"));
 
         let status = json!({});
+        let spot_err = crate::parse_quote_params(Some("billing=spot")).unwrap_err();
         let (dash_code, dash_html) =
-            dashboard_page(Some("billing=spot"), fixed_now(), &status, "20000");
+            dashboard_page(Some("billing=spot"), &status, render_preview_error(&spot_err));
         assert_eq!(dash_code, StatusCode::BAD_REQUEST);
         assert!(dash_html.contains("spot/reserved quotes are not sourced yet"));
 
-        let (a100_code, a100_dash) =
-            dashboard_page(Some("gpu=A100"), fixed_now(), &status, "20000");
+        let a100_params = crate::parse_quote_params(Some("gpu=A100")).unwrap();
+        let a100_preview = crate::preview_from_comparison(&comparison, &a100_params);
+        let a100_frag = render_preview_result(&a100_params, &a100_preview, "20000");
+        let (a100_code, a100_dash) = dashboard_page(
+            Some("gpu=A100"),
+            &status,
+            (StatusCode::OK, a100_frag.clone()),
+        );
         assert_eq!(a100_code, StatusCode::OK);
         assert!(a100_dash.contains("<option value=\"PCIe-80GB\" selected>PCIe-80GB</option>"));
         assert!(a100_dash.contains("<option value=\"A100\" selected>A100</option>"));
+        assert!(a100_dash.contains("RealCheapProvider"));
+        assert!(!a100_dash.to_lowercase().contains("redacted"));
 
-        let (mismatch_code, mismatch_html) = preview_partial(
-            Some("gpu=RTX4090&variant=SXM"),
-            fixed_now(),
-            "20000",
-        );
+        let mismatch_err =
+            crate::parse_quote_params(Some("gpu=RTX4090&variant=SXM")).unwrap_err();
+        let (mismatch_code, mismatch_html) = render_preview_error(&mismatch_err);
         assert_eq!(mismatch_code, StatusCode::BAD_REQUEST);
         assert!(mismatch_html.contains("allowed variants for RTX4090"));
 
         let xss_raw = Some("hours=%3Cscript%3Ealert(1)%3C/script%3E");
-        let (_, xss_html) = dashboard_page(xss_raw, fixed_now(), &status, "20000");
+        let xss_err = crate::parse_quote_params(xss_raw).unwrap_err();
+        let (_, xss_html) =
+            dashboard_page(xss_raw, &status, render_preview_error(&xss_err));
         assert!(!xss_html.contains("<script>alert(1)</script>"));
         assert!(xss_html.contains("&lt;script&gt;"));
     }
