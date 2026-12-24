@@ -58,7 +58,8 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 | `GET` | `/receipts` | Free | Public list of settled receipts |
 | `GET` | `/openapi.json` | Free | OpenAPI specification |
 | `GET` | `/docs` | Free | HTML API documentation |
-| `GET` | `/status` | Free | Perk and RPC configuration status (env presence only, never secret values) |
+| `GET` | `/status` | Free | Perk, RPC, and inference pass configuration status (env presence only, never secret values) |
+| `GET` | `/api/accuracy` | Free | Label accuracy report: live deterministic baseline metrics plus model pass status (`modelAccuracy: null` until measured) |
 
 Quote parameters:
 
@@ -117,11 +118,12 @@ curl -i -s \
   -H "PAYMENT-SIGNATURE: $PAYMENT_SIGNATURE" \
   "$BASE/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand"
 
-# Public settled receipts, spec, docs, and perk status
+# Public settled receipts, spec, docs, perk status, and accuracy report
 curl -s "$BASE/receipts"
 curl -s "$BASE/openapi.json"
 curl -s "$BASE/docs"
 curl -s "$BASE/status"
+curl -s "$BASE/api/accuracy"
 ```
 
 ## Configuration
@@ -138,8 +140,8 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `QUICKNODE_RPC_URL` | unset (falls back to public RPC) | No | Dedicated QuickNode Monad RPC endpoint |
 | `ALCHEMY_RPC_URL` | unset (falls back to public RPC) | No | Dedicated Alchemy Monad RPC endpoint |
 | `CHAINSTACK_RPC_URL` | unset | No | Chainstack RPC endpoint (pending-approval perk) |
-| `FORTYTWO_API_KEY` | unset | No | Fortytwo API key for optional quote verdict summaries |
-| `ZAI_API_KEY` | unset | No | Z.ai API key for optional quote verdict summaries (fallback when Fortytwo key is unset) |
+| `FORTYTWO_API_KEY` | unset | No | Fortytwo API key for pass 1 (structured pricing extractor); independent of `ZAI_API_KEY` |
+| `ZAI_API_KEY` | unset | No | Z.ai API key for pass 2 (verbatim exception/caveat transcriber); independent of `FORTYTWO_API_KEY` |
 
 Optional: `FORTYTWO_MODEL` overrides the default Fortytwo model ID (`meta-llama/Llama-3.1-8B-Instruct`).
 
@@ -152,10 +154,35 @@ Optional: `FORTYTWO_MODEL` overrides the default Fortytwo model ID (`meta-llama/
 | QuickNode | `QUICKNODE_RPC_URL` | `configured` | `public-fallback` (uses public `https://rpc.monad.xyz`) | Monad RPC access; works without a dedicated key via public RPC |
 | Alchemy | `ALCHEMY_RPC_URL` | `configured` | `public-fallback` (uses public `https://rpc1.monad.xyz`) | Monad RPC access; works without a dedicated key via public RPC |
 | Chainstack | `CHAINSTACK_RPC_URL` | `configured` | `pending-approval` | Optional RPC provider; not required for core quote comparison |
-| Fortytwo | `FORTYTWO_API_KEY` | `configured` | `pending-approval` | Optional LLM verdict via `https://api.fortytwo.network/v1/chat/completions` |
-| Z.ai | `ZAI_API_KEY` | `configured` | `pending-approval` | Optional LLM verdict (`glm-4.6`) via `https://api.z.ai/api/paas/v4/chat/completions` when Fortytwo key is not set |
+| Fortytwo | `FORTYTWO_API_KEY` | `configured` | `pending-approval` | Pass 1: structured pricing extractor via `https://api.fortytwo.network/v1/chat/completions` |
+| Z.ai | `ZAI_API_KEY` | `configured` | `pending-approval` | Pass 2: exception/caveat transcriber (`glm-4.6`) via `https://api.z.ai/api/paas/v4/chat/completions` |
 
-The optional `verdict` helper uses an 8-second timeout and fails soft (`None`) on timeouts, HTTP errors, or unexpected responses.
+`src/inference.rs` runs **two independent env-gated passes** (`run_inference(source_text)`). Neither pass is a fallback for the other, and pass 2 never sees pass 1 output:
+
+1. **Pass 1 — Fortytwo extractor (`FORTYTWO_API_KEY`, model `FORTYTWO_MODEL` default `meta-llama/Llama-3.1-8B-Instruct`):** returns JSON `{provider, gpu, variant, pricePerHourUsd, unit, billing, sourceSpan}`. Validated strictly: `sourceSpan` must be an exact substring of the input text, `pricePerHourUsd` finite and `> 0`, and `unit`/`billing` non-empty. Invalid output is reported as `error`, never silently repaired.
+2. **Pass 2 — Z.ai exception transcriber (`ZAI_API_KEY`, model `glm-4.6`):** its prompt receives only the original source text and returns `{exceptions: [...]}`. Every exception must be an exact substring of the source text, otherwise the pass reports `error`.
+
+Each pass reports its own status: `pending-approval` (key unset; no network call), `configured` (key present, not called), or `ok`/`error` after a call. A failure in one pass never blocks or substitutes for the other. Per-pass calls use an 8-second timeout and fail soft.
+
+## Accuracy
+
+`GET /api/accuracy` (also specified in `/openapi.json`) serves a live report from the human-labeled dataset in `data/labels.json` (embedded at compile time with `include_str!`):
+
+- **Dataset size:** 8 cases transcribed from the curated snapshot `data/quotes.json` (checked 2026-12-24): RunPod Secure/Community, Vast.ai, and Lambda H100 SXM/PCIe on-demand rows. `sourceText` lines are human transcriptions, not live scrapes; `sourceSpan` and every entry in `exceptions` (including the Vast.ai marketplace-median, `$1.73/h` starting-listing, and host-variation caveats) are exact substrings of `sourceText`. `labeledBy` is `"human"`.
+- **Deterministic baseline (not model accuracy):** a simple string parser (`baseline_extract` / `baseline_exceptions`, no LLM, no network) provides measurable numbers today without keys. Measured from `cargo test` on this dataset:
+  - Per-field exact-match accuracy: `provider` 1.0, `gpu` 1.0, `variant` 1.0, `pricePerHourUsd` 1.0 (tolerance `0.005`), `unit` 1.0, `billing` 1.0, `sourceSpan` 1.0.
+  - Overall field accuracy: **1.0**; case exact-match rate: **1.0**.
+  - Exception set-overlap precision / recall / F1: **1.0 / 1.0 / 1.0** (micro-averaged over verbatim strings).
+  - Because these lines follow a fixed template, 1.0 baseline scores only show the parser matches the transcription format — they say nothing about Fortytwo or Z.ai accuracy.
+- **Model accuracy:** **not yet measured** pending perk approval. For Fortytwo and Z.ai, `model` reports `status` (`pending-approval` without a key, `configured` with one), `modelAccuracy: null`, and `reason: "no API key yet; model accuracy not measured"` when the key is absent. Model numbers are never fabricated. Once keys exist, model outputs are scored with the same `score_predictions` function (merge pass 1 `output` with pass 2's `exceptions` per case).
+
+To re-measure the baseline metrics locally (no network or keys required):
+
+```bash
+cargo test inference
+# or run the server and query GET /api/accuracy
+curl -s http://localhost:4020/api/accuracy
+```
 
 ## Running locally and with Docker
 
@@ -182,6 +209,6 @@ The Docker image is multi-stage (`rust:1-slim` builder, `debian:bookworm-slim` r
 - **Settlement dependency:** Paid access requires a reachable facilitator and Monad mainnet settlement. Facilitator outages fail closed; RackCite never serves paid data without settlement.
 - **File-backed receipts:** Receipts are stored in a local JSON file (`RECEIPTS_FILE`), not a replicated database. Use durable storage in production.
 - **Status endpoint scope:** `/status` reflects environment configuration and fallback labels (`public-fallback`, `pending-approval`), not live RPC health checks or proof of third-party approval.
-- **Optional AI verdicts:** LLM summaries are non-authoritative convenience text; quoted prices always come from `compare_quotes`, never from an LLM.
+- **Inference passes not wired into quotes:** LLM extraction and exception passes are non-authoritative and currently standalone (`run_inference` is not called by `/api/quote`); quoted prices always come from `compare_quotes`, never from an LLM.
 
 > Receipt storage is single-writer by design: run one RackCite process per RECEIPTS_FILE. The curated quote snapshot is embedded in the binary, so mounting a writable receipts directory never removes fallback pricing.

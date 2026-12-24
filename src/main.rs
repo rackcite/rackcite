@@ -1,4 +1,5 @@
 mod compare;
+mod inference;
 mod perks;
 mod receipts;
 mod x402;
@@ -106,6 +107,7 @@ async fn main() {
         .route("/openapi.json", get(openapi))
         .route("/docs", get(docs))
         .route("/status", get(status))
+        .route("/api/accuracy", get(accuracy))
         .fallback(not_found)
         .with_state(state);
 
@@ -131,8 +133,20 @@ async fn health() -> impl IntoResponse {
     Json(json!({"ok": true, "service": "rackcite"}))
 }
 
+fn combined_status_json() -> Value {
+    let mut body = perks::status_json();
+    if let Value::Object(ref mut map) = body {
+        map.insert("inference".to_string(), inference::status_json());
+    }
+    body
+}
+
 async fn status() -> impl IntoResponse {
-    Json(perks::status_json())
+    Json(combined_status_json())
+}
+
+async fn accuracy() -> impl IntoResponse {
+    Json(inference::accuracy_report())
 }
 
 async fn openapi() -> impl IntoResponse {
@@ -567,6 +581,7 @@ fn build_openapi() -> Value {
             "/openapi.json": { "get": { "summary": "OpenAPI specification", "responses": { "200": { "description": "OpenAPI 3.1 document" } } } },
             "/docs": { "get": { "summary": "Human-readable API docs", "responses": { "200": { "description": "HTML documentation" } } } },
             "/status": { "get": { "summary": "Integration and RPC perk status", "responses": { "200": { "description": "Honest status from environment configuration" } } } },
+            "/api/accuracy": { "get": { "summary": "Label extraction accuracy report (deterministic baseline plus unmeasured model status)", "responses": { "200": { "description": "Baseline metrics and pending-approval/configured model status" } } } },
         },
         "components": {
             "schemas": {
@@ -683,5 +698,16 @@ mod tests {
             .contains("snapshotHash"));
         assert!(DOCS_HTML.contains("/api/replay"));
         assert!(DOCS_HTML.contains("priceCents"));
+    }
+
+    #[test]
+    fn status_extends_perks_without_changing_existing_keys() {
+        let body = combined_status_json();
+        for key in ["quicknode", "alchemy", "chainstack", "fortytwo", "zai"] {
+            assert_eq!(body[key], perks::status_json()[key]);
+        }
+        assert_eq!(body["inference"]["accuracyEndpoint"], "/api/accuracy");
+        assert_eq!(body["inference"]["fallback"], false);
+        assert!(build_openapi()["paths"]["/api/accuracy"].is_object());
     }
 }
