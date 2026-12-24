@@ -150,26 +150,40 @@ Monad mainnet `eip155:143` first (primary rail) and Base mainnet
   domain `name: "USD Coin"`, `version: "2"`.
 
 The server routes by the payment payload's network (`paymentPayload.network`
-or `paymentPayload.accepted.network`), rejects unsupported networks (`400
-unsupported_network`) and requirement mismatches (`400
+or `paymentPayload.accepted.network`), requires `x402Version: 2` with a
+well-typed `accepted` object and authorization (including the Base EIP-712
+`name: "USD Coin"`, `version: "2"` when supplied), rejects unsupported networks
+(`400 unsupported_network`) and requirement mismatches (`400
 payment_requirements_mismatch`) before any facilitator call, and uses the
 per-network facilitator (`FACILITATOR_URL` for Monad, `FACILITATOR_URL_BASE`
 for Base). Verify/settle failures, timeouts, and non-success responses fail
-closed with `402` and never return quote data. Receipts record `network`,
-`asset`, `txHash`, and a network-scoped `idempotencyKey`; a replayed payload on
-the same network returns `409 payment_replay_detected` before settlement.
-No settled Base payment is claimed until one is recorded on `/receipts`.
+closed with `402` (with `Cache-Control: no-store`) and never return quote data.
+Receipts record `network`, `asset`, `txHash`, and a network-scoped
+`idempotencyKey`. The key is reserved atomically before `/settle`: a settled or
+in-flight duplicate on the same network returns `409 payment_replay_detected`
+with no second settlement; a clean definitive settle failure releases the
+reservation; a `settlement_pending` response, timeout, or 5xx keeps a
+`settlement_pending:<id>`/`settlement_unknown:<id>` record, and retrying the
+identical payload re-submits the identical body directly to `/settle` (without
+a second `/verify`) to reconcile. Legacy `X-PAYMENT` is accepted as a fallback
+request header. No settled Base payment is claimed until one is recorded on
+`/receipts`.
 
 1. Unpaid `GET /api/quote?...` returns HTTP `402` with a base64
    `PAYMENT-REQUIRED` header and the same x402 v2 JSON in the body.
 2. Sign the requirements with an x402 client and retry with
-   `PAYMENT-SIGNATURE: base64(JSON.stringify(paymentPayload))`.
-3. The server verifies, then settles, through the configured facilitator.
-   It fails closed: any verify/settle failure returns another `402` and no
-   quote data. A settlement attempt is recorded first so an unknown outcome
-   can be reconciled via `/receipts` — do not pay again before checking.
+   `PAYMENT-SIGNATURE: base64(JSON.stringify(paymentPayload))` (legacy
+   `X-PAYMENT` is also accepted).
+3. The server verifies, then reserves the network-scoped replay key, then
+   settles through the configured facilitator. It fails closed: any
+   verify/settle failure returns another `402` and no quote data. A pending or
+   unknown outcome is recorded and can be reconciled by retrying the identical
+   payload (re-submitted to `/settle`) or checking `/receipts` — do not create
+   a new payment before checking. Facilitator calls use
+   `FACILITATOR_TIMEOUT_SECS` (default 120s).
 4. On success the body is the comparison JSON plus a `receipt` object, and
-   `PAYMENT-RESPONSE` carries the base64 settle result.
+   `PAYMENT-RESPONSE` carries the base64 settle result with the selected
+   `network`.
 
 ```bash
 BASE=https://rackcite.sieralabs.com

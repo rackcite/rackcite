@@ -21,11 +21,13 @@ pub const DEFAULT_FACILITATOR_URL: &str = "https://x402-facilitator.molandak.org
 pub const DEFAULT_FACILITATOR_URL_BASE: &str = "https://facilitator.payai.network";
 pub const DEFAULT_PRICE_ATOMIC: &str = "20000";
 pub const MAX_TIMEOUT_SECONDS: u64 = 300;
-/// Per-call facilitator HTTP timeout. PayAI's /settle waits within a bounded
-/// confirmation budget; the old shared 15s client timeout could abandon a
-/// settlement that was still confirming. 60s is still bounded below the
-/// 300s maxTimeoutSeconds advertised to payers.
-pub const FACILITATOR_TIMEOUT_SECONDS: u64 = 60;
+/// Per-call facilitator HTTP timeout. PayAI's /settle waits up to a bounded
+/// confirmation budget (documented as currently 100 seconds) before returning
+/// `settlement_pending`; the old shared 15s client timeout abandoned
+/// settlements that were still confirming. 120s gives headroom above that
+/// budget while staying bounded below the 300s maxTimeoutSeconds advertised
+/// to payers.
+pub const FACILITATOR_TIMEOUT_SECONDS: u64 = 120;
 // Real x402 exact payloads are ~1-2 KB base64; cap well below proxy header
 // limits so oversized headers get a graceful 400 instead of a dropped conn.
 pub const MAX_SIGNATURE_HEADER_LEN: usize = 8_192;

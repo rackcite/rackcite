@@ -2363,35 +2363,43 @@ async fn quote(
     }
 
     // Step 1: verify via facilitator. Fail closed on any error or rejection.
-    let verify_result = match facilitator.verify(&payment_payload, &requirements).await {
-        Ok(reply) if reply.status == 200 && x402::verify_succeeded(&reply.body) => reply.body,
-        Ok(reply) => {
-            let reason = if reply.status == 200 {
-                x402::verify_failure_reason(&reply.body)
-            } else {
-                let body_reason = x402::verify_failure_reason(&reply.body);
-                if body_reason != "Payment verification failed" {
-                    body_reason
+    // A pending/unknown prior attempt is reconciled by re-submitting the exact
+    // same payload directly to /settle (PayAI settlement recovery), so /verify
+    // is skipped: the original attempt already passed verify, and re-verifying
+    // can fail once the first attempt has consumed the authorization nonce.
+    let verify_result = if had_pending_attempt {
+        Value::Null
+    } else {
+        match facilitator.verify(&payment_payload, &requirements).await {
+            Ok(reply) if reply.status == 200 && x402::verify_succeeded(&reply.body) => reply.body,
+            Ok(reply) => {
+                let reason = if reply.status == 200 {
+                    x402::verify_failure_reason(&reply.body)
                 } else {
-                    format!("Payment verification unavailable (facilitator HTTP {})", reply.status)
+                    let body_reason = x402::verify_failure_reason(&reply.body);
+                    if body_reason != "Payment verification failed" {
+                        body_reason
+                    } else {
+                        format!("Payment verification unavailable (facilitator HTTP {})", reply.status)
+                    }
+                };
+                if let Some(uid) = &uid {
+                    state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
                 }
-            };
-            if let Some(uid) = &uid {
-                state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
+                let denied = state.cfg.challenge(&resource_url, &reason);
+                return payment_required_response(denied);
             }
-            let denied = state.cfg.challenge(&resource_url, &reason);
-            return payment_required_response(denied);
-        }
-        Err(err) => {
-            eprintln!("facilitator verify error: {err}");
-            if let Some(uid) = &uid {
-                state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
+            Err(err) => {
+                eprintln!("facilitator verify error: {err}");
+                if let Some(uid) = &uid {
+                    state.accounts.record_usage(uid, accounts::UsageKind::QuoteChallenge, &params.gpu, &params.variant, params.hours, None, None, None).await;
+                }
+                let denied = state.cfg.challenge(
+                    &resource_url,
+                    "Payment verification unavailable; payment required",
+                );
+                return payment_required_response(denied);
             }
-            let denied = state.cfg.challenge(
-                &resource_url,
-                "Payment verification unavailable; payment required",
-            );
-            return payment_required_response(denied);
         }
     };
 
@@ -3025,7 +3033,7 @@ fn build_openapi_base() -> Value {
             "/api/quote": {
                 "get": {
                     "summary": "Comparable sourced GPU quote comparison (x402 v2 paid)", "x-payment-info": {"protocol":"x402","version":2,"scheme":"exact","network":"eip155:143","networks":["eip155:143","eip155:8453"],"primaryNetwork":"eip155:143","secondaryNetwork":"eip155:8453","asset":"USDC","amount":"20000","priceUsdc":"0.02","discovery":"/.well-known/x402","accepts":[{"scheme":"exact","network":"eip155:143","asset":"0x754704Bc059F8C67012fEd69BC8A327a5aafb603","amount":"20000","payTo":"0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D","extra":{"name":"USDC","version":"2"}},{"scheme":"exact","network":"eip155:8453","asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","amount":"20000","payTo":"0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D","extra":{"name":"USD Coin","version":"2"}}]},
-                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage), snapshotHashAlgorithm, and freshness {status, ageSeconds, thresholdSeconds, sourceType, checkedAt, checkedDate}. Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with checked date and excluded after 30 days. If no fresh live-api row exists, the paid verdict is explicitly refused with HTTP 503 {error:no_fresh_live_rows, charged:false, settlementAttempted:false}: the payment signature was verified but settlement was never called, so no payment is charged. Two x402 rails: unpaid 402 challenge accepts exactly two entries, Monad eip155:143 first (primary) and Base eip155:8453 second, both exact, 0.02 USDC (20000 atomic units), same EVM payTo. The server routes by the payment payload network, validates asset/amount/payTo/network before calling the per-network facilitator, and fails closed on mismatch, unsupported network, facilitator error, or timeout. Receipts record network and txHash; replay/idempotency keys are network-scoped and reserved atomically before /settle. A settled or in-flight duplicate returns 409 payment_replay_detected (settlementAttempted:true, charged/status reflect the recorded state) with no second settlement; a definitive clean settle failure releases the reservation so the same payload can retry; settlement_pending/timeout/5xx keeps a settlement_pending:<id> or settlement_unknown:<id> record and an identical PAYMENT-SIGNATURE retry re-submits the identical body to reconcile instead of returning 409. Legacy X-PAYMENT is accepted as a fallback request header. 402 responses carry Cache-Control: no-store. PAYMENT-RESPONSE always decodes with the selected network (fallback added when the facilitator omits it). Verify/settle facilitator calls use FACILITATOR_TIMEOUT_SECS (default 60s). No Base settlement is claimed until one is recorded. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
+                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage), snapshotHashAlgorithm, and freshness {status, ageSeconds, thresholdSeconds, sourceType, checkedAt, checkedDate}. Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with checked date and excluded after 30 days. If no fresh live-api row exists, the paid verdict is explicitly refused with HTTP 503 {error:no_fresh_live_rows, charged:false}: the payment signature was verified but settlement was never called, so no payment is charged (settlementAttempted is false, except true when reconciling an earlier pending/unknown attempt). Two x402 rails: unpaid 402 challenge accepts exactly two entries, Monad eip155:143 first (primary) and Base eip155:8453 second, both exact, 0.02 USDC (20000 atomic units), same EVM payTo. The server routes by the payment payload network, validates asset/amount/payTo/network before calling the per-network facilitator, and fails closed on mismatch, unsupported network, facilitator error, or timeout. Receipts record network and txHash; replay/idempotency keys are network-scoped and reserved atomically before /settle. A settled or in-flight duplicate returns 409 payment_replay_detected (settlementAttempted:true, charged/status reflect the recorded state) with no second settlement; a definitive clean settle failure releases the reservation so the same payload can retry; settlement_pending/timeout/5xx keeps a settlement_pending:<id> or settlement_unknown:<id> record and an identical PAYMENT-SIGNATURE retry re-submits the identical body directly to /settle (without a second /verify) to reconcile instead of returning 409. Legacy X-PAYMENT is accepted as a fallback request header. 402 responses carry Cache-Control: no-store. PAYMENT-RESPONSE always decodes with the selected network (fallback added when the facilitator omits it). Verify/settle facilitator calls use FACILITATOR_TIMEOUT_SECS (default 120s). No Base settlement is claimed until one is recorded. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
                     "parameters": quote_parameters_schema(),
                     "responses": {
                         "200": {
@@ -3041,9 +3049,9 @@ fn build_openapi_base() -> Value {
                             "content": { "application/json": { "schema": { "type": "object", "required": ["x402Version", "error", "resource", "accepts"], "properties": { "x402Version": { "type": "integer" }, "error": { "type": "string" }, "resource": { "type": "object" }, "accepts": { "type": "array", "items": { "type": "object" } } } } } },
                         },
                         "503": {
-                            "description": "Explicit paid refusal when no fresh live-api row exists (no_fresh_live_rows) or when a secure receipt identifier cannot be allocated (receipts_unavailable). Settlement is not called, so no payment is charged (facilitator.verify is a non-charging signature check).",
+                            "description": "Explicit paid refusal when no fresh live-api row exists (no_fresh_live_rows) or when a secure receipt identifier cannot be allocated (receipts_unavailable). No new settlement is called by this request, so no payment is charged (facilitator.verify is a non-charging signature check). For a reconcile retry of an earlier pending/unknown attempt, settlementAttempted is true because that earlier attempt remains recorded.",
                             "content": { "application/json": { "schema": { "anyOf": [
-                                { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false }, "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] } } },
+                                { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "description": "false unless an earlier pending/unknown settlement attempt exists for this payload" }, "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] } } },
                                 { "type": "object", "required": ["error", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "receipts_unavailable" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false } } }
                             ] } } }
                         },
@@ -5784,6 +5792,11 @@ mod tests {
             "transaction": "0xpendingtx",
             "network": "eip155:8453"
         });
+        // Reconcile must re-POST the identical payload directly to /settle.
+        // Simulate /verify now rejecting (e.g. authorization nonce already
+        // consumed by the first attempt): the retry must not call /verify.
+        *base_mock.verify_body.lock().unwrap() =
+            json!({"isValid": false, "invalidReason": "authorization already used"});
         let r = client
             .get(&url)
             .header("payment-signature", &pending_header)
@@ -5791,7 +5804,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
+        assert_eq!(base_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        *base_mock.verify_body.lock().unwrap() = json!({"isValid": true, "payer": "0xmockpayer"});
         let reqs = base_mock.settle_requests.lock().unwrap().clone();
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0], reqs[1], "reconcile must re-submit the identical body");
@@ -5836,6 +5851,9 @@ mod tests {
         assert!(rec.status.starts_with("settlement_unknown:"));
         let timeout_id = rec.id.clone();
         let before_retry = base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let verify_before_retry = base_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst);
+        *base_mock.verify_body.lock().unwrap() =
+            json!({"isValid": false, "invalidReason": "authorization already used"});
         let r = client
             .get(&url)
             .header("payment-signature", &timeout_header)
@@ -5844,9 +5862,15 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(
+            base_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst),
+            verify_before_retry,
+            "timeout reconcile must not re-verify"
+        );
+        assert_eq!(
             base_mock.settle_calls.load(std::sync::atomic::Ordering::SeqCst),
             before_retry + 1
         );
+        *base_mock.verify_body.lock().unwrap() = json!({"isValid": true, "payer": "0xmockpayer"});
         let reqs = base_mock.settle_requests.lock().unwrap().clone();
         let n = reqs.len();
         assert_eq!(reqs[n - 2], reqs[n - 1]);
@@ -5892,6 +5916,9 @@ mod tests {
             "transaction": "0x5xxtx",
             "network": "eip155:8453"
         });
+        let verify_before_five_retry = base_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst);
+        *base_mock.verify_body.lock().unwrap() =
+            json!({"isValid": false, "invalidReason": "authorization already used"});
         let r = client
             .get(&url)
             .header("payment-signature", &five_header)
@@ -5899,6 +5926,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
+        assert_eq!(
+            base_mock.verify_calls.load(std::sync::atomic::Ordering::SeqCst),
+            verify_before_five_retry,
+            "5xx reconcile must not re-verify"
+        );
+        *base_mock.verify_body.lock().unwrap() = json!({"isValid": true, "payer": "0xmockpayer"});
         let list = srv.state.store.list().await.unwrap();
         let matching: Vec<_> = list
             .iter()
