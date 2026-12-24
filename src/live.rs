@@ -30,6 +30,7 @@ struct QuoteCacheInner {
     ttl: Duration,
     max_entries: usize,
     map: Mutex<HashMap<String, (Instant, Value)>>,
+    inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     permits: Semaphore,
 }
 
@@ -50,6 +51,7 @@ impl QuoteCache {
                 ttl,
                 max_entries: max_entries.max(1),
                 map: Mutex::new(HashMap::new()),
+                inflight: Mutex::new(HashMap::new()),
                 permits: Semaphore::new(6),
             }),
         }
@@ -96,18 +98,63 @@ impl QuoteCache {
     }
 
     pub async fn compare(&self, gpu: &str, variant: &str, hours: u64) -> Value {
+        self.compare_using(gpu, variant, hours, |g, h, v| async move {
+            compare::compare_quotes(&g, h, &v, "on-demand").await
+        })
+        .await
+    }
+
+    /// Coalesces concurrent cache misses for the same key: one task runs the
+    /// upstream comparison while other callers for that key wait on its lock
+    /// and reuse the stored result. Unrelated keys proceed independently and
+    /// still respect the shared `permits` semaphore. The cache key covers every
+    /// input to `compare_quotes` and results contain no per-user/payer data.
+    async fn compare_using<F, Fut>(&self, gpu: &str, variant: &str, hours: u64, fetch: F) -> Value
+    where
+        F: FnOnce(String, u64, String) -> Fut,
+        Fut: std::future::Future<Output = Value>,
+    {
         let key = format!("{gpu}|{variant}|{hours}|on-demand");
         if let Some(value) = self.cached(&key).await {
+            return value;
+        }
+        let key_lock = {
+            let mut locks = self.inner.inflight.lock().await;
+            if locks.len() > self.inner.max_entries.saturating_mul(4) {
+                locks.retain(|_, l| Arc::strong_count(l) > 1);
+            }
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let guard = key_lock.lock().await;
+        if let Some(value) = self.cached(&key).await {
+            drop(guard);
+            self.prune_inflight(&key, &key_lock).await;
             return value;
         }
         let _permit = self.inner.permits.acquire().await.ok();
         // Re-check after acquiring the permit: another task may have filled it.
         if let Some(value) = self.cached(&key).await {
+            drop(guard);
+            self.prune_inflight(&key, &key_lock).await;
             return value;
         }
-        let value = compare::compare_quotes(gpu, hours, variant, "on-demand").await;
-        self.store_cached(key, value.clone()).await;
+        let value = fetch(gpu.to_string(), hours, variant.to_string()).await;
+        self.store_cached(key.clone(), value.clone()).await;
+        drop(guard);
+        self.prune_inflight(&key, &key_lock).await;
         value
+    }
+
+    async fn prune_inflight(&self, key: &str, local: &Arc<Mutex<()>>) {
+        let mut locks = self.inner.inflight.lock().await;
+        // Only the map entry and our local Arc remain -> no queued waiters hold
+        // this key lock, so removing the map entry is race-free.
+        if Arc::strong_count(local) == 2 && locks.get(key).is_some_and(|m| Arc::ptr_eq(m, local)) {
+            locks.remove(key);
+        }
     }
 
     /// Compare several (gpu, variant) pairs for `hours` concurrently (bounded by
@@ -421,6 +468,50 @@ mod tests {
         assert_eq!(map.len(), 2, "replacement must keep the cache at capacity");
         assert_eq!(map.get("a").map(|(_, v)| v.clone()), Some(json!({"n": 3})));
         assert!(map.contains_key("b"), "unrelated entry must not be evicted");
+    }
+
+    #[tokio::test]
+    async fn quote_cache_coalesces_same_key_misses_and_isolates_different_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = QuoteCache::new(Duration::from_secs(60));
+        let fetches_a = Arc::new(AtomicUsize::new(0));
+        let fetches_b = Arc::new(AtomicUsize::new(0));
+        let mut set = JoinSet::new();
+
+        for i in 0..16 {
+            let cache = cache.clone();
+            let fetches_a = fetches_a.clone();
+            let fetches_b = fetches_b.clone();
+            set.spawn(async move {
+                if i % 4 == 0 {
+                    // Concurrent different key must not be blocked by key A.
+                    cache.compare_using("H200", "SXM", 24, move |_, _, _| {
+                        let fetches_b = fetches_b.clone();
+                        async move {
+                            fetches_b.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            json!({"key": "b"})
+                        }
+                    }).await
+                } else {
+                    cache.compare_using("H100", "SXM", 168, move |_, _, _| {
+                        let fetches_a = fetches_a.clone();
+                        async move {
+                            fetches_a.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            json!({"key": "a"})
+                        }
+                    }).await
+                }
+            });
+        }
+        while let Some(Ok(val)) = set.join_next().await {
+            assert!(val["key"] == "a" || val["key"] == "b");
+        }
+        assert_eq!(fetches_a.load(Ordering::SeqCst), 1, "same-key miss must fetch once");
+        assert_eq!(fetches_b.load(Ordering::SeqCst), 1, "different-key miss must fetch once");
+        assert!(cache.inner.inflight.lock().await.is_empty(), "idle in-flight locks pruned");
     }
 
     #[tokio::test]
