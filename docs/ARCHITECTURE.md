@@ -2,8 +2,9 @@
 
 One Rust binary (axum + tokio) serves the web UI, the JSON API, and the
 x402 paid endpoint. No database, no frontend build step: HTML is
-server-rendered from `src/ui.rs` with embedded CSS/JS, and owner brand
-assets are embedded with `include_bytes!` and served from the binary.
+server-rendered from `src/ui.rs` with embedded CSS/JS, a lazy Three.js
+GPU-rack hero (vendored, self-hosted, reduced-motion safe), and owner
+brand assets are embedded with `include_bytes!` and served from the binary.
 
 ```text
 agent / browser

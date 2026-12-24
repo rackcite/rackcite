@@ -126,6 +126,7 @@ async fn main() {
         .route("/assets/logo-mark.png", get(logo_mark_asset))
         .route("/assets/logo-owner.png", get(logo_owner_asset))
         .route("/assets/banner.jpg", get(banner_asset))
+        .route("/assets/three.module.min.js", get(three_module_asset))
         .route("/admin/refresh-snapshot", post(refresh_snapshot_admin))
         .fallback(not_found)
         .layer(middleware::from_fn(security_headers))
@@ -222,6 +223,10 @@ async fn logo_owner_asset() -> Response {
 
 async fn banner_asset() -> Response {
     embedded_asset_response(ui::BANNER_JPG, "image/jpeg")
+}
+
+async fn three_module_asset() -> Response {
+    embedded_asset_response(ui::THREE_MODULE_JS, "text/javascript; charset=utf-8")
 }
 
 async fn health() -> impl IntoResponse {
@@ -913,6 +918,7 @@ fn build_openapi() -> Value {
             "/assets/logo-mark.png": { "get": { "summary": "Embedded nav logo mark PNG", "responses": html_asset_response("image/png") } },
             "/assets/logo-owner.png": { "get": { "summary": "Embedded full logo PNG", "responses": html_asset_response("image/png") } },
             "/assets/banner.jpg": { "get": { "summary": "Embedded banner JPEG", "responses": html_asset_response("image/jpeg") } },
+            "/assets/three.module.min.js": { "get": { "summary": "Vendored Three.js 0.170.0 module for the landing hero", "responses": html_asset_response("text/javascript") } },
             "/openapi.json": { "get": { "summary": "OpenAPI specification", "responses": { "200": { "description": "OpenAPI 3.1 document" } } } },
             "/docs": { "get": { "summary": "Human-readable API docs", "responses": { "200": html_response("HTML documentation") } } },
             "/status": { "get": { "summary": "Integration, RPC perk, inference, and research-gateway snapshot status", "responses": { "200": { "description": "Honest status from environment configuration (no secrets)" } } } },
@@ -1127,6 +1133,7 @@ mod tests {
             "/assets/logo-mark.png",
             "/assets/logo-owner.png",
             "/assets/banner.jpg",
+            "/assets/three.module.min.js",
         ] {
             assert!(spec["paths"][path].is_object(), "missing OpenAPI path {path}");
         }

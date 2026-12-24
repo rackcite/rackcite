@@ -97,7 +97,7 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 
 | Method | Path | Payment | Description |
 | --- | --- | --- | --- |
-| `GET` | `/` | Free | Landing page: verdict, comparable/rejected tables, gateway evidence |
+| `GET` | `/` | Free | Landing page: Three.js GPU-rack hero (lazy, reduced-motion safe), verdict, comparable/rejected tables, gateway evidence |
 | `GET` | `/dashboard` | Free | Redacted preview console (400 with rendered error panel on invalid params) |
 | `GET` | `/partials/preview` | Free | HTML fragment of the redacted preview result |
 | `GET` | `/perks` | Free | Perk/RPC/inference/analytics/gateway status page |
@@ -311,7 +311,7 @@ The Docker image is multi-stage (`rust:1-slim` builder, `debian:bookworm-slim` r
 
 ## Architecture
 
-One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.rs` (router/handlers/OpenAPI), `ui.rs` (server-rendered premium UI + embedded owner assets), `compare.rs` (comparable-only ranking, hashes, live RunPod + curated fallback, replay), `gateway.rs` (research-gateway snapshot refresh), `x402.rs` (challenge + facilitator verify/settle), `receipts.rs` (atomic file-backed store), `perks.rs`, `inference.rs`, `analytics.rs`. Full diagram and data flow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). API reference: [docs/API.md](docs/API.md) and live [`/docs`](https://rackcite.sieralabs.com/docs).
+One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.rs` (router/handlers/OpenAPI), `ui.rs` (server-rendered premium UI, embedded owner assets + vendored Three.js hero), `compare.rs` (comparable-only ranking, hashes, live RunPod + curated fallback, replay), `gateway.rs` (research-gateway snapshot refresh), `x402.rs` (challenge + facilitator verify/settle), `receipts.rs` (atomic file-backed store), `perks.rs`, `inference.rs`, `analytics.rs`. Full diagram and data flow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). API reference: [docs/API.md](docs/API.md) and live [`/docs`](https://rackcite.sieralabs.com/docs).
 
 ## Limitations
 
