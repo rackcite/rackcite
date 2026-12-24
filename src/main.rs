@@ -449,6 +449,9 @@ fn parse_form_body(body: &[u8]) -> HashMap<String, String> {
     out
 }
 
+const SIGNUP_RATE_MAX: usize = 20;
+const SIGNUP_RATE_WINDOW_SECS: i64 = 3600;
+
 fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
@@ -458,23 +461,35 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Rate-limit client key. `X-Forwarded-For` is only trusted when the socket peer
-/// is a private/loopback proxy (e.g. Traefik on the same host or Docker
-/// network); direct public peers always use their socket address so a client
-/// cannot pick a fresh limiter key per request.
+/// Rate-limit client key. `X-Forwarded-For` is only consulted when the socket
+/// peer is a private/loopback proxy (e.g. Traefik on the same host or Docker
+/// network); direct public peers always use their socket address. Chains are
+/// parsed right-to-left so an attacker-supplied prefix on the left cannot
+/// override the closest untrusted hop. Malformed or empty chains fall back to
+/// the socket peer address.
 fn client_ip(headers: &axum::http::HeaderMap, remote: SocketAddr) -> String {
     let peer = remote.ip();
     if !is_trusted_proxy_ip(peer) {
         return peer.to_string();
     }
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| peer.to_string())
+    let mut chain: Vec<IpAddr> = Vec::new();
+    for value in headers.get_all("x-forwarded-for").iter() {
+        let Ok(s) = value.to_str() else {
+            return peer.to_string();
+        };
+        for part in s.split(',') {
+            let Ok(ip) = part.trim().parse::<IpAddr>() else {
+                return peer.to_string();
+            };
+            chain.push(ip);
+        }
+    }
+    for ip in chain.iter().rev() {
+        if !is_trusted_proxy_ip(*ip) {
+            return ip.to_string();
+        }
+    }
+    peer.to_string()
 }
 
 fn query_param(raw_query: Option<&str>, name: &str) -> Option<String> {
@@ -1080,9 +1095,9 @@ async fn signup_post(
     if needs_cookie {
         base_cookies.push(build_cookie(accounts::CSRF_COOKIE, &csrf_token, 3600, true, is_https(&headers)));
     }
-    if state
+    if !state
         .signup_limiter
-        .is_blocked(&rl_key, now, 20, 3600)
+        .try_record(&rl_key, now, SIGNUP_RATE_MAX, SIGNUP_RATE_WINDOW_SECS)
     {
         let html = ui::auth_form_page(&ui::AuthFormSpec {
             is_signup: true,
@@ -1094,7 +1109,6 @@ async fn signup_post(
         });
         return html_auth_response(StatusCode::TOO_MANY_REQUESTS, html, base_cookies);
     }
-    state.signup_limiter.record_failure(&rl_key, now, 3600);
 
     if !csrf_valid(&headers, &form, session_for_check.as_ref()) {
         return forbidden_response();
@@ -1129,7 +1143,6 @@ async fn signup_post(
 
     match state.accounts.signup(email_raw, password).await {
         Ok(user) => {
-            state.signup_limiter.clear(&rl_key);
             match state.accounts.create_session(&user.id).await {
                 Ok((raw_token, _)) => {
                     let secure = is_https(&headers);
@@ -1228,7 +1241,7 @@ async fn login_post(
     let now = accounts::now_unix();
     let rl_key = format!("login:{}|{}", accounts::normalize_email(email_raw), client_ip(&headers, remote));
 
-    if state.login_limiter.is_blocked(&rl_key, now, 10, 900) {
+    if !state.login_limiter.try_record(&rl_key, now, 10, 900) {
         let html = ui::auth_form_page(&ui::AuthFormSpec {
             is_signup: false,
             csrf_token: &csrf_token,
@@ -1291,7 +1304,6 @@ async fn login_post(
             }
         }
         None => {
-            state.login_limiter.record_failure(&rl_key, now, 900);
             let html = ui::auth_form_page(&ui::AuthFormSpec {
                 is_signup: false,
                 csrf_token: &csrf_token,
@@ -3253,6 +3265,106 @@ mod tests {
         let mut bad = axum::http::HeaderMap::new();
         bad.insert("x-forwarded-for", axum::http::HeaderValue::from_static("not-an-ip"));
         assert_eq!(client_ip(&bad, loopback_proxy), "127.0.0.1");
+    }
+
+    #[test]
+    fn client_ip_parses_rightmost_untrusted_hop_and_rejects_malformed_chains() {
+        let loopback_proxy: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let mut h = axum::http::HeaderMap::new();
+        // Leftmost attacker-chosen entry must not override the rightmost untrusted hop.
+        h.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("198.51.100.200, 203.0.113.9, 10.0.0.2"),
+        );
+        assert_eq!(client_ip(&h, loopback_proxy), "203.0.113.9");
+
+        // Multiple XFF header fields are concatenated in order before right-to-left parsing.
+        let mut multi = axum::http::HeaderMap::new();
+        multi.append("x-forwarded-for", axum::http::HeaderValue::from_static("198.51.100.1"));
+        multi.append("x-forwarded-for", axum::http::HeaderValue::from_static("203.0.113.7, 10.0.0.2"));
+        assert_eq!(client_ip(&multi, loopback_proxy), "203.0.113.7");
+
+        // Any malformed or empty segment fails closed to the socket peer.
+        for raw in ["not-an-ip, 203.0.113.9", "203.0.113.9,", "203.0.113.9, , 10.0.0.2", ""] {
+            let mut bad = axum::http::HeaderMap::new();
+            bad.insert("x-forwarded-for", axum::http::HeaderValue::from_str(raw).unwrap());
+            assert_eq!(client_ip(&bad, loopback_proxy), "127.0.0.1", "raw={raw}");
+        }
+
+        // All-private chains fall back to the socket peer rather than rotating internal IPs.
+        let mut private_chain = axum::http::HeaderMap::new();
+        private_chain.insert("x-forwarded-for", axum::http::HeaderValue::from_static("10.1.1.1, 172.16.0.5"));
+        assert_eq!(client_ip(&private_chain, loopback_proxy), "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn signup_limit_counts_successes_and_cannot_be_reset_or_spoofed() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+        let client_ip_key = "signup-ip:203.0.113.50";
+
+        // One successful signup must not clear prior attempts on the same IP key.
+        assert!(srv.state.signup_limiter.try_record(
+            client_ip_key,
+            accounts::now_unix(),
+            SIGNUP_RATE_MAX,
+            SIGNUP_RATE_WINDOW_SECS
+        ));
+        let get = client
+            .get(format!("{}/signup", srv.base))
+            .header("x-forwarded-for", "203.0.113.50")
+            .send()
+            .await
+            .unwrap();
+        let csrf = set_cookie_value(&get, accounts::CSRF_COOKIE).unwrap();
+        let body = format!(
+            "_csrf={csrf}&email={}&password={}",
+            url_encode_form("counter-check@example.org"),
+            url_encode_form("correct-horse-battery-9")
+        );
+        let post = client
+            .post(format!("{}/signup", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .header("x-forwarded-for", "203.0.113.50")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), 303);
+        // Both the pre-existing attempt and the successful signup are counted:
+        // the remaining budget is SIGNUP_RATE_MAX - 2 (it would be SIGNUP_RATE_MAX - 1
+        // or the full MAX if success had cleared the key).
+        // Fill the rest of the window budget directly so the next request hits the limit.
+        for _ in 0..(SIGNUP_RATE_MAX - 2) {
+            assert!(srv.state.signup_limiter.try_record(client_ip_key, accounts::now_unix(), SIGNUP_RATE_MAX, SIGNUP_RATE_WINDOW_SECS));
+        }
+
+        // Limit reached: same IP is 429 even when an attacker prepends fake leftmost XFF hops.
+        for xff in ["203.0.113.50", "198.51.100.200, 203.0.113.50, 10.0.0.2"] {
+            let resp = client
+                .post(format!("{}/signup", srv.base))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+                .header("x-forwarded-for", xff)
+                .body(format!("_csrf={csrf}&email={}&password={}", url_encode_form("next@example.org"), url_encode_form("correct-horse-battery-9")))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 429, "xff={xff}");
+        }
+
+        // A different rightmost untrusted client IP still has its own budget.
+        let other = client
+            .post(format!("{}/signup", srv.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("{}={csrf}", accounts::CSRF_COOKIE))
+            .header("x-forwarded-for", "203.0.113.51")
+            .body(format!("_csrf={csrf}&email=bad&password=x"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.status(), 400);
     }
 
     #[test]
