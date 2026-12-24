@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo/logo-wordmark.png" alt="RackCite — H100 quotes, cited" width="640">
+</p>
+
 # RackCite
 
 [![CI](https://img.shields.io/github/actions/workflow/status/rackcite/rackcite/ci.yml?branch=main&label=CI)](https://github.com/rackcite/rackcite/actions/workflows/ci.yml)
