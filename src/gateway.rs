@@ -412,7 +412,9 @@ pub fn parse_lambda_h100_sxm(markdown: &str) -> Option<(f64, String)> {
 /// Vast.ai typical H100 (price, passage) pairs from Aliteq prose and table.
 /// SXM typical comes from prose; PCIe typical is only trusted when the SXM table-row
 /// typical matches the prose typical within 0.005.
-pub fn parse_vast_typical(markdown: &str) -> (Option<(f64, String)>, Option<(f64, String)>) {
+pub type ParsedPrice = Option<(f64, String)>;
+
+pub fn parse_vast_typical(markdown: &str) -> (ParsedPrice, ParsedPrice) {
     let sxm_prose = parse_vast_prose_sxm(markdown).filter(|(p, _)| valid_price(*p));
     let sxm_table = table_row_typical_price(markdown, "[H100 SXM]");
     let pcie_table = table_row_typical_price(markdown, "[H100 PCIE]");

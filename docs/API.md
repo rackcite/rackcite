@@ -59,6 +59,36 @@ Used by `/api/preview`, `/api/quote`, `/console`, and `/partials/preview`:
 Duplicate parameters are rejected. Invalid values return
 `400 {"error":"invalid_parameters","message":"..."}` before any payment step.
 
+## Freshness SLA
+
+Every preview verdict/row and paid quote row carries a `freshness` object:
+
+```json
+{
+  "status": "fresh",
+  "ageSeconds": 42,
+  "thresholdSeconds": 3600,
+  "sourceType": "live-api",
+  "checkedAt": "2026-12-24T18:00:00Z",
+  "checkedDate": "2026-12-24"
+}
+```
+
+- `sourceType`: `live-api` for stored `live-api` and `gateway-evidence` rows;
+  `curated` otherwise.
+- Live-api rows with `ageSeconds <= 3600` are `fresh`. Older live-api rows are
+  `stale` and excluded from ranking and verdict (they appear only in
+  `rejectedQuotes` with a stale reason).
+- Curated rows have `status: "curated"` and `thresholdSeconds: 604800` (7 days).
+  Rows older than 7 days stay included but are labelled curated with their
+  `checkedDate` shown in the preview badge. Curated rows older than 30 days
+  (`maxAgeSeconds: 2592000`) are excluded entirely.
+- Paid `GET /api/quote` refuses explicitly with HTTP `503`
+  `{"error":"no_fresh_live_rows","code":"no_fresh_live_rows","charged":false,"settlementAttempted":false,...}`
+  when no fresh live-api row exists. The facilitator signature verify step runs
+  before this check, but settlement is never called, so no payment is charged.
+  The free preview still returns labelled curated data when available.
+
 ## GPU catalog (`GET /api/catalog`)
 
 Free JSON describing `src/catalog.rs` (verified 2026-12-24 against RunPod GraphQL
