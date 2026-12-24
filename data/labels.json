@@ -1,0 +1,127 @@
+{
+  "name": "rackcite-h100-curated-pricing-lines-v1",
+  "labeledBy": "human",
+  "source": "transcribed from curated snapshot data/quotes.json checked 2026-12-24",
+  "note": "sourceText lines are human transcriptions of the curated snapshot values and notes, not live scrapes.",
+  "cases": [
+    {
+      "id": "runpod-secure-sxm",
+      "sourceText": "RunPod Secure H100 SXM on-demand $4.39 per GPU-hour",
+      "label": {
+        "provider": "RunPod Secure",
+        "gpu": "H100",
+        "variant": "SXM",
+        "pricePerHourUsd": 4.39,
+        "unit": "per GPU-hour",
+        "billing": "on-demand",
+        "sourceSpan": "$4.39 per GPU-hour",
+        "exceptions": []
+      }
+    },
+    {
+      "id": "runpod-community-sxm",
+      "sourceText": "RunPod Community H100 SXM on-demand $2.69 per GPU-hour",
+      "label": {
+        "provider": "RunPod Community",
+        "gpu": "H100",
+        "variant": "SXM",
+        "pricePerHourUsd": 2.69,
+        "unit": "per GPU-hour",
+        "billing": "on-demand",
+        "sourceSpan": "$2.69 per GPU-hour",
+        "exceptions": []
+      }
+    },
+    {
+      "id": "vast-ai-sxm",
+      "sourceText": "Vast.ai H100 SXM on-demand $2.21 per GPU-hour; marketplace median, listings from $1.73/h depending on host, typical rate varies by host",
+      "label": {
+        "provider": "Vast.ai",
+        "gpu": "H100",
+        "variant": "SXM",
+        "pricePerHourUsd": 2.21,
+        "unit": "per GPU-hour",
+        "billing": "on-demand",
+        "sourceSpan": "$2.21 per GPU-hour",
+        "exceptions": [
+          "marketplace median",
+          "listings from $1.73/h depending on host",
+          "typical rate varies by host"
+        ]
+      }
+    },
+    {
+      "id": "lambda-sxm",
+      "sourceText": "Lambda H100 SXM on-demand $4.89 per GPU-hour",
+      "label": {
+        "provider": "Lambda",
+        "gpu": "H100",
+        "variant": "SXM",
+        "pricePerHourUsd": 4.89,
+        "unit": "per GPU-hour",
+        "billing": "on-demand",
+        "sourceSpan": "$4.89 per GPU-hour",
+        "exceptions": []
+      }
+    },
+    {
+      "id": "runpod-secure-pcie",
+      "sourceText": "RunPod Secure H100 PCIe on-demand $2.89 per GPU-hour",
+      "label": {
+        "provider": "RunPod Secure",
+        "gpu": "H100",
+        "variant": "PCIe",
+        "pricePerHourUsd": 2.89,
+        "unit": "per GPU-hour",
+        "billing": "on-demand",
+        "sourceSpan": "$2.89 per GPU-hour",
+        "exceptions": []
+      }
+    },
+    {
+      "id": "runpod-community-pcie",
+      "sourceText": "RunPod Community H100 PCIe on-demand $1.99 per GPU-hour",
+      "label": {
+        "provider": "RunPod Community",
+        "gpu": "H100",
+        "variant": "PCIe",
+        "pricePerHourUsd": 1.99,
+        "unit": "per GPU-hour",
+        "billing": "on-demand",
+        "sourceSpan": "$1.99 per GPU-hour",
+        "exceptions": []
+      }
+    },
+    {
+      "id": "vast-ai-pcie",
+      "sourceText": "Vast.ai H100 PCIe on-demand $2.53 per GPU-hour; typical marketplace on-demand rate, varies by host",
+      "label": {
+        "provider": "Vast.ai",
+        "gpu": "H100",
+        "variant": "PCIe",
+        "pricePerHourUsd": 2.53,
+        "unit": "per GPU-hour",
+        "billing": "on-demand",
+        "sourceSpan": "$2.53 per GPU-hour",
+        "exceptions": [
+          "typical marketplace on-demand rate",
+          "varies by host"
+        ]
+      }
+    },
+    {
+      "id": "lambda-pcie",
+      "sourceText": "Lambda H100 PCIe on-demand $3.79 per GPU-hour",
+      "label": {
+        "provider": "Lambda",
+        "gpu": "H100",
+        "variant": "PCIe",
+        "pricePerHourUsd": 3.79,
+        "unit": "per GPU-hour",
+        "billing": "on-demand",
+        "sourceSpan": "$3.79 per GPU-hour",
+        "exceptions": []
+      }
+    }
+  ]
+}

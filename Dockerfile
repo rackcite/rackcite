@@ -4,6 +4,7 @@ WORKDIR /app
 COPY Cargo.toml ./
 COPY src ./src
 COPY data/quotes.json ./data/quotes.json
+COPY data/labels.json ./data/labels.json
 
 RUN cargo build --release
 
