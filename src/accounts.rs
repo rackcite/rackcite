@@ -4,7 +4,6 @@
 //! keys are never persisted or logged.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -16,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::catalog;
-use crate::receipts::new_receipt_id;
+use crate::receipts::{new_receipt_id, read_random_exact};
 use crate::x402::rfc3339_from_unix;
 
 pub const SESSION_COOKIE: &str = "rackcite_session";
@@ -301,7 +300,7 @@ impl AccountStore {
             return Err("duplicate_email");
         }
         let user = User {
-            id: new_receipt_id(),
+            id: new_receipt_id().map_err(|_| "store_unavailable")?,
             email,
             password_hash,
             created_at: now_unix(),
@@ -345,9 +344,9 @@ impl AccountStore {
         now: i64,
         ttl_secs: i64,
     ) -> Result<(String, String), String> {
-        let raw_token = random_hex(32);
+        let raw_token = random_hex(32)?;
         let token_hash = sha256_hex(raw_token.as_bytes());
-        let csrf_token = random_hex(32);
+        let csrf_token = random_hex(32)?;
         let mut data = self.inner.lock().await;
         let previous_sessions = data.sessions.clone();
         data.sessions.retain(|_, s| s.expires_at > now);
@@ -414,11 +413,11 @@ impl AccountStore {
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
             return Err("Key name must be 1 to 64 characters with no control characters.".to_string());
         }
-        let raw_key = format!("rc_live_{}", random_hex(24));
+        let raw_key = format!("rc_live_{}", random_hex(24)?);
         let key_hash = sha256_hex(raw_key.as_bytes());
         let prefix: String = raw_key.chars().take(16).collect();
         let key = ApiKey {
-            id: new_receipt_id(),
+            id: new_receipt_id()?,
             user_id: user_id.to_string(),
             name: name.to_string(),
             key_hash,
@@ -526,6 +525,10 @@ impl AccountStore {
         price_per_hour_usd: Option<f64>,
         total_usd: Option<f64>,
     ) {
+        let Ok(entry_id) = new_receipt_id() else {
+            // Fail closed: never record a row with a predictable fallback id.
+            return;
+        };
         let mut data = self.inner.lock().await;
         {
             let counters = data.usage.entry(user_id.to_string()).or_default();
@@ -536,7 +539,7 @@ impl AccountStore {
             }
         }
         data.quote_history.push(QuoteHistoryEntry {
-            id: new_receipt_id(),
+            id: entry_id,
             user_id: user_id.to_string(),
             recorded_at: crate::x402::rfc3339_now(),
             gpu: gpu.to_string(),
@@ -632,7 +635,7 @@ impl AccountStore {
             ));
         }
         let item = WatchlistItem {
-            id: new_receipt_id(),
+            id: new_receipt_id()?,
             user_id: user_id.to_string(),
             gpu: gpu.to_string(),
             variant: variant_entry.variant.to_string(),
@@ -704,41 +707,22 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub fn random_hex(nbytes: usize) -> String {
+/// Hex-encoded OS CSPRNG bytes. Fails closed with Err when `/dev/urandom`
+/// cannot be opened or fully read; never falls back to predictable inputs.
+pub fn random_hex(nbytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; nbytes];
-    let ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !ok {
-        static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
-        let mut seed = Vec::new();
-        seed.extend_from_slice(&now_unix().to_be_bytes());
-        seed.extend_from_slice(
-            &std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(0)
-                .to_be_bytes(),
-        );
-        seed.extend_from_slice(&std::process::id().to_be_bytes());
-        let mut out = Vec::new();
-        while out.len() < nbytes {
-            seed.extend_from_slice(&FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed).to_be_bytes());
-            out.extend_from_slice(&Sha256::digest(&seed));
-        }
-        out.truncate(nbytes);
-        return out.iter().map(|b| format!("{b:02x}")).collect();
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    read_random_exact(std::fs::File::open("/dev/urandom"), &mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
-    let salt_bytes = random_hex(16);
-    let salt_raw = hex_decode(&salt_bytes).unwrap_or_else(|| vec![7u8; 16]);
-    let salt = SaltString::encode_b64(&salt_raw)?;
+pub fn hash_password(password: &str) -> Result<String, String> {
+    let salt_hex = random_hex(16)?;
+    let salt_raw = hex_decode(&salt_hex).ok_or_else(|| "invalid salt encoding".to_string())?;
+    let salt = SaltString::encode_b64(&salt_raw).map_err(|e| e.to_string())?;
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
+        .map_err(|e| e.to_string())
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -1059,6 +1043,13 @@ mod tests {
         let ok = store.add_watchlist(&user.id, "H100", "SXM", "0.01").await.unwrap();
         assert!(ok.target_price_usd > 0.0);
         assert_eq!(ok.target_price_usd, 0.01);
+        // CSPRNG hex helper returns full-length random hex strings and distinct outputs.
+        let a = random_hex(32).unwrap();
+        let b = random_hex(32).unwrap();
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert!(random_hex(0).unwrap().is_empty());
         // Variant validity is checked against the selected GPU's catalog variants.
         assert!(store.add_watchlist(&user.id, "GH200", "SXM", "2.00").await.is_err());
         assert!(store.add_watchlist(&user.id, "GH200", "standard", "2.00").await.is_ok());

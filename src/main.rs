@@ -387,25 +387,33 @@ async fn page_viewer(
     (None, None)
 }
 
-fn anon_csrf(headers: &axum::http::HeaderMap) -> (String, bool) {
+fn anon_csrf(headers: &axum::http::HeaderMap) -> Result<(String, bool), String> {
     if let Some(existing) = cookie_value(headers, accounts::CSRF_COOKIE) {
         if (32..=128).contains(&existing.len()) && existing.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return (existing, false);
+            return Ok((existing, false));
         }
     }
-    (accounts::random_hex(32), true)
+    Ok((accounts::random_hex(32)?, true))
 }
 
 async fn csrf_context(
     state: &AppState,
     headers: &axum::http::HeaderMap,
-) -> (Option<accounts::Session>, String, bool) {
+) -> Result<(Option<accounts::Session>, String, bool), String> {
     if let Some(session) = current_session(state, headers).await {
         let token = session.csrf_token.clone();
-        return (Some(session), token, false);
+        return Ok((Some(session), token, false));
     }
-    let (token, needs_cookie) = anon_csrf(headers);
-    (None, token, needs_cookie)
+    let (token, needs_cookie) = anon_csrf(headers)?;
+    Ok((None, token, needs_cookie))
+}
+
+fn randomness_unavailable_html() -> Response {
+    html_auth_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>503 — RackCite</title></head><body style=\"background:#050607;color:#F3F5F8;font-family:sans-serif;padding:40px\"><h1>503 — Security service unavailable</h1><p>Secure randomness is temporarily unavailable. Please try again shortly.</p><p><a style=\"color:#A3E635\" href=\"/login\">Log in</a></p></body></html>".to_string(),
+        vec![],
+    )
 }
 
 fn csrf_valid(
@@ -858,7 +866,16 @@ async fn api_waitlist(
         }
     };
 
-    let record = waitlist::new_record(email, intent.clone(), gpu.clone(), variant.clone(), provider.clone());
+    let record = match waitlist::new_record(email, intent.clone(), gpu.clone(), variant.clone(), provider.clone()) {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "waitlist_unavailable", "message": "Could not generate a secure record identifier. Please try again later."})),
+            )
+                .into_response();
+        }
+    };
     match state.waitlist.append_if_new(record).await {
         Ok(appended) => {
             analytics::capture(
@@ -1026,7 +1043,9 @@ async fn signup_get(
         let next = accounts::safe_next_path(query_param(raw_query.as_deref(), "next").as_deref());
         return redirect_see_other(&next, vec![]);
     }
-    let (_session, csrf, needs_cookie) = csrf_context(&state, &headers).await;
+    let Ok((_session, csrf, needs_cookie)) = csrf_context(&state, &headers).await else {
+        return randomness_unavailable_html();
+    };
     let next = accounts::safe_next_path(query_param(raw_query.as_deref(), "next").as_deref());
     let html = ui::auth_form_page(&ui::AuthFormSpec {
         is_signup: true,
@@ -1053,7 +1072,9 @@ async fn signup_post(
     let now = accounts::now_unix();
     let ip = client_ip(&headers, remote);
     let rl_key = format!("signup-ip:{ip}");
-    let (_sess, csrf_token, needs_cookie) = csrf_context(&state, &headers).await;
+    let Ok((_sess, csrf_token, needs_cookie)) = csrf_context(&state, &headers).await else {
+        return randomness_unavailable_html();
+    };
     let session_for_check = current_session(&state, &headers).await;
     let mut base_cookies = Vec::new();
     if needs_cookie {
@@ -1161,7 +1182,9 @@ async fn login_get(
         let next = accounts::safe_next_path(query_param(raw_query.as_deref(), "next").as_deref());
         return redirect_see_other(&next, vec![]);
     }
-    let (_session, csrf, needs_cookie) = csrf_context(&state, &headers).await;
+    let Ok((_session, csrf, needs_cookie)) = csrf_context(&state, &headers).await else {
+        return randomness_unavailable_html();
+    };
     let next = accounts::safe_next_path(query_param(raw_query.as_deref(), "next").as_deref());
     let html = ui::auth_form_page(&ui::AuthFormSpec {
         is_signup: false,
@@ -1189,7 +1212,9 @@ async fn login_post(
 ) -> Response {
     let form = parse_form_body(&body);
     let session_for_check = current_session(&state, &headers).await;
-    let (_s, csrf_token, needs_cookie) = csrf_context(&state, &headers).await;
+    let Ok((_s, csrf_token, needs_cookie)) = csrf_context(&state, &headers).await else {
+        return randomness_unavailable_html();
+    };
     let mut base_cookies = Vec::new();
     if needs_cookie {
         base_cookies.push(build_cookie(accounts::CSRF_COOKIE, &csrf_token, 3600, true, is_https(&headers)));
@@ -2316,7 +2341,28 @@ async fn quote(
 
     // Record a recoverable attempt before settling: a facilitator timeout does
     // not prove payment failed, so the attempt stays on record for reconciliation.
-    let attempt_id = new_receipt_id();
+    // Mint all receipt record IDs from OS CSPRNG before settlement so a randomness
+    // failure never panics or substitutes weak IDs after money moves.
+    let receipt_id_error = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "receipts_unavailable",
+                "message": "Could not allocate a secure receipt identifier. No settlement was attempted.",
+                "charged": false,
+                "settlementAttempted": false
+            })),
+        )
+            .into_response()
+    };
+    let attempt_id = match new_receipt_id() {
+        Ok(id) => id,
+        Err(_) => return receipt_id_error(),
+    };
+    let outcome_id = match new_receipt_id() {
+        Ok(id) => id,
+        Err(_) => return receipt_id_error(),
+    };
     let attempt = Receipt {
         id: attempt_id.clone(),
         tx_hash: String::new(),
@@ -2341,7 +2387,7 @@ async fn quote(
         Err(err) => {
             eprintln!("facilitator settle error: {err}");
             let unknown = Receipt {
-                id: new_receipt_id(),
+                id: outcome_id.clone(),
                 tx_hash: String::new(),
                 payer: x402::extract_payer(&verify_result, &verify_result, &payment_payload),
                 amount: state.cfg.price_atomic.clone(),
@@ -2368,7 +2414,7 @@ async fn quote(
             .to_string();
         if !tx.is_empty() || reason.contains("pending") {
             let pending = Receipt {
-                id: new_receipt_id(),
+                id: outcome_id.clone(),
                 tx_hash: tx,
                 payer: x402::extract_payer(&settle_result, &verify_result, &payment_payload),
                 amount: state.cfg.price_atomic.clone(),
@@ -2390,7 +2436,7 @@ async fn quote(
         .unwrap_or_default()
         .to_string();
     let receipt = Receipt {
-        id: new_receipt_id(),
+        id: outcome_id,
         tx_hash,
         payer: x402::extract_payer(&settle_result, &verify_result, &payment_payload),
         amount: state.cfg.price_atomic.clone(),
@@ -2829,8 +2875,11 @@ fn build_openapi_base() -> Value {
                             "content": { "application/json": { "schema": { "type": "object", "required": ["x402Version", "error", "resource", "accepts"], "properties": { "x402Version": { "type": "integer" }, "error": { "type": "string" }, "resource": { "type": "object" }, "accepts": { "type": "array", "items": { "type": "object" } } } } } },
                         },
                         "503": {
-                            "description": "Explicit paid refusal when no fresh live-api row exists: no_fresh_live_rows. Settlement is not called, so no payment is charged (facilitator.verify is a non-charging signature check).",
-                            "content": { "application/json": { "schema": { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false }, "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] } } } } }
+                            "description": "Explicit paid refusal when no fresh live-api row exists (no_fresh_live_rows) or when a secure receipt identifier cannot be allocated (receipts_unavailable). Settlement is not called, so no payment is charged (facilitator.verify is a non-charging signature check).",
+                            "content": { "application/json": { "schema": { "anyOf": [
+                                { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false }, "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] } } },
+                                { "type": "object", "required": ["error", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "receipts_unavailable" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false } } }
+                            ] } } }
                         },
                     },
                 },

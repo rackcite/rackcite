@@ -186,9 +186,9 @@ pub fn append_snapshot(
     hours: u64,
     quote: &CheapestQuote,
     recorded_at: String,
-) -> VerdictRecord {
+) -> Result<VerdictRecord, String> {
     let record = VerdictRecord {
-        id: new_receipt_id(),
+        id: new_receipt_id()?,
         kind: "snapshot".to_string(),
         recorded_at,
         gpu: gpu.to_string(),
@@ -209,7 +209,7 @@ pub fn append_snapshot(
         prev_hash: String::new(),
         hash: String::new(),
     };
-    push_record(entries, record)
+    Ok(push_record(entries, record))
 }
 
 /// Pure recheck comparison logic. `current` is the current cheapest comparable
@@ -244,9 +244,9 @@ pub fn append_recheck(
     snapshot: &VerdictRecord,
     outcome: &RecheckOutcome,
     recorded_at: String,
-) -> VerdictRecord {
+) -> Result<VerdictRecord, String> {
     let record = VerdictRecord {
-        id: new_receipt_id(),
+        id: new_receipt_id()?,
         kind: "recheck".to_string(),
         recorded_at,
         gpu: snapshot.gpu.clone(),
@@ -267,7 +267,7 @@ pub fn append_recheck(
         prev_hash: String::new(),
         hash: String::new(),
     };
-    push_record(entries, record)
+    Ok(push_record(entries, record))
 }
 
 /// Extract the cheapest comparable quote from a comparison JSON payload.
@@ -424,7 +424,7 @@ impl VerdictAccuracyStore {
             hours,
             quote,
             rfc3339_from_unix(now_unix),
-        );
+        )?;
         self.write_all(&entries).await?;
         Ok(Some(record))
     }
@@ -451,7 +451,7 @@ impl VerdictAccuracyStore {
             return Ok(None);
         }
         let outcome = evaluate_recheck(&snapshot, current);
-        let record = append_recheck(&mut entries, &snapshot, &outcome, rfc3339_from_unix(now_unix));
+        let record = append_recheck(&mut entries, &snapshot, &outcome, rfc3339_from_unix(now_unix))?;
         self.write_all(&entries).await?;
         Ok(Some(record))
     }
@@ -529,6 +529,7 @@ mod tests {
             &quote("RunPod Secure", price),
             "2026-12-24T12:00:00Z".to_string(),
         )
+        .unwrap()
     }
 
     #[test]
@@ -591,14 +592,16 @@ mod tests {
             168,
             &quote("RunPod Secure", 2.5),
             "2026-12-24T12:00:00Z".to_string(),
-        );
+        )
+        .unwrap();
         let outcome = evaluate_recheck(&snap, Some(&quote("RunPod Secure", 2.5)));
         let recheck = append_recheck(
             &mut entries,
             &snap,
             &outcome,
             "2026-12-24T13:00:00Z".to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(recheck.prev_hash, snap.hash);
         assert_eq!(recheck.kind, "recheck");
         assert_eq!(recheck.snapshot_id.as_deref(), Some(snap.id.as_str()));
@@ -646,7 +649,8 @@ mod tests {
             168,
             &quote("RunPod Secure", 2.5),
             "2026-12-24T12:00:00Z".to_string(),
-        );
+        )
+        .unwrap();
         // Snapshot only: accuracy is still null (no recheck yet).
         let only_snap = summary_json(&entries, 3600);
         assert_eq!(only_snap["snapshotCount"], 1);
@@ -655,7 +659,7 @@ mod tests {
 
         // One holding recheck, one failing recheck -> accuracy 0.5.
         let hold = evaluate_recheck(&snap, Some(&quote("RunPod Secure", 2.5)));
-        append_recheck(&mut entries, &snap, &hold, "2026-12-24T13:00:00Z".to_string());
+        append_recheck(&mut entries, &snap, &hold, "2026-12-24T13:00:00Z".to_string()).unwrap();
         let snap2 = append_snapshot(
             &mut entries,
             "H100",
@@ -664,9 +668,10 @@ mod tests {
             168,
             &quote("Vast.ai", 2.0),
             "2026-12-24T14:00:00Z".to_string(),
-        );
+        )
+        .unwrap();
         let miss = evaluate_recheck(&snap2, Some(&quote("Vast.ai", 2.5)));
-        append_recheck(&mut entries, &snap2, &miss, "2026-12-24T15:00:00Z".to_string());
+        append_recheck(&mut entries, &snap2, &miss, "2026-12-24T15:00:00Z".to_string()).unwrap();
         let summary = summary_json(&entries, 3600);
         assert_eq!(summary["snapshotCount"], 2);
         assert_eq!(summary["recheckCount"], 2);
