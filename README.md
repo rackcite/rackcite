@@ -194,6 +194,13 @@ It is a fixed snapshot checked 2026-12-24, not a live quote — confirm rates on
 - **API key authentication (optional):** send `X-API-Key: rc_live_...` or `Authorization: Bearer rc_live_...` on `GET /api/preview` and `GET /api/quote`. A valid key attributes usage, quote history, and settled receipts to the account; a presented invalid/revoked key returns `401 {"error":"invalid_api_key"}`. A key **never** bypasses x402 payment on `/api/quote`. Public preview without login or key still works.
 - **Dashboard watchlist:** validates GPU and variant against the catalog (the variant field defaults to the selected GPU's catalog default, H100 → SXM) and target price >= 0.01 USD/hour (values that round to zero are rejected). Current cheapest and delta come from the real comparison engine; when no comparable quote exists it says so honestly.
 
+## Pricing and price-alert waitlist (`/pricing`, `POST /api/waitlist`)
+
+- `/pricing` lists only what exists: free limited preview, full cited verdict at 0.02 USDC per call via x402 (pay-per-call, no subscription, no checkout), and price alerts as a waitlist (not live yet). CTAs point to the free preview console, x402 docs, and the waitlist form only.
+- `POST /api/waitlist` accepts JSON or form-encoded `email` plus `intent=price_alert` (default) and optional `gpu`/`variant`/`provider` context. Server-side email validation uses the same rules as signup. Per-IP rate limit: 5 requests per 10 minutes (`429` with `Retry-After: 60`). Duplicate email+context returns `200 {ok:true, alreadyRegistered:true}` without appending.
+- Records are append-only JSONL lines in `WAITLIST_FILE` (default `data/waitlist.jsonl` inside the data volume), created with mode `0600`. Emails are never logged and there is no GET listing endpoint (`GET /api/waitlist` is 405). The dashboard watchlist exposes the same form with `gpu`/`variant` context, with honest copy that alerts are not live yet.
+- PostHog: the deployment environment has no `POSTHOG_API_KEY`; `/status` reports `pending-key` and `analytics::capture` is a no-op. Pageview (`pricing_view`) and waitlist (`waitlist_join`, no email/PII) events are wired and will only be sent if the env placeholder is configured.
+
 ## Live market board (`GET /api/live/feed`)
 
 Returns `{generatedAt, pollIntervalSecs, ticker[], counters{catalogModels, catalogVariants, comparableQuotes, providers, rejected}, activity[], fixing, fixingAvailable, fixingError, fixingSparkline, notes}`:
@@ -272,6 +279,7 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `ACCOUNT_STORE_FILE` | `data/accounts.json` | No | JSON file for accounts, sessions (hashed tokens), API keys (hashed), watchlist, usage history |
 | `FIXING_FILE` | `data/fixing.json` | No | JSON file for hash-chained fixing snapshots |
 | `FIXING_INTERVAL_SECS` | `3600` | No | Fixing snapshot interval in seconds (minimum clamp 60) |
+| `WAITLIST_FILE` | `data/waitlist.jsonl` | No | Append-only price-alert waitlist JSONL (mode 0600; never publicly listed) |
 | `QUICKNODE_RPC_URL` | unset (falls back to public RPC) | No | Dedicated QuickNode Monad RPC endpoint |
 | `ALCHEMY_RPC_URL` | unset (falls back to public RPC) | No | Dedicated Alchemy Monad RPC endpoint |
 | `CHAINSTACK_RPC_URL` | unset | No | Chainstack RPC endpoint (pending-approval perk) |
@@ -279,7 +287,7 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `ZAI_API_KEY` | unset | No | Z.ai API key for pass 2 (verbatim exception/caveat transcriber); independent of `FORTYTWO_API_KEY` |
 
 | `FORTYTWO_MODEL` | `meta-llama/Llama-3.1-8B-Instruct` | No | Fortytwo model ID override |
-| `POSTHOG_API_KEY` | unset (analytics no-op, `pending-key`) | No | PostHog server-side analytics key |
+| `POSTHOG_API_KEY` | unset (analytics no-op, `pending-key`) | No | PostHog server-side analytics key placeholder; current deployment has no PostHog key, so no analytics events are sent |
 | `POSTHOG_HOST` | `https://us.i.posthog.com` | No | PostHog host override |
 | `RESEARCH_GATEWAY_URL` / `RESEARCH_GATEWAY_KEY` / `RESEARCH_GATEWAY_KEY_FILE` | see Snapshot refresh | No | Research-gateway snapshot refresh |
 | `SNAPSHOT_REFRESH_INTERVAL_SECS` / `SNAPSHOT_FILE` / `SNAPSHOT_ADMIN_TOKEN` | see Snapshot refresh | No | Snapshot persistence and admin trigger |

@@ -297,6 +297,27 @@ The mainnet receipt list was empty when observed on 2026-12-24 — check
 `/receipts` for its current state; no mainnet payment is claimed here. One testnet-only settle (Monad testnet `eip155:10143`) proved
 the paid flow; see `/receipts` and the README for the labelled proof.
 
+## Pricing and price-alert waitlist
+
+`GET /pricing` renders the honest tiers: free limited preview, full verdict
+0.02 USDC per call via x402 (pay-per-call, no subscription, no checkout), and
+price alerts as a waitlist (not live yet).
+
+`POST /api/waitlist` accepts JSON or form-encoded `email`, `intent`
+(`price_alert`, default), and optional `gpu`/`variant`/`provider` context.
+Emails are validated server-side, rate limited per IP (5 requests / 10
+minutes, `429` + `Retry-After: 60`), and stored append-only as JSONL in
+`WAITLIST_FILE` (default `data/waitlist.jsonl`, mode `0600`). Duplicate
+email+context returns `200 {ok:true, alreadyRegistered:true}` without
+appending. There is no GET listing endpoint (405) and emails are never logged.
+The dashboard watchlist links to the same endpoint with the watchlist item's
+`gpu`/`variant` as context, with copy stating alerts are not live yet.
+
+PostHog analytics is env-gated by `POSTHOG_API_KEY` / `POSTHOG_HOST` (names
+only; no key is present in the current deployment, so `/status` reports
+`pending-key` and capture is a no-op). `pricing_view` and `waitlist_join`
+events contain no email or PII and are only sent when the placeholder is set.
+
 ## Accuracy honesty
 
 `GET /api/accuracy` reports a deterministic string-parser baseline over
@@ -328,4 +349,9 @@ latest evidence attempts. No perk credit or approval is claimed active.
 | `429` | HTML | Login/signup rate limit exceeded (generic message) |
 | `500` | `receipts_unavailable` | Receipts store could not be read |
 | `500` | `fixing_unavailable` | Fixing store could not be read |
+| `400` | `invalid_email` | `POST /api/waitlist` email failed server-side validation |
+| `400` | `invalid_context` | `POST /api/waitlist` gpu/variant/provider context invalid or too long |
+| `400` | `invalid_intent` | `POST /api/waitlist` intent other than `price_alert` |
+| `429` | `rate_limited` | Waitlist per-IP rate limit (5 / 10 min) exceeded |
+| `500` | `waitlist_unavailable` | Waitlist store could not append the record |
 | `503` | `admin_not_configured` | `SNAPSHOT_ADMIN_TOKEN` is not set |
