@@ -362,8 +362,16 @@ fn html_auth_response(status: StatusCode, html: String, cookies: Vec<String>) ->
     let mut resp = (status, Html(html)).into_response();
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept, Cookie"));
     add_set_cookies(&mut resp, cookies);
     resp
+}
+
+/// Full HTML pages embed `PageViewer` (email, CSRF token) in the nav/forms, so
+/// they must never be stored by shared or browser caches and vary on Cookie.
+fn viewer_html_response(status: StatusCode, html: String) -> Response {
+    html_auth_response(status, html, vec![])
 }
 
 async fn current_session(state: &AppState, headers: &axum::http::HeaderMap) -> Option<accounts::Session> {
@@ -557,7 +565,7 @@ fn forbidden_response() -> Response {
 async fn landing(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-) -> Html<String> {
+) -> Response {
     let (viewer, _) = page_viewer(&state, &headers).await;
     let snapshot = state.snapshot_store.load().await;
     let feed = live::build_live_feed(
@@ -567,25 +575,31 @@ async fn landing(
         &state.activity,
     )
     .await;
-    Html(ui::landing_page(
-        &compare::replay_example(),
-        &snapshot.rows,
-        &state.cfg.price_atomic,
-        viewer.as_ref(),
-        &feed,
-    ))
+    viewer_html_response(
+        StatusCode::OK,
+        ui::landing_page(
+            &compare::replay_example(),
+            &snapshot.rows,
+            &state.cfg.price_atomic,
+            viewer.as_ref(),
+            &feed,
+        ),
+    )
 }
 
 async fn docs(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-) -> Html<String> {
+) -> Response {
     let (viewer, _) = page_viewer(&state, &headers).await;
-    Html(ui::docs_page(
-        &inference::accuracy_report(),
-        &state.cfg.price_atomic,
-        viewer.as_ref(),
-    ))
+    viewer_html_response(
+        StatusCode::OK,
+        ui::docs_page(
+            &inference::accuracy_report(),
+            &state.cfg.price_atomic,
+            viewer.as_ref(),
+        ),
+    )
 }
 
 /// Runs a real comparison and renders its limited preview HTML fragment.
@@ -715,7 +729,7 @@ fn normalize_dashboard_query(raw_query: Option<&str>) -> String {
 async fn pricing_view(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Response {
     analytics::capture("pricing_view", json!({"$lib": "rackcite-rust"}));
     let (viewer, _) = page_viewer(&state, &headers).await;
-    Html(ui::pricing_page(viewer.as_ref())).into_response()
+    viewer_html_response(StatusCode::OK, ui::pricing_page(viewer.as_ref()))
 }
 
 async fn accuracy_view(
@@ -727,13 +741,12 @@ async fn accuracy_view(
     match state.verdict_accuracy.list().await {
         Ok(entries) => {
             let summary = verdict_accuracy::summary_json(&entries, interval);
-            Html(ui::accuracy_page(&summary, viewer.as_ref())).into_response()
+            viewer_html_response(StatusCode::OK, ui::accuracy_page(&summary, viewer.as_ref()))
         }
-        Err(_) => (
+        Err(_) => viewer_html_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Html(ui::accuracy_error_page(viewer.as_ref())),
-        )
-            .into_response(),
+            ui::accuracy_error_page(viewer.as_ref()),
+        ),
     }
 }
 
@@ -1486,22 +1499,23 @@ async fn fixing_view(
     match state.fixings.list().await {
         Ok(entries) => {
             let chain_valid = fixing::verify_chain(&entries);
-            Html(ui::fixing_page(
-                &entries,
-                chain_valid,
-                interval_secs,
-                viewer.as_ref(),
-                &Value::Null,
-            ))
-            .into_response()
+            viewer_html_response(
+                StatusCode::OK,
+                ui::fixing_page(
+                    &entries,
+                    chain_valid,
+                    interval_secs,
+                    viewer.as_ref(),
+                    &Value::Null,
+                ),
+            )
         }
         Err(err) => {
             eprintln!("fixing history read failed: {err}");
-            (
+            viewer_html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Html(ui::fixing_error_page(interval_secs, viewer.as_ref())),
+                ui::fixing_error_page(interval_secs, viewer.as_ref()),
             )
-                .into_response()
         }
     }
 }
@@ -1587,11 +1601,14 @@ async fn api_live_feed(State(state): State<Arc<AppState>>) -> Response {
 async fn perks_page(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-) -> Html<String> {
+) -> Response {
     let status = combined_status_json(&state.gateway_cfg, &state.snapshot_store).await;
     let accuracy = inference::accuracy_report();
     let (viewer, _) = page_viewer(&state, &headers).await;
-    Html(ui::perks_page(&status, &accuracy, viewer.as_ref()))
+    viewer_html_response(
+        StatusCode::OK,
+        ui::perks_page(&status, &accuracy, viewer.as_ref()),
+    )
 }
 
 fn embedded_asset_response(bytes: &'static [u8], mime: &'static str) -> Response {
@@ -2125,20 +2142,25 @@ async fn receipts_list(
         match state.store.list().await {
             Ok(receipts) => {
                 let (viewer, _) = page_viewer(&state, &headers).await;
-                Html(ui::receipts_page(&receipts, &state.cfg.price_atomic, viewer.as_ref())).into_response()
+                viewer_html_response(
+                    StatusCode::OK,
+                    ui::receipts_page(&receipts, &state.cfg.price_atomic, viewer.as_ref()),
+                )
             }
             Err(err) => {
                 eprintln!("failed to read receipts: {err}");
                 let (viewer, _) = page_viewer(&state, &headers).await;
-                (StatusCode::INTERNAL_SERVER_ERROR, Html(ui::receipts_error_page(viewer.as_ref())))
-                    .into_response()
+                viewer_html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ui::receipts_error_page(viewer.as_ref()),
+                )
             }
         }
     };
-    // Representation depends on Accept; keep shared caches from cross-serving
-    // HTML to JSON clients (or vice versa). ?format= is part of the URL.
+    // Representation depends on Accept and the HTML branch varies by session
+    // cookie. ?format= is part of the URL.
     resp.headers_mut()
-        .insert(VARY, HeaderValue::from_static("Accept"));
+        .insert(VARY, HeaderValue::from_static("Accept, Cookie"));
     resp
 }
 
@@ -4221,6 +4243,70 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let body = resp.text().await.unwrap();
         extract_hidden_csrf(&body)
+    }
+
+    #[tokio::test]
+    async fn viewer_html_responses_are_no_store_and_vary_on_cookie() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+        let user = srv
+            .state
+            .accounts
+            .signup("cache-viewer@example.org", "correct-horse-battery-9")
+            .await
+            .unwrap();
+        let (token, _csrf) = srv.state.accounts.create_session(&user.id).await.unwrap();
+        let cookie = format!("{}={token}", accounts::SESSION_COOKIE);
+
+        for path in ["/", "/docs", "/pricing", "/accuracy", "/fixing", "/perks"] {
+            for use_cookie in [false, true] {
+                let mut req = client.get(format!("{}{path}", srv.base));
+                if use_cookie {
+                    req = req.header("cookie", &cookie);
+                }
+                let resp = req.send().await.unwrap();
+                assert_eq!(resp.status(), 200, "path={path} cookie={use_cookie}");
+                assert_eq!(
+                    resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+                    Some("no-store"),
+                    "path={path} cookie={use_cookie}"
+                );
+                let vary = resp
+                    .headers()
+                    .get("vary")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                assert!(vary.contains("cookie"), "path={path} vary={vary}");
+                assert!(vary.contains("accept"), "path={path} vary={vary}");
+            }
+        }
+
+        // /receipts HTML embeds the viewer and must not be cached; JSON varies on
+        // Accept and Cookie as well so shared caches cannot cross-serve.
+        for accept in ["text/html", "application/json"] {
+            let resp = client
+                .get(format!("{}/receipts", srv.base))
+                .header("accept", accept)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "accept={accept}");
+            let vary = resp
+                .headers()
+                .get("vary")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            assert!(vary.contains("cookie") && vary.contains("accept"), "accept={accept} vary={vary}");
+            if accept == "text/html" {
+                assert_eq!(
+                    resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+                    Some("no-store")
+                );
+            }
+        }
     }
 
     #[tokio::test]
