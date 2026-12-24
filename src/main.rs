@@ -640,7 +640,7 @@ async fn api_waitlist(
 ) -> Response {
     let now = accounts::now_unix();
     let ip = client_ip(&headers, remote);
-    if state.waitlist.rate_limited(&ip, now) {
+    if !state.waitlist.try_acquire(&ip, now) {
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -653,8 +653,6 @@ async fn api_waitlist(
             .insert("retry-after", HeaderValue::from_static("60"));
         return resp;
     }
-    state.waitlist.record_attempt(&ip, now);
-
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -664,8 +662,28 @@ async fn api_waitlist(
         match serde_json::from_slice::<Value>(&body) {
             Ok(Value::Object(map)) => {
                 for (k, v) in map {
-                    if let Some(s) = v.as_str() {
-                        fields.insert(k, s.to_string());
+                    if v.is_null() {
+                        continue;
+                    }
+                    match v.as_str() {
+                        Some(s) => {
+                            fields.insert(k, s.to_string());
+                        }
+                        None if matches!(
+                            k.as_str(),
+                            "email" | "intent" | "gpu" | "variant" | "provider"
+                        ) =>
+                        {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": "invalid_body",
+                                    "message": "Fields email, intent, gpu, variant, and provider must be strings."
+                                })),
+                            )
+                                .into_response();
+                        }
+                        None => {}
                     }
                 }
             }
@@ -2373,7 +2391,7 @@ fn apply_dashboard_openapi(spec: &mut Value) {
     spec["paths"]["/api/waitlist"] = json!({
         "post": {
             "summary": "Join the price-alert waitlist",
-            "description": "Accepts JSON or form-encoded body with email (server-side validated), intent=price_alert (default), and optional gpu/variant/provider context. Appends an append-only JSONL record to WAITLIST_FILE (mode 0600). Per-IP rate limit: 5 requests per 10 minutes. Duplicate email+context returns ok:true, alreadyRegistered:true without appending. Emails are never logged and there is no GET listing endpoint (GET returns 404 not_found). Price alerts are not live yet; no emails are sent.",
+            "description": "Accepts JSON or form-encoded body with email (server-side validated), intent=price_alert (default), and optional gpu/variant/provider context. Appends an append-only JSONL record to WAITLIST_FILE (mode 0600). Per-IP rate limit: 5 requests per 10 minutes. Duplicate email+context returns ok:true, alreadyRegistered:true without appending. Emails are never logged and there is no GET listing endpoint (GET returns 405 Method Not Allowed). Price alerts are not live yet; no emails are sent.",
             "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["email"], "properties": { "email": { "type": "string", "format": "email" }, "intent": { "type": "string", "enum": ["price_alert"] }, "gpu": { "type": "string" }, "variant": { "type": "string" }, "provider": { "type": "string" } } } }, "application/x-www-form-urlencoded": { "schema": { "type": "object", "required": ["email"], "properties": { "email": { "type": "string" }, "intent": { "type": "string" }, "gpu": { "type": "string" }, "variant": { "type": "string" }, "provider": { "type": "string" } } } } } },
             "responses": {
                 "200": { "description": "{ok:true, alreadyRegistered, intent, alertsLive:false, message}" },
@@ -4118,6 +4136,18 @@ mod tests {
         assert_eq!(bad_ctx.status(), 400);
         let bad_ctx_body: Value = bad_ctx.json().await.unwrap();
         assert_eq!(bad_ctx_body["error"], "invalid_context");
+
+        // Non-string context types are rejected rather than silently dropped.
+        let bad_type = client
+            .post(format!("{}/api/waitlist", srv.base))
+            .header("x-forwarded-for", "198.51.100.1")
+            .json(&json!({"email": "type@example.com", "gpu": ["H100"], "intent": 123}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_type.status(), 400);
+        let bad_type_body: Value = bad_type.json().await.unwrap();
+        assert_eq!(bad_type_body["error"], "invalid_body");
 
         // Valid JSON submission appends one record, no email echoed in response.
         let ok = client

@@ -849,6 +849,30 @@ impl RateLimiter {
         recent >= max_failures
     }
 
+    /// Atomically checks the limit and records an attempt under one lock.
+    /// Returns true when allowed, false when blocked.
+    pub fn try_record(
+        &self,
+        key: &str,
+        now: i64,
+        max_attempts: usize,
+        window_secs: i64,
+    ) -> bool {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 10_000 {
+            map.retain(|_, ts| ts.back().map(|t| now - t < window_secs * 4).unwrap_or(false));
+        }
+        let entry = map.entry(key.to_string()).or_default();
+        while entry.front().map(|&t| now - t >= window_secs).unwrap_or(false) {
+            entry.pop_front();
+        }
+        if entry.len() >= max_attempts {
+            return false;
+        }
+        entry.push_back(now);
+        true
+    }
+
     pub fn record_failure(&self, key: &str, now: i64, window_secs: i64) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > 10_000 {

@@ -57,14 +57,15 @@ impl WaitlistStore {
         self.path.as_path()
     }
 
-    pub fn rate_limited(&self, ip: &str, now: i64) -> bool {
-        self.limiter
-            .is_blocked(ip, now, WAITLIST_RATE_MAX, WAITLIST_RATE_WINDOW_SECS)
-    }
-
-    pub fn record_attempt(&self, ip: &str, now: i64) {
-        self.limiter
-            .record_failure(ip, now, WAITLIST_RATE_WINDOW_SECS);
+    /// Atomically checks the per-IP limit and records this attempt.
+    /// Returns true when the attempt is allowed, false when rate limited.
+    pub fn try_acquire(&self, ip: &str, now: i64) -> bool {
+        self.limiter.try_record(
+            ip,
+            now,
+            WAITLIST_RATE_MAX,
+            WAITLIST_RATE_WINDOW_SECS,
+        )
     }
 
     /// Appends one record as a JSON line. Returns Ok(true) when appended,
@@ -116,6 +117,14 @@ impl WaitlistStore {
         let mut line = serde_json::to_string(record)
             .map_err(|e| format!("failed to serialize waitlist record: {e}"))?;
         line.push('\n');
+        // Recover from a previously truncated write: if the file does not end
+        // with a newline, terminate the partial line before appending so the
+        // new record stays a readable JSONL line.
+        if let Ok(existing) = tokio::fs::read(self.path()).await {
+            if !existing.is_empty() && existing.last() != Some(&b'\n') {
+                line.insert(0, '\n');
+            }
+        }
         let mut opts = tokio::fs::OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
@@ -241,12 +250,33 @@ mod tests {
         let store = WaitlistStore::new(temp_path("waitlist.jsonl"));
         let now = 1_800_000_000;
         for i in 0..WAITLIST_RATE_MAX {
-            assert!(!store.rate_limited("203.0.113.7", now + i as i64));
-            store.record_attempt("203.0.113.7", now + i as i64);
+            assert!(store.try_acquire("203.0.113.7", now + i as i64));
         }
-        assert!(store.rate_limited("203.0.113.7", now + 10));
-        assert!(!store.rate_limited("203.0.113.8", now + 10));
-        assert!(!store.rate_limited("203.0.113.7", now + WAITLIST_RATE_WINDOW_SECS + 10));
+        assert!(!store.try_acquire("203.0.113.7", now + 10));
+        assert!(store.try_acquire("203.0.113.8", now + 10));
+        assert!(store.try_acquire("203.0.113.7", now + WAITLIST_RATE_WINDOW_SECS + 10));
+    }
+
+    #[tokio::test]
+    async fn append_recovers_from_truncated_final_line() {
+        let path = temp_path("waitlist-truncated.jsonl");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&path, "{\"id\":\"partial").unwrap();
+        let store = WaitlistStore::new(&path);
+        let rec = new_record(
+            "recovered@example.com".to_string(),
+            WAITLIST_INTENT.to_string(),
+            None,
+            None,
+            None,
+        );
+        assert!(store.append_if_new(rec).await.unwrap());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let last = raw.lines().last().unwrap();
+        let parsed: WaitlistRecord = serde_json::from_str(last).unwrap();
+        assert_eq!(parsed.email, "recovered@example.com");
     }
 
     #[test]

@@ -3771,6 +3771,22 @@ document.documentElement.classList.add('js');
           var el = form.querySelector('[name="' + k + '"]');
           if (el && el.value.trim()) payload[k] = el.value.trim();
         });
+        var editable = Array.prototype.slice.call(form.querySelectorAll('input:not([type="hidden"]), select')).filter(function (el) { return el !== btn; });
+        function setEditable(disabled) {
+          editable.forEach(function (el) { el.disabled = disabled; });
+        }
+        function resetOnChange() {
+          if (btn && btn.disabled && btn.textContent !== 'Joining…') {
+            btn.disabled = false;
+            btn.textContent = label;
+          }
+          if (status) { status.textContent = 'No emails are sent today. Stored append-only with mode 0600; never publicly listed.'; status.className = 'waitlist-status muted small-note'; }
+        }
+        editable.forEach(function (el) {
+          el.addEventListener('input', resetOnChange);
+          el.addEventListener('change', resetOnChange);
+        });
+        setEditable(true);
         if (btn) { btn.disabled = true; btn.textContent = 'Joining…'; }
         if (status) { status.textContent = 'Submitting…'; status.className = 'waitlist-status is-loading'; }
         fetch('/api/waitlist', {
@@ -3780,6 +3796,7 @@ document.documentElement.classList.add('js');
         }).then(function (r) {
           return r.json().catch(function () { return {}; }).then(function (j) { return { ok: r.ok, status: r.status, body: j }; });
         }).then(function (res) {
+          setEditable(false);
           if (res.ok && res.body.ok) {
             if (status) { status.textContent = res.body.message || 'You are on the waitlist.'; status.className = 'waitlist-status is-success'; }
             if (btn) { btn.textContent = res.body.alreadyRegistered ? 'Already on waitlist' : 'Joined waitlist'; btn.disabled = true; }
@@ -3788,6 +3805,7 @@ document.documentElement.classList.add('js');
             if (btn) { btn.disabled = false; btn.textContent = label; }
           }
         }).catch(function () {
+          setEditable(false);
           if (status) { status.textContent = 'Network error. Please try again.'; status.className = 'waitlist-status is-error'; }
           if (btn) { btn.disabled = false; btn.textContent = label; }
         });
