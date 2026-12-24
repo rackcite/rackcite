@@ -1017,14 +1017,18 @@ async fn render_account_dashboard(
     }
     let history = state.accounts.quote_history_for(&user.id).await;
     let receipt_ids = state.accounts.receipt_ids_for(&user.id).await;
-    let receipts = state
-        .store
-        .list()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| receipt_ids.contains(&r.id))
-        .collect::<Vec<_>>();
+    let (receipts, receipts_unavailable) = match state.store.list().await {
+        Ok(all) => (
+            all.into_iter()
+                .filter(|r| receipt_ids.contains(&r.id))
+                .collect::<Vec<_>>(),
+            false,
+        ),
+        Err(err) => {
+            eprintln!("failed to read receipts for account dashboard: {err}");
+            (Vec::new(), true)
+        }
+    };
     let live_feed = live::build_live_feed(
         &state.quote_cache,
         &state.fixings,
@@ -1040,6 +1044,7 @@ async fn render_account_dashboard(
         watchlist,
         history,
         receipts,
+        receipts_unavailable,
         created_key,
         notice,
         error,
@@ -4307,6 +4312,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dashboard_reports_unavailable_receipt_store_instead_of_empty_history() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+        let user = srv
+            .state
+            .accounts
+            .signup("receipts-error@example.org", "correct-horse-battery-9")
+            .await
+            .unwrap();
+        let (token, _csrf) = srv.state.accounts.create_session(&user.id).await.unwrap();
+        std::fs::write(srv.state.store.path(), "{not valid json").unwrap();
+        let resp = client
+            .get(format!("{}/dashboard", srv.base))
+            .header("cookie", format!("{}={token}", accounts::SESSION_COOKIE))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let html = resp.text().await.unwrap();
+        assert!(
+            html.contains("Receipt history temporarily unavailable"),
+            "dashboard must surface receipt store read errors"
+        );
+        assert!(!html.contains("No mainnet receipts yet for this account"));
     }
 
     #[tokio::test]

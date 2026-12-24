@@ -187,9 +187,35 @@ impl ReceiptStore {
             .map_err(|e| format!("failed to serialize receipts: {e}"))?;
         bytes.push(b'\n');
 
-        if let Err(err) = tokio::fs::write(&tmp_path, &bytes).await {
+        // Create temp file 0600 from the start so receipt records never sit
+        // world-readable even under a permissive umask.
+        let write_result = async {
+            use tokio::io::AsyncWriteExt;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true).mode(0o600);
+            let mut file = opts
+                .open(&tmp_path)
+                .await
+                .map_err(|e| format!("failed to create temp receipts file: {e}"))?;
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| format!("failed to write temp receipts file: {e}"))?;
+            file.sync_all()
+                .await
+                .map_err(|e| format!("failed to sync temp receipts file: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                    .await
+                    .map_err(|e| format!("failed to set receipts file permissions: {e}"))?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_result {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(format!("failed to write temp receipts file: {err}"));
+            return Err(err);
         }
         if let Err(err) = tokio::fs::rename(&tmp_path, self.path()).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -272,6 +298,13 @@ mod tests {
             .unwrap();
 
         // A fresh store instance (new lock) reads the persisted file cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "receipts file must not be world-readable");
+        }
+
         let reopened = ReceiptStore::new(&path);
         let listed = reopened.list().await.unwrap();
         assert_eq!(listed.len(), 2);

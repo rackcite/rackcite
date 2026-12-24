@@ -261,9 +261,31 @@ impl FixingStore {
         let mut bytes = serde_json::to_vec_pretty(entries)
             .map_err(|e| format!("failed to serialize fixings: {e}"))?;
         bytes.push(b'\n');
-        tokio::fs::write(&tmp, &bytes)
-            .await
-            .map_err(|e| format!("failed to write temp fixing file: {e}"))?;
+        let write_result = async {
+            use tokio::io::AsyncWriteExt;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp)
+                .await
+                .map_err(|e| format!("failed to create temp fixing file: {e}"))?;
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| format!("failed to write temp fixing file: {e}"))?;
+            file.sync_all()
+                .await
+                .map_err(|e| format!("failed to sync temp fixing file: {e}"))?;
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(err) = write_result {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
         if let Err(err) = tokio::fs::rename(&tmp, self.path()).await {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(format!("failed to atomically replace fixing file: {err}"));

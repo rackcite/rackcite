@@ -2538,6 +2538,7 @@ pub(crate) struct AccountPageData {
     pub watchlist: Vec<WatchlistRow>,
     pub history: Vec<crate::accounts::QuoteHistoryEntry>,
     pub receipts: Vec<Receipt>,
+    pub receipts_unavailable: bool,
     pub created_key: Option<String>,
     pub notice: Option<String>,
     pub error: Option<String>,
@@ -2711,7 +2712,9 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
         tx = esc(if r.tx_hash.is_empty() { "Not assigned yet" } else { &r.tx_hash }),
         at = esc(&r.settled_at),
     )).collect();
-    let rcpt_html = if rcpt_rows.is_empty() {
+    let rcpt_html = if data.receipts_unavailable {
+        "<div class=\"empty-state mainnet-empty\"><strong>Receipt history temporarily unavailable</strong><p>The receipt store could not be read, so this page cannot confirm whether paid quotes are linked to your account. Reload in a moment or check the <a class=\"text-link\" href=\"/receipts\">global receipts ledger</a>.</p></div>".to_string()
+    } else if rcpt_rows.is_empty() {
         "<div class=\"empty-state mainnet-empty\"><strong>No mainnet receipts yet for this account</strong><p>No paid mainnet quote has been linked to your account yet. Once an x402 payment settles on a request using your session or API key, its receipt is linked here. <a class=\"text-link\" href=\"/receipts\">Global receipts ledger</a>.</p></div>".to_string()
     } else {
         format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Status</th><th>ID</th><th>txHash</th><th>settledAt</th></tr></thead><tbody>{rcpt_rows}</tbody></table></div>")
@@ -4626,6 +4629,7 @@ mod tests {
             }],
             history: vec![],
             receipts: vec![],
+            receipts_unavailable: false,
             created_key: Some("rc_live_once".into()),
             notice: None,
             error: None,
@@ -4634,6 +4638,23 @@ mod tests {
         assert!(html.contains("rc_live_once"));
         assert!(html.contains("shown ONCE"));
         assert!(html.contains("No mainnet receipts yet for this account"));
+
+        let unavailable_html = account_dashboard_page(&AccountPageData {
+            user: crate::accounts::User { id: "u1".into(), email: "u@example.com".into(), password_hash: "hash".into(), created_at: 1700000000 },
+            csrf_token: "csrf".into(),
+            usage: crate::accounts::UsageCounters::default(),
+            api_keys: vec![],
+            watchlist: vec![],
+            history: vec![],
+            receipts: vec![],
+            receipts_unavailable: true,
+            created_key: None,
+            notice: None,
+            error: None,
+            live_feed: feed.clone(),
+        });
+        assert!(unavailable_html.contains("Receipt history temporarily unavailable"));
+        assert!(!unavailable_html.contains("No mainnet receipts yet for this account"));
         assert!(!html.contains("href=\"/perks\""));
         // Member-since shows only the YYYY-MM-DD date, not the raw ISO timestamp.
         assert!(html.contains("member since <span class=\"mono\">2023-11-14</span>"));
