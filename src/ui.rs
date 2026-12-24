@@ -12,6 +12,261 @@ use crate::{form_decode, parse_quote_params, preview_json, QuoteParams};
 pub(crate) const LOGO_MARK_PNG: &[u8] = include_bytes!("../assets/logo-mark.png");
 pub(crate) const LOGO_OWNER_PNG: &[u8] = include_bytes!("../assets/logo-owner.png");
 pub(crate) const BANNER_JPG: &[u8] = include_bytes!("../assets/banner.jpg");
+/// Vendored Three.js 0.170.0 module build (MIT, header preserved in file), served
+/// self-hosted so the landing hero never depends on a CDN at runtime.
+pub(crate) const THREE_MODULE_JS: &[u8] = include_bytes!("../assets/three.module.min.js");
+
+/// Landing hero WebGL scene (abstract GPU rack). Lazy dynamic import, static
+/// single frame under prefers-reduced-motion, CSS fallback on any failure.
+const HERO_JS: &str = r##"
+// Hero GPU rack scene: lazy-loaded, fallback-safe, and motion-aware.
+(() => {
+  'use strict';
+  const LIME = 0xA3E635, VIOLET = 0x836EF9, GRAPHITE = 0x11151C;
+  function boot() {
+    try {
+      const target = document.getElementById('hero-canvas');
+      const stage = target && target.closest('.hero-stage');
+      if (!target || !stage) return;
+      // Respect data-saver and low-memory devices; CSS fallback stays visible.
+      const nav = window.navigator || {};
+      const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+      if ((conn && conn.saveData) || (typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 2)) return;
+      const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+      const fineQuery = window.matchMedia('(pointer: fine)');
+      const reduced = motionQuery.matches;
+      const schedule = window.requestIdleCallback
+        ? (cb) => window.requestIdleCallback(cb, { timeout: 1800 })
+        : (cb) => window.setTimeout(cb, 120);
+      schedule(() => {
+        import('/assets/three.module.min.js?v=0.170.0')
+          .then((THREE) => initScene(THREE, target, stage, motionQuery, fineQuery, motionQuery.matches))
+          .catch(() => {});
+      });
+    } catch (_) {}
+  }
+  function initScene(THREE, target, stage, motionQuery, fineQuery, reducedMotion) {
+    let renderer, rafId = 0, lastTime = 0, elapsed = 0, inView = true, contextLost = false;
+    let onFinePointer = fineQuery.matches && !reducedMotion;
+    try {
+      const hasCanvas = target.tagName === 'CANVAS';
+      renderer = new THREE.WebGLRenderer({
+        canvas: hasCanvas ? target : undefined,
+        antialias: true, alpha: true, powerPreference: 'high-performance'
+      });
+      if (!renderer.getContext() || renderer.getContext().isContextLost()) return;
+      renderer.setClearColor(0x000000, 0);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.15;
+      if (!hasCanvas) {
+        renderer.domElement.setAttribute('aria-hidden', 'true');
+        target.appendChild(renderer.domElement);
+      }
+    } catch (_) { return; }
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.Fog(GRAPHITE, 12, 26);
+    const camera = new THREE.PerspectiveCamera(36, 1.5, 0.1, 60);
+    camera.position.set(5.7, 3.5, 9.0);
+    camera.lookAt(0, 0.05, 0);
+    // Lighting tuned for dark anodized metal and neon accents.
+    scene.add(new THREE.HemisphereLight(0xd8e4ff, GRAPHITE, 1.35));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 2.4);
+    keyLight.position.set(5, 9, 7);
+    const limeGlow = new THREE.PointLight(LIME, 14, 14);
+    limeGlow.position.set(-4.5, 1.8, 4);
+    const violetGlow = new THREE.PointLight(VIOLET, 16, 14);
+    violetGlow.position.set(4.5, -1.2, 3.5);
+    scene.add(keyLight, limeGlow, violetGlow);
+    const tiltGroup = new THREE.Group(), rig = new THREE.Group();
+    tiltGroup.add(rig);
+    scene.add(tiltGroup);
+    rig.rotation.set(0.08, -0.55, 0);
+    const metalMat = new THREE.MeshStandardMaterial({ color: 0x18202E, metalness: 0.72, roughness: 0.32 });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x080b10, metalness: 0.5, roughness: 0.65 });
+    const edgeMat = new THREE.LineBasicMaterial({ color: 0x3b4658, transparent: true, opacity: 0.55 });
+    const limeMat = new THREE.MeshBasicMaterial({ color: LIME });
+    const violetMat = new THREE.MeshBasicMaterial({ color: VIOLET });
+    const bodyGeo = new THREE.BoxGeometry(3.2, 0.54, 2.1);
+    const bodyEdges = new THREE.EdgesGeometry(bodyGeo);
+    const stripGeo = new THREE.BoxGeometry(1.85, 0.026, 0.03);
+    const ledGeo = new THREE.BoxGeometry(0.055, 0.055, 0.03);
+    const ventGeo = new THREE.BoxGeometry(0.028, 0.28, 0.02);
+    // Six stacked server slabs with emissive strips, status LEDs, and vents.
+    for (let i = 0; i < 6; i++) {
+      const slab = new THREE.Group();
+      slab.position.y = (i - 2.5) * 0.7;
+      slab.add(new THREE.Mesh(bodyGeo, metalMat), new THREE.LineSegments(bodyEdges, edgeMat));
+      const strip = new THREE.Mesh(stripGeo, i % 2 === 0 ? limeMat : violetMat);
+      strip.position.set(-0.42, 0.14, 1.06);
+      slab.add(strip);
+      for (let j = 0; j < 4; j++) {
+        const led = new THREE.Mesh(ledGeo, j === 3 ? violetMat : limeMat);
+        led.position.set(0.95 + j * 0.14, 0.14, 1.06);
+        slab.add(led);
+      }
+      for (let v = 0; v < 11; v++) {
+        const vent = new THREE.Mesh(ventGeo, darkMat);
+        vent.position.set(-1.28 + v * 0.1, -0.1, 1.058);
+        slab.add(vent);
+      }
+      rig.add(slab);
+    }
+    // Wireframe rack cage and corner uprights.
+    const cageGeo = new THREE.BoxGeometry(3.72, 4.95, 2.62);
+    rig.add(new THREE.LineSegments(new THREE.EdgesGeometry(cageGeo),
+      new THREE.LineBasicMaterial({ color: VIOLET, transparent: true, opacity: 0.3 })));
+    const postGeo = new THREE.BoxGeometry(0.035, 4.95, 0.035);
+    const postMat = new THREE.MeshBasicMaterial({ color: 0x566275 });
+    for (const x of [-1.86, 1.86]) for (const z of [-1.31, 1.31]) {
+      const post = new THREE.Mesh(postGeo, postMat);
+      post.position.set(x, 0, z);
+      rig.add(post);
+    }
+    // Two thin orbital rings on tilted planes.
+    const ringGroup = new THREE.Group();
+    const ringA = new THREE.Mesh(new THREE.TorusGeometry(3.35, 0.011, 8, 180),
+      new THREE.MeshBasicMaterial({ color: LIME, transparent: true, opacity: 0.72 }));
+    ringA.rotation.set(1.18, 0.25, 0.2);
+    const ringB = new THREE.Mesh(new THREE.TorusGeometry(3.85, 0.011, 8, 200),
+      new THREE.MeshBasicMaterial({ color: VIOLET, transparent: true, opacity: 0.62 }));
+    ringB.rotation.set(0.95, -0.55, -0.35);
+    ringGroup.add(ringA, ringB);
+    tiltGroup.add(ringGroup);
+    // Ambient particle field, reduced on compact screens.
+    const small = Math.min(window.innerWidth || 1200, stage.clientWidth || 1200) < 760;
+    const count = small ? 220 : 560;
+    const pos = new Float32Array(count * 3), col = new Float32Array(count * 3);
+    const cLime = new THREE.Color(LIME), cViolet = new THREE.Color(VIOLET);
+    for (let i = 0; i < count; i++) {
+      const r = 3.4 + Math.random() * 5.5, theta = Math.random() * Math.PI * 2;
+      pos[i * 3] = Math.cos(theta) * r;
+      pos[i * 3 + 1] = (Math.random() - 0.5) * 8.5;
+      pos[i * 3 + 2] = Math.sin(theta) * r - 1.5;
+      const c = i % 3 === 0 ? cLime : cViolet;
+      col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+    }
+    const pGeo = new THREE.BufferGeometry();
+    pGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    pGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    const particles = new THREE.Points(pGeo, new THREE.PointsMaterial({
+      size: 0.045, vertexColors: true, transparent: true, opacity: 0.78, depthWrite: false
+    }));
+    scene.add(particles);
+    const grid = new THREE.GridHelper(24, 48, VIOLET, 0x232c3b);
+    grid.position.y = -2.75;
+    grid.material.transparent = true;
+    grid.material.opacity = 0.26;
+    grid.material.depthWrite = false;
+    scene.add(grid);
+    // Soft vertical scan beam sweeping across the front of the rack.
+    const beamMat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+      uniforms: { uColor: { value: new THREE.Color(LIME) } },
+      vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+      fragmentShader: 'uniform vec3 uColor; varying vec2 vUv; void main(){ float x=1.0-abs(vUv.x*2.0-1.0); float y=smoothstep(0.0,0.18,vUv.y)*smoothstep(1.0,0.82,vUv.y); gl_FragColor=vec4(uColor,pow(x,3.0)*y*0.38); }'
+    });
+    const beam = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 4.6), beamMat);
+    beam.position.set(0, 0, 1.38);
+    rig.add(beam);
+    const sizeToStage = () => {
+      try {
+        const w = Math.max(1, stage.clientWidth || target.clientWidth || 800);
+        const h = Math.max(1, stage.clientHeight || target.clientHeight || 600);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, w < 760 ? 1.5 : 2));
+        renderer.setSize(w, h, false);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+      } catch (_) {}
+    };
+    let curX = 0, curY = 0, tgtX = 0, tgtY = 0;
+    const draw = (t, dt) => {
+      if (!reducedMotion && onFinePointer) {
+        const k = Math.min(1, dt * 4.5);
+        curX += (tgtX - curX) * k; curY += (tgtY - curY) * k;
+        tiltGroup.rotation.set(curY * 0.18, curX * 0.24, 0);
+      }
+      rig.position.y = Math.sin(t * 0.85) * 0.11;
+      rig.rotation.y = -0.55 + Math.sin(t * 0.32) * 0.3;
+      ringGroup.rotation.y = -t * 0.16;
+      ringGroup.rotation.z = Math.sin(t * 0.3) * 0.12;
+      particles.rotation.y = t * 0.025;
+      beam.position.x = Math.sin(t * 0.75) * 1.75;
+      beamMat.uniforms.uColor.value.lerpColors(cLime, cViolet, 0.5 + 0.5 * Math.cos(t * 0.75));
+      renderer.render(scene, camera);
+    };
+    function stopLoop() {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = 0; lastTime = 0;
+    }
+    const syncLoop = () => {
+      try {
+        if (reducedMotion || contextLost || document.hidden || !inView) stopLoop();
+        else if (!rafId) rafId = window.requestAnimationFrame(tick);
+      } catch (_) {}
+    };
+    const tick = (now) => {
+      rafId = 0;
+      try {
+        if (contextLost || document.hidden || !inView) return;
+        const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0.016;
+        lastTime = now; elapsed += dt;
+        draw(elapsed, dt);
+        rafId = window.requestAnimationFrame(tick);
+      } catch (_) { stopLoop(); stage.classList.remove('is-live'); }
+    };
+    sizeToStage();
+    try { draw(0, 0); stage.classList.add('is-live'); } catch (_) { return; }
+    const canvasEl = renderer.domElement;
+    canvasEl.addEventListener('webglcontextlost', (e) => {
+      try {
+        e.preventDefault();
+        contextLost = true; stopLoop();
+        stage.classList.remove('is-live');
+      } catch (_) {}
+    });
+    canvasEl.addEventListener('webglcontextrestored', () => {
+      try {
+        contextLost = false; sizeToStage(); draw(elapsed, 0);
+        stage.classList.add('is-live'); syncLoop();
+      } catch (_) {}
+    });
+    try {
+      new ResizeObserver(() => {
+        sizeToStage();
+        if (reducedMotion) { try { renderer.render(scene, camera); } catch (_) {} }
+      }).observe(stage);
+      if ('IntersectionObserver' in window) {
+        new IntersectionObserver((entries) => {
+          inView = !entries.length || entries[entries.length - 1].isIntersecting;
+          syncLoop();
+        }, { threshold: 0.02 }).observe(stage);
+      }
+      document.addEventListener('visibilitychange', syncLoop);
+      window.addEventListener('pointermove', (e) => {
+        if (!onFinePointer || reducedMotion) return;
+        tgtX = Math.max(-1, Math.min(1, (e.clientX / window.innerWidth - 0.5) * 2));
+        tgtY = Math.max(-1, Math.min(1, (e.clientY / window.innerHeight - 0.5) * 2));
+      }, { passive: true });
+      window.addEventListener('blur', () => { tgtX = tgtY = 0; });
+      if (motionQuery.addEventListener) motionQuery.addEventListener('change', (e) => {
+        reducedMotion = e.matches;
+        if (reducedMotion) { tiltGroup.rotation.set(0, 0, 0); draw(elapsed, 0); }
+        syncLoop();
+      });
+      if (fineQuery.addEventListener) fineQuery.addEventListener('change', (e) => {
+        onFinePointer = e.matches && !reducedMotion;
+        if (!onFinePointer) { tgtX = tgtY = 0; tiltGroup.rotation.set(0, 0, 0); }
+      });
+    } catch (_) {}
+    syncLoop();
+  }
+  try {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+    else boot();
+  } catch (_) {}
+})();
+"##;
 
 const TESTNET_TX: &str = "0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c";
 const TESTNET_RECEIPT_ID: &str = "4e9c929b-e22c-4ac3-b3ea-3721b527d7b4";
@@ -461,7 +716,15 @@ pub(crate) fn landing_page(
     </div>
     <p class="hero-microcopy">No wallet connection on this site. Paid access runs over HTTP <code>402</code> with x402 v2 <code>exact</code>; unpaid calls receive payment requirements only.</p>
   </div>
+  <div class="hero-stage" aria-hidden="true">
+    <div class="hero-canvas" id="hero-canvas"></div>
+    <div class="hero-fallback"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+    <div class="hero-chip hero-chip-a mono">H100 · SXM</div>
+    <div class="hero-chip hero-chip-b mono">every row cited</div>
+    <div class="hero-chip hero-chip-c mono">0.02 USDC / query</div>
+  </div>
 </section>
+<script type="module">{hero_js}</script>
 
 {verdict_body}
 
@@ -529,6 +792,7 @@ pub(crate) fn landing_page(
 {mobile_verdict}
 "##,
         quote_href_esc = esc(&quote_href),
+        hero_js = HERO_JS,
         verdict_body = verdict_body,
         gpu = esc(gpu),
         variant = esc(variant),
@@ -1066,6 +1330,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
         ("GET", "/assets/logo-mark.png", "Free", "image/png", "Embedded nav mark asset with public cache headers."),
         ("GET", "/assets/logo-owner.png", "Free", "image/png", "Embedded full logo asset with public cache headers."),
         ("GET", "/assets/banner.jpg", "Free", "image/jpeg", "Embedded banner image used in the landing card and og:image."),
+        ("GET", "/assets/three.module.min.js", "Free", "text/javascript", "Vendored Three.js 0.170.0 module for the landing hero WebGL rack (lazy-loaded, reduced-motion safe)."),
     ];
     let endpoint_rows: String = endpoints
         .iter()
@@ -1360,7 +1625,7 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .btn-compact { padding: 8px 13px; font-size: .84rem; flex-shrink: 0; }
 .nav-cta { min-height: 42px; padding-block: 7px; }
 
-.hero { padding-top: 18px; }
+.hero { padding-top: 18px; display: grid; grid-template-columns: minmax(0, 1.04fr) minmax(340px, .96fr); gap: clamp(24px, 4vw, 48px); align-items: center; }
 .eyebrow-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 22px; }
 .eyebrow { display: inline-block; font-family: var(--mono); font-size: .72rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; }
 .eyebrow-lime { color: var(--lime); }
@@ -1369,6 +1634,47 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .hero-wedge { font-size: clamp(1.04rem, 1.8vw, 1.24rem); line-height: 1.58; color: #D2D8E2; max-width: 880px; margin-bottom: 28px; }
 .cta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .hero-microcopy { color: var(--muted); font-size: .86rem; margin-top: 18px; max-width: 760px; }
+.hero-copy > * { animation: rise .55s cubic-bezier(.22,.8,.3,1) both; }
+.hero-copy > *:nth-child(2) { animation-delay: .07s; }
+.hero-copy > *:nth-child(3) { animation-delay: .14s; }
+.hero-copy > *:nth-child(4) { animation-delay: .21s; }
+.hero-copy > *:nth-child(5) { animation-delay: .28s; }
+.hero-stage { position: relative; min-height: 440px; border: 1px solid var(--line-strong); border-radius: 20px; overflow: hidden; isolation: isolate;
+  background:
+    radial-gradient(520px 320px at 72% 18%, rgba(131,110,249,.20), transparent 65%),
+    radial-gradient(460px 300px at 18% 88%, rgba(163,230,53,.13), transparent 62%),
+    linear-gradient(160deg, #0D1016 0%, #07090C 58%, #050607 100%);
+  box-shadow: 0 30px 80px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.06);
+  animation: rise .65s cubic-bezier(.22,.8,.3,1) .12s both; }
+.hero-stage::before { content: ""; position: absolute; inset: 0; z-index: 0;
+  background:
+    linear-gradient(rgba(255,255,255,.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.045) 1px, transparent 1px);
+  background-size: 44px 44px;
+  -webkit-mask-image: radial-gradient(75% 75% at 50% 45%, #000 30%, transparent 100%);
+  mask-image: radial-gradient(75% 75% at 50% 45%, #000 30%, transparent 100%); }
+.hero-canvas { position: absolute; inset: 0; z-index: 1; opacity: 0; transition: opacity .9s ease; }
+.hero-canvas canvas { display: block; width: 100%; height: 100%; }
+.hero-stage.is-live .hero-canvas { opacity: 1; }
+.hero-fallback { position: absolute; z-index: 1; left: 50%; top: 50%; width: min(62%, 320px); transform: translate(-50%,-50%) perspective(700px) rotateY(-18deg) rotateX(4deg); display: grid; gap: 9px; transition: opacity .6s ease; }
+.hero-fallback span { height: 34px; border-radius: 7px; border: 1px solid rgba(255,255,255,.13);
+  background: linear-gradient(90deg, rgba(163,230,53,.55) 0 34%, rgba(255,255,255,.05) 34% 100%), linear-gradient(180deg, #171C25, #0B0E13);
+  box-shadow: 0 10px 24px rgba(0,0,0,.45); animation: rack-pulse 2.6s ease-in-out infinite; }
+.hero-fallback span:nth-child(even) { background: linear-gradient(90deg, rgba(131,110,249,.6) 0 34%, rgba(255,255,255,.05) 34% 100%), linear-gradient(180deg, #171C25, #0B0E13); animation-delay: .35s; }
+.hero-fallback span:nth-child(3) { animation-delay: .7s; }
+.hero-stage.is-live .hero-fallback { opacity: 0; }
+@keyframes rack-pulse { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.35); } }
+.hero-chip { position: absolute; z-index: 2; font-size: .72rem; letter-spacing: .04em; color: #DCE4EE;
+  background: rgba(9,11,14,.72); border: 1px solid rgba(255,255,255,.16); border-radius: 999px;
+  padding: 6px 12px; backdrop-filter: blur(8px); box-shadow: 0 10px 26px rgba(0,0,0,.45);
+  animation: chip-float 5.5s ease-in-out infinite; white-space: nowrap; }
+.hero-chip-a { top: 18px; left: 18px; color: var(--lime); border-color: var(--lime-line); }
+.hero-chip-b { top: 18px; right: 18px; animation-delay: 1.2s; }
+.hero-chip-c { bottom: 18px; right: 18px; color: #CFC5FF; border-color: rgba(131,110,249,.45); animation-delay: 2.1s; }
+@keyframes chip-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+.reveal-init { opacity: 0; transform: translateY(16px); }
+.reveal-in { opacity: 1; transform: none; transition: opacity .65s ease, transform .65s cubic-bezier(.22,.8,.3,1); }
+
 
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
 .verdict-card { border-color: var(--lime-line); background: linear-gradient(135deg, rgba(163,230,53,.075), rgba(13,15,18,.96) 48%), var(--panel); animation: rise .45s ease-out both; }
@@ -1590,6 +1896,8 @@ html.js .js-only { display: inline-flex !important; }
 .hero { animation: rise .4s ease-out both; }
 
 @media (max-width: 980px) {
+  .hero { grid-template-columns: minmax(0, 1fr); }
+  .hero-stage { min-height: 340px; }
   .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .steps-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .perk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1656,7 +1964,7 @@ html.js .js-only { display: inline-flex !important; }
   .mobile-verdict-copy small { font-size: .72rem; color: #C8D2DF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
-@media (max-width: 760px) { .landing-page .main-stack { padding-bottom: 118px; } }
+@media (max-width: 760px) { .landing-page .main-stack { padding-bottom: 118px; } .hero-stage { min-height: 282px; border-radius: 16px; } .hero-chip { font-size: .66rem; padding: 5px 10px; } .hero-chip-a { top: 12px; left: 12px; } .hero-chip-b { top: 12px; right: 12px; } .hero-chip-c { bottom: 12px; right: 12px; } }
 @media (max-width: 430px) {
   .btn { padding-inline: 14px; }
   .cta-row .btn { width: 100%; }
@@ -1728,6 +2036,30 @@ document.documentElement.classList.add('js');
       });
     });
   });
+  // Premium scroll reveal: elements start visible without JS; only armed here.
+  try {
+    var reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!reduced && 'IntersectionObserver' in window) {
+      var revealEls = document.querySelectorAll('.verdict-card, .section-block, .proof-strip, .split-feature');
+      var io = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('reveal-in');
+            entry.target.classList.remove('reveal-init');
+            io.unobserve(entry.target);
+          }
+        });
+      }, { threshold: 0.08, rootMargin: '0px 0px -6% 0px' });
+      revealEls.forEach(function (el, i) {
+        var rect = el.getBoundingClientRect();
+        if (rect.top > window.innerHeight * 0.92) {
+          el.style.transitionDelay = ((i % 3) * 60) + 'ms';
+          el.classList.add('reveal-init');
+          io.observe(el);
+        }
+      });
+    }
+  } catch (_) {}
 })();
 "#;
 
@@ -1769,6 +2101,10 @@ mod tests {
         assert!(html.contains("No gateway snapshot rows stored yet"));
         assert!(html.contains("property=\"og:image\""));
         assert!(html.contains("data-label=\"$/h\""));
+        assert!(html.contains("hero-stage"));
+        assert!(html.contains("id=\"hero-canvas\""));
+        assert!(html.contains("/assets/three.module.min.js?v=0.170.0"));
+        assert!(html.contains("prefers-reduced-motion"));
         let verdict_pos = html.find("verdict-card").unwrap();
         let table_pos = html.find("id=\"compare-title\"").unwrap();
         assert!(verdict_pos < table_pos);
