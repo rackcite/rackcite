@@ -571,6 +571,42 @@ fn layout_with_viewer(
     )
 }
 
+/// Render per-provider freshness derived at request time (never hardcoded).
+fn provider_freshness_table(freshness: &Value) -> String {
+    let rows: String = freshness
+        .get("providers")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|p| {
+                    let live_fetch = p.get("liveFetch").and_then(Value::as_bool).unwrap_or(false);
+                    let source = if live_fetch {
+                        "live-api + curated fallback"
+                    } else {
+                        str_at(p, "sourceType")
+                    };
+                    format!(
+                        "<tr><td data-label=\"Provider\"><strong>{provider}</strong></td><td data-label=\"Source type\" class=\"mono\">{source}</td><td data-label=\"Rows\" class=\"mono\">{rows}</td><td data-label=\"Variants\" class=\"mono\">{variants}</td><td data-label=\"Newest checkedAt\" class=\"mono small-mono\">{newest}</td><td data-label=\"Oldest checkedAt\" class=\"mono small-mono\">{oldest}</td><td data-label=\"Labelled (&gt;7d)\" class=\"mono\">{labelled}</td><td data-label=\"Excluded (&gt;30d / stale)\" class=\"mono\">{excluded}</td><td data-label=\"State\" class=\"mono\">{state}</td></tr>",
+                        provider = esc(str_at(p, "provider")),
+                        source = esc(source),
+                        rows = p.get("rowCount").and_then(Value::as_u64).unwrap_or(0),
+                        variants = p.get("variantCount").and_then(Value::as_u64).unwrap_or(0),
+                        newest = esc(p.get("newestCheckedAt").and_then(Value::as_str).unwrap_or("—")),
+                        oldest = esc(p.get("oldestCheckedAt").and_then(Value::as_str).unwrap_or("—")),
+                        labelled = p.get("labelledCuratedCount").and_then(Value::as_u64).unwrap_or(0),
+                        excluded = p.get("excludedCount").and_then(Value::as_u64).unwrap_or(0),
+                        state = esc(p.get("freshnessState").and_then(Value::as_str).unwrap_or("—")),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Provider</th><th>Source type</th><th>Rows</th><th>Variants</th><th>Newest checkedAt</th><th>Oldest checkedAt</th><th>Labelled (&gt;7d)</th><th>Excluded (&gt;30d / stale)</th><th>State</th></tr></thead><tbody>{rows}</tbody></table></div>"
+    )
+}
+
 pub(crate) fn landing_page(
     replay: &Value,
     snapshot_rows: &[QuoteRow],
@@ -789,6 +825,8 @@ pub(crate) fn landing_page(
     };
 
     let (gpu_count, variant_count) = catalog::catalog_count();
+    let provider_freshness = crate::compare::provider_freshness_json(crate::accounts::now_unix());
+    let provider_freshness_rows = provider_freshness_table(&provider_freshness);
     let catalog_chips: String = catalog::gpu_list()
         .into_iter()
         .map(|g| {
@@ -878,10 +916,16 @@ pub(crate) fn landing_page(
 
 <section class="section-block" aria-labelledby="catalog-title">
   <div class="section-heading"><div><span class="eyebrow">GPU catalog</span><h2 id="catalog-title">{gpu_count} GPU models · {variant_count} variants</h2></div><a class="text-link mono" href="/api/catalog">/api/catalog</a></div>
-  <p class="muted">Live RunPod and Vast.ai pricing where mapped, plus curated Lambda 1x GPU snapshots. Every comparison stays comparable-only: exact variant and billing match, sourced and timestamped. Pick a model to open it in the console.</p>
+  <p class="muted">Live RunPod and Vast.ai pricing where mapped, plus curated Lambda, Hyperstack and Shadeform 1x GPU snapshots. Every comparison stays comparable-only: exact variant and billing match, sourced and timestamped. Pick a model to open it in the console.</p>
   <div class="panel">
     <div class="chip-grid">{catalog_chips}</div>
   </div>
+</section>
+
+<section class="section-block" aria-labelledby="providers-title">
+  <div class="section-heading"><div><span class="eyebrow">Sources &amp; freshness</span><h2 id="providers-title">Provider freshness</h2></div><a class="text-link mono" href="/status">/status · providers</a></div>
+  <p class="muted">Per-provider row counts, source type, newest/oldest <code>checkedAt</code> and stale/excluded counts derived at request time from <code>data/quotes.json</code> and catalog live mappings — never hardcoded. Curated rows older than 7 days stay included but labelled; older than 30 days they are excluded. <a class="text-link" href="/docs#freshness">Freshness SLA</a> · <a class="text-link" href="/accuracy">per-provider accuracy</a>.</p>
+  {provider_freshness_rows}
 </section>
 
 <section class="section-block muted-section" aria-labelledby="rejected-title">
@@ -951,6 +995,7 @@ pub(crate) fn landing_page(
         evidence_strip = evidence_strip,
         gpu_count = gpu_count,
         variant_count = variant_count,
+        provider_freshness_rows = provider_freshness_rows,
         catalog_chips = catalog_chips,
         curl_replay = code_block(
             "Free deterministic replay",
@@ -1677,6 +1722,8 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
         .get("historyBeginsAt")
         .and_then(Value::as_str)
         .unwrap_or("—");
+    let provider_freshness_rows =
+        provider_freshness_table(&crate::compare::provider_freshness_json(crate::accounts::now_unix()));
 
     let variant_rows: String = summary
         .get("byVariant")
@@ -1847,6 +1894,12 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
   <p class="muted small-note">Per-provider accuracy counts only logged snapshot/recheck pairs where that provider was the quoted cheapest; it is not inferred from fixing data. Zero resolved pairs show "not enough resolved snapshots yet (n=0)".</p>
 </section>
 
+<section class="section-block" aria-labelledby="va-freshness-title">
+  <div class="section-heading"><div><span class="eyebrow">Provider freshness</span><h2 id="va-freshness-title">Sources &amp; freshness per provider</h2></div><span class="badge mono">derived at request time</span></div>
+  {provider_freshness_rows}
+  <p class="muted small-note">Derived from <code>data/quotes.json</code> row metadata and catalog live mappings at request time (also in <code>/status</code> under <code>providers</code>). This is row freshness, separate from the verdict-accuracy table above; per-provider accuracy is never inferred from fixing or freshness data.</p>
+</section>
+
 <section class="section-block" aria-labelledby="va-log-title">
   <div class="section-heading"><div><span class="eyebrow">Hash-chained log</span><h2 id="va-log-title">Records</h2></div><a class="text-link mono" href="/api/verdict-accuracy">/api/verdict-accuracy</a></div>
   {table_html}
@@ -1869,6 +1922,7 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
         scope_variants = scope_variants,
         variant_rows = variant_rows,
         provider_rows = provider_rows,
+        provider_freshness_rows = provider_freshness_rows,
         table_html = table_html,
     );
     layout_with_viewer(
@@ -1965,6 +2019,8 @@ pub(crate) fn pricing_page(viewer: Option<&PageViewer>) -> String {
 }
 
 pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&PageViewer>) -> String {
+    let provider_freshness_rows =
+        provider_freshness_table(&crate::compare::provider_freshness_json(crate::accounts::now_unix()));
     let endpoints = [
         ("GET", "/", "Free", "text/html", "Landing page with replay verdict, live market board ticker/activity, comparable/rejected tables, gateway evidence, and 402 explainer."),
         ("GET", "/console", "Free · no login needed", "text/html", "Public limited preview console (fixed on-demand billing, inline hours validation, GPU change preserving hours, live board) rendering the real cheapest verdict with locked ranking/sources and paid panel (HTTP 400 with rendered error panel on invalid parameters)."),
@@ -1985,11 +2041,11 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
         ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),        ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
         ("GET", "/openapi.json", "Free", "application/json", "OpenAPI 3.1 machine-readable specification."),
         ("GET", "/api/preview", "Free", "application/json", "Free limited preview JSON (limited: true): real cheapest comparable verdict and cheapest row only (provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable, freshness); full ranking, other provider prices, and source details locked. Freshness SLA: live-api rows older than 60 minutes are stale and excluded; curated rows are labelled curated with checkedDate and excluded after 30 days."),
-        ("GET", "/api/catalog", "Free", "application/json", "GPU and variant catalog ({gpus:[{gpu,variants:[{variant,memoryGb,liveProviders,curatedProviders}]}],count,variantCount,notes}); liveProviders lists live RunPod/Vast.ai mappings, curatedProviders lists sourced snapshot providers per gpu+variant, Lambda is curated-snapshot only where listed."),
+        ("GET", "/api/catalog", "Free", "application/json", "GPU and variant catalog ({gpus:[{gpu,variants:[{variant,memoryGb,liveProviders,curatedProviders}]}],count,variantCount,notes}); liveProviders lists live RunPod/Vast.ai mappings, curatedProviders lists sourced snapshot providers per gpu+variant (Lambda, Hyperstack, Shadeform where listed)."),
         ("GET", "/api/replay", "Free", "application/json", "Deterministic 168h H100 SXM on-demand example snapshot checked 2026-12-24 with exact passages, hashes, rejectedQuotes, and proof links."),
         ("GET", "/.well-known/402index-verify.txt", "Free", "text/plain", "402 Index domain-claim verification file: returns the public verification hash as the entire body (env override 402INDEX_VERIFY_HASH)."),
         ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED with two accepts entries (Monad eip155:143 first, Base eip155:8453 second, same payTo). Per-network facilitator routing; fail-closed on mismatch/unsupported network/facilitator error; network-scoped replay key (409 payment_replay_detected). Settled responses include receipt with network + txHash, freshness on verdict/rows, and PAYMENT-RESPONSE (network fallback). Atomic replay reservation: settled/in-flight duplicate 409; clean settle failure releases payload; settlement_pending/timeout/5xx allows identical-body reconcile retry that re-submits /settle directly without a second /verify; X-PAYMENT fallback accepted; 402 has Cache-Control no-store. Refuses with HTTP 503 no_fresh_live_rows before settlement when no fresh live-api row exists (not charged)."),
-        ("GET", "/status", "Free", "application/json", "combined_status_json(): perk keys plus inference, analytics, and researchGateway (env presence only)."),
+        ("GET", "/status", "Free", "application/json", "combined_status_json(): perk keys plus inference, analytics, researchGateway (env presence only), and additive providers freshness (per-provider sourceType, row counts, newest/oldest checkedAt, labelled/excluded counts derived at request time from data/quotes.json)."),
         ("GET", "/api/accuracy", "Free", "application/json", "Inference accuracy_report(): deterministic baseline metrics and model status with modelAccuracy null until measured. Distinct from /api/verdict-accuracy."),
         ("GET", "/accuracy", "Free", "text/html", "Verdict-accuracy log page: periodic snapshot and later recheck of the quoted cheapest verdict for all 50 catalog variants at 168h on-demand (legacy H100-only history retained), per-variant and per-provider breakdowns with n, small-sample labels, hash-chained from zero with honest empty state."),
         ("GET", "/api/verdict-accuracy", "Free", "application/json", "Verdict-accuracy log JSON: chainValid, snapshotCount, recheckCount, holdsCount, accuracy (null until first recheck), pendingSnapshotCount, resolvedSnapshotCount, scope, byVariant[], byProvider[], historyBeginsAt, intervalSecs, records[]."),
@@ -2200,9 +2256,13 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
     <ul>
       <li><strong>RunPod live GraphQL</strong> (<code>https://api.runpod.io/graphql</code>, 5s timeout) runs for every catalog variant with a <code>runpod_id</code> mapping. It emits <code>RunPod Secure</code> only when <code>secureCloud == true &amp;&amp; securePrice &gt; 0</code> and <code>RunPod Community</code> only when <code>communityCloud == true &amp;&amp; communityPrice &gt; 0</code> — placeholder prices on disabled cloud tiers are never emitted. Passages cite <code>gpuTypes[id="..."]</code> fields with <code>sourceType: live-api</code>, <code>sourcePassageKind: live-api-field</code>. On failure it fails soft to gateway-refreshed or curated RunPod rows.</li>
       <li><strong>Vast.ai live bundles API</strong> (<code>https://console.vast.ai/api/v0/bundles/?q=...</code>, no API key, 5s timeout) runs for every catalog variant with a <code>vast_name</code> mapping. The query asks for <code>verified=true</code>, <code>rentable=true</code>, <code>num_gpus=1</code>, the exact <code>gpu_name</code>, ordered by <code>dph_total</code> ascending. RackCite then keeps only offers whose <code>gpu_ram</code> (MB) is within <strong>92%..108%</strong> of <code>memory_gb * 1024</code> — rejecting modded 48GB RTX 4090s and wrong-memory A100 SXM4 listings — and picks the cheapest passing offer at its exact <code>dph_total</code>. The passage is <code>offers[id=...].dph_total = ...</code>. This is the cheapest verified 1x GPU marketplace listing at check time (marketplace host varies), <strong>not a typical rate</strong>.</li>
+      <li><strong>Hyperstack curated snapshots</strong> come from direct provider pages (<code>https://www.hyperstack.cloud/gpu-pricing</code> and per-GPU pages; <code>sourceType: curated</code>, <code>sourcePassageKind: provider-page</code>): 1x on-demand per-GPU USD/hour rows for H100 SXM, H100 PCIe, H200 SXM, A100 SXM-80GB, A100 PCIe-80GB, L40, RTXA4000, RTXA6000, and RTXPRO6000 Server-96GB, each with a verbatim provider-page passage and its own <code>sourceUrl</code>. Hyperstack has no live API fetch here.</li>
+      <li><strong>Shadeform curated snapshots</strong> come from the public marketplace API <code>https://api.shadeform.ai/v1/instances/types</code> (<code>sourceType: curated</code>, <code>sourcePassageKind: live-api-field</code>): the cheapest available <code>on_demand</code> 1x GPU instance type per exact catalog variant (<code>hourly_price</code> in cents/hr; passage records cloud, instance type, <code>configuration.num_gpus = 1</code>, GPU type, VRAM, interconnect, and availability). Shadeform is a marketplace, so its price reflects the underlying cloud's price; rows are comparable-only exact variant mappings and never divide multi-GPU node prices. Shadeform has no request-time live fetch here — these are point-in-time curated snapshots.</li>
       <li><strong>Lambda curated snapshots</strong> come from <code>https://lambda.com/pricing</code> (<code>sourceType: curated</code>, <code>sourcePassageKind: provider-page</code>): existing H100 SXM $4.89 / PCIe $3.79 rows, plus 1x GPU rows checked 2026-12-24T13:50:00Z for B200 SXM ($7.99), GH200 standard ($2.59), A100 SXM-40GB ($1.99), A100 PCIe-40GB ($1.99), A10 standard ($1.29), RTXA6000 standard ($1.09), and QuadroRTX6000 standard ($0.69). Lambda has no live API fetch here — these are point-in-time curated snapshots (and gateway-refreshed H100 SXM evidence when configured). Research-gateway refreshed rows overlay on <code>provider + gpu + variant + billing</code>; live RunPod and live Vast.ai rows also replace only matching <code>provider + gpu + variant + billing</code> rows. Their <code>checkedAt</code> and the gateway fields in <code>/status</code> (<code>refreshIntervalSecs</code>, <code>lastUpdatedAt</code>, <code>attempts</code>) report when content was pulled. Failed fetches are fail-soft and keep previous/curated rows. Totals cover GPU time only and exclude storage, egress, and taxes.</li>
-      <li><strong>Curated-only models / variants:</strong> variants with neither <code>runpod_id</code> nor <code>vast_name</code> (<code>GH200 standard</code>, <code>A10 standard</code>, <code>A100 PCIe-40GB</code>) are curated-only (Lambda snapshot rows above). Variants with no matching live or sourced curated row return an empty ranked <code>quotes</code> array (<code>cheapestProvider: null</code>) rather than an invented price. Prices are never fabricated from catalog memory or GPU names.</li>
+      <li><strong>Curated-only models / variants:</strong> variants with neither <code>runpod_id</code> nor <code>vast_name</code> (<code>GH200 standard</code>, <code>A10 standard</code>, <code>A100 PCIe-40GB</code>) are curated-only (Lambda, plus Shadeform for GH200 standard and A10 standard). Variants with no matching live or sourced curated row return an empty ranked <code>quotes</code> array (<code>cheapestProvider: null</code>) rather than an invented price. Prices are never fabricated from catalog memory or GPU names.</li>
     </ul>
+    <p><strong>Per-provider freshness:</strong> <code>/status</code> includes an additive <code>providers</code> object (also rendered on <a class="text-link" href="/">/</a>, <a class="text-link" href="/accuracy">/accuracy</a>, and below) with <code>sourceType</code> (<code>live-api</code> when a request-time live fetch exists, else <code>curated</code>), <code>liveFetch</code>, <code>rowCount</code>, <code>curatedRowCount</code>, <code>variantCount</code>, <code>newestCheckedAt</code>, <code>oldestCheckedAt</code>, <code>labelledCuratedCount</code> (curated rows older than 7 days still included and labelled), <code>excludedCount</code> (rows excluded by the freshness SLA), and <code>freshnessState</code>, derived at request time from <code>data/quotes.json</code> metadata and catalog live mappings — never hardcoded counts or dates. Per-provider verdict accuracy lives in <code>/api/verdict-accuracy</code> <code>byProvider</code> and is shown with n on <a class="text-link" href="/accuracy">/accuracy</a>.</p>
+    {provider_freshness_rows}
     <p><strong>Freshness SLA and <code>freshness</code> field semantics:</strong> every preview verdict/row and paid quote row carries <code>freshness: {{"status", "ageSeconds", "thresholdSeconds", "sourceType", "checkedAt", "checkedDate"}}</code> (curated rows also carry <code>maxAgeSeconds</code>). <code>sourceType</code> is <code>live-api</code> for stored <code>live-api</code>/<code>gateway-evidence</code> rows and <code>curated</code> otherwise. Live-api rows with <code>ageSeconds &lt;= 3600</code> are <code>fresh</code>; older live-api rows are <code>stale</code> and excluded from ranking and verdict (they appear only in <code>rejectedQuotes</code> with the stale reason). Curated rows have <code>status: "curated"</code> and <code>thresholdSeconds: 604800</code> (7 days): rows older than 7 days stay included but are labelled curated with their <code>checkedDate</code> shown in the preview badge; curated rows older than 30 days (<code>maxAgeSeconds: 2592000</code>) are excluded entirely. If a paid <code>/api/quote</code> request has no fresh live-api row, RackCite explicitly refuses with HTTP 503 <code>no_fresh_live_rows</code> (<code>charged:false</code>, <code>settlementAttempted:false</code>). The facilitator signature verify step runs before the refusal, but settlement is never called, so no payment is charged. The free preview still returns labelled curated data when available.</p>
     <p>Live links: replay <a class="text-link" href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, unpaid mainnet quote challenge <a class="text-link mono wrap-anywhere" href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a> (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143 primary or Base mainnet eip155:8453 second rail for 0.02 USDC; no mainnet payment claimed), receipts <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>.</p>
   </div>
@@ -2252,7 +2312,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
 <section class="section-block" id="configuration-status" aria-labelledby="configuration-doc-title">
   <div class="section-heading"><div><span class="eyebrow">Configuration status</span><h2 id="configuration-doc-title">Configuration status honesty</h2></div></div>
   <div class="prose-panel panel">
-    <p><code>/status</code> reports environment variable presence only. Status labels: <code>configured</code> (variable present), <code>public-fallback</code> (QuickNode/Alchemy unset; public RPC used), <code>pending-approval</code> (Chainstack/Fortytwo/Z.ai key or URL unset), and <code>pending-key</code> (PostHog or unconfigured research gateway key missing). Status endpoints never return env values, API keys, or admin tokens. They do not probe live endpoints and do not prove third-party approval, credits, balances, or active integrations.</p>
+    <p><code>/status</code> reports environment variable presence (plus the additive <code>providers</code> freshness object derived at request time from <code>data/quotes.json</code>). Status labels: <code>configured</code> (variable present), <code>public-fallback</code> (QuickNode/Alchemy unset; public RPC used), <code>pending-approval</code> (Chainstack/Fortytwo/Z.ai key or URL unset), and <code>pending-key</code> (PostHog or unconfigured research gateway key missing). Status endpoints never return env values, API keys, or admin tokens. They do not probe live endpoints and do not prove third-party approval, credits, balances, or active integrations.</p>
   </div>
 </section>
 
@@ -2288,6 +2348,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
         contact_email = crate::CONTACT_EMAIL,
         contact_url = crate::CONTACT_URL,
         explorer = TESTNET_EXPLORER_URL,
+        provider_freshness_rows = provider_freshness_rows,
     );
 
     layout_with_viewer(
@@ -4454,6 +4515,10 @@ mod tests {
         assert!(html.contains("<div class=\"hero-chip hero-chip-a mono\">H100 · SXM</div>"));
         assert!(html.contains("Example snapshot · checked 2026-12-24 · not a live quote"));
         assert!(html.contains("Hyperstack"));
+        assert!(html.contains("Provider freshness"));
+        assert!(html.contains("Shadeform"));
+        assert!(html.contains("live-api + curated fallback"));
+        assert!(html.contains("data-label=\"Labelled (&gt;7d)\""));
         assert!(html.contains("$3.84"));
         assert!(html.contains("$645.12"));
         assert!(html.contains("$92.40"));
@@ -4862,6 +4927,11 @@ mod tests {
             "communityCloud",
             "92%..108%",
             "Lambda curated snapshots",
+            "Hyperstack curated snapshots",
+            "Shadeform curated snapshots",
+            "Per-provider freshness",
+            "freshnessState",
+            "data-label=\"Excluded (&gt;30d / stale)\"",
             "HTTP 401 <code>invalid_api_key</code>",
             "<td data-label=\"Error code\"><code>invalid_api_key</code></td>",
             "fixingAvailable",
@@ -4891,5 +4961,49 @@ mod tests {
         assert!(JS.contains("visibleBoards"));
         assert!(JS.contains("fixingAvailable === false"));
         assert!(JS.contains("No comparable quotes right now"));
+    }
+
+    #[test]
+    fn accuracy_page_shows_scope_provider_breakdown_and_provider_freshness() {
+        let summary = json!({
+            "snapshotCount": 3,
+            "recheckCount": 1,
+            "holdsCount": 1,
+            "pendingSnapshotCount": 2,
+            "resolvedSnapshotCount": 1,
+            "intervalSecs": 3600,
+            "chainValid": true,
+            "accuracy": 1.0,
+            "accuracyPct": 100.0,
+            "smallSample": true,
+            "historyBeginsAt": "2026-12-24T18:38:19Z",
+            "scope": {
+                "catalogVariantCount": 50,
+                "scopeVariantCount": 50,
+                "variantsWithSnapshots": 2,
+                "variantsWithRechecks": 1,
+                "firstFullScopeAt": "2026-12-24T21:00:00Z",
+                "billing": "on-demand",
+                "hours": 168
+            },
+            "byVariant": [
+                {"gpu": "H100", "variant": "SXM", "snapshotCount": 2, "recheckCount": 1, "holdsCount": 1, "pendingCount": 1, "accuracy": 1.0, "accuracyPct": 100.0, "smallSample": true},
+                {"gpu": "L40", "variant": "standard", "snapshotCount": 1, "recheckCount": 0, "holdsCount": 0, "pendingCount": 1, "accuracy": null, "accuracyPct": null, "smallSample": false}
+            ],
+            "byProvider": [
+                {"provider": "Vast.ai", "quotedSnapshotCount": 2, "resolvedCount": 1, "holdsCount": 1, "recheckCheapestCount": 1, "accuracy": 1.0, "accuracyPct": 100.0, "smallSample": true, "insufficientSample": false},
+                {"provider": "Shadeform", "quotedSnapshotCount": 1, "resolvedCount": 0, "holdsCount": 0, "recheckCheapestCount": 0, "accuracy": null, "accuracyPct": null, "smallSample": true, "insufficientSample": true}
+            ],
+            "records": []
+        });
+        let html = accuracy_page(&summary, None);
+        assert!(html.contains("100.00% (n=1, small sample)"));
+        assert!(html.contains("not enough resolved snapshots yet (n=0)"));
+        assert!(html.contains("Per-provider accuracy"));
+        assert!(html.contains("Provider freshness"));
+        assert!(html.contains("Shadeform"));
+        assert!(html.contains("Hyperstack"));
+        assert!(html.contains("Full-catalog verdict accuracy covers all 50 catalog variants"));
+        assert!(html.contains("Pending / resolved snapshots"));
     }
 }

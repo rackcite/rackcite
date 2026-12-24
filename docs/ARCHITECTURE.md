@@ -101,18 +101,27 @@ identity, memory, and provider mapping IDs.
   the cheapest passing offer with full `f64` `dph_total` and exact 4dp passage
   (`offers[id=...].dph_total = ...`, `sourceType: live-api`). This is a specific
   cheapest verified marketplace listing (host varies), not a typical rate.
-- **Lambda / Vast.ai curated & gateway:** `data/quotes.json` (embedded via
-  `include_str!` with working-directory override for local editing) holds the
-  H100 RunPod/Vast.ai/Lambda snapshots plus Lambda `lambda.com/pricing` 1x GPU
-  curated rows (B200 SXM $7.99, GH200 standard $2.59, A100 SXM-40GB $1.99,
-  A100 PCIe-40GB $1.99, A10 standard $1.29, RTXA6000 standard $1.09,
-  QuadroRTX6000 standard $0.69, checked `2026-12-24T13:50:00Z`,
-  `sourcePassageKind: provider-page`). Gateway-refreshed Lambda H100 SXM and
-  Vast.ai typical rows overlay on `provider + gpu + variant + billing`.
-  Live RunPod and live Vast.ai rows use the same `overlay_rows` key so only
-  matching `provider + gpu + variant + billing` rows are replaced; other tiers
-  or variants are left untouched. Entries without `runpod_id` and `vast_name`
-  (`GH200 standard`, `A10 standard`, `A100 PCIe-40GB`) are curated-only.
+- **Lambda / Hyperstack / Shadeform curated & gateway:** `data/quotes.json`
+  (embedded via `include_str!` with working-directory override for local
+  editing) holds the H100 RunPod/Vast.ai/Lambda snapshots plus Lambda
+  `lambda.com/pricing` 1x GPU curated rows (B200 SXM $7.99, GH200 standard
+  $2.59, A100 SXM-40GB $1.99, A100 PCIe-40GB $1.99, A10 standard $1.29,
+  RTXA6000 standard $1.09, QuadroRTX6000 standard $0.69, checked
+  `2026-12-24T13:50:00Z`, `sourcePassageKind: provider-page`), Hyperstack
+  direct-provider 1x on-demand per-GPU rows (9 variants, checked
+  `2026-12-24T20:06:59Z`, `provider-page`), and Shadeform marketplace 1x
+  on-demand instance-type rows (15 variants from
+  `https://api.shadeform.ai/v1/instances/types`, `hourly_price` cents/hr,
+  checked `2026-12-24T20:07:07Z`, `live-api-field`). Gateway-refreshed Lambda
+  H100 SXM and Vast.ai typical rows overlay on `provider + gpu + variant +
+  billing`. Live RunPod and live Vast.ai rows use the same `overlay_rows` key so
+  only matching `provider + gpu + variant + billing` rows are replaced; other
+  tiers or variants are left untouched. Entries without `runpod_id` and
+  `vast_name` (`GH200 standard`, `A10 standard`, `A100 PCIe-40GB`) are
+  curated-only (Lambda, plus Shadeform where listed). Per-provider freshness is
+  derived at request time from `data/quotes.json` metadata and catalog live
+  mappings (`compare::provider_freshness_json`), exposed in `/status` under
+  `providers` and rendered on `/`, `/docs`, and `/accuracy`.
   Missing prices are never invented; an unsourced variant yields an empty
   ranked set (`cheapestProvider: null`).
 - **Replay:** fixed H100 SXM example rows in code, checked 2026-12-24, used by

@@ -384,7 +384,7 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
 
         if entry.runpod_id.is_none() && entry.vast_name.is_none() {
             notes.push(format!(
-                "Curated-only for {gpu} {variant}: no live RunPod or Vast.ai mapping exists for this variant; quotes come from curated Lambda snapshots (checked 2026-12-24T13:50:00Z) or other sourced rows above, never invented prices."
+                "Curated-only for {gpu} {variant}: no live RunPod or Vast.ai mapping exists for this variant; quotes come from curated Lambda/Hyperstack/Shadeform snapshots (or other sourced rows above), never invented prices."
             ));
         }
     } else {
@@ -394,7 +394,7 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
     }
 
     notes.push(format!(
-        "Curated rows are point-in-time snapshots checked {CURATED_CHECKED_DATE} (Lambda 1x GPU rows checked 2026-12-24T13:50:00Z), not live quotes; confirm current rates and availability on each sourceUrl before renting."
+        "Curated rows are point-in-time snapshots checked {CURATED_CHECKED_DATE} (Lambda 1x GPU rows checked 2026-12-24T13:50:00Z; Hyperstack 1x on-demand per-GPU rows checked 2026-12-24T20:06:59Z; Shadeform marketplace 1x on-demand rows checked 2026-12-24T20:07:07Z), not live quotes; confirm current rates and availability on each sourceUrl before renting."
     ));
     notes.push(format!(
         "Freshness SLA: live-api rows older than {} minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with their checked date and excluded entirely after {} days.",
@@ -402,7 +402,7 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
         CURATED_MAX_AGE_SECS / 86_400
     ));
     notes.push(
-        "Marketplace pricing (RunPod Community, Vast.ai) varies by host, location, uptime/reliability and supply. Live Vast.ai rows are the cheapest verified 1x GPU listing matching the RAM filter at check time; gateway-refreshed Vast.ai rows are Aliteq typical rates; curated Vast.ai rows are point-in-time snapshots. Lambda rows are curated snapshots (or gateway H100 evidence). Totals cover GPU time only and exclude storage, network egress and taxes."
+        "Marketplace pricing (RunPod Community, Vast.ai, Shadeform) varies by host/cloud, location, uptime/reliability and supply. Live Vast.ai rows are the cheapest verified 1x GPU listing matching the RAM filter at check time; gateway-refreshed Vast.ai rows are Aliteq typical rates; curated Vast.ai rows are point-in-time snapshots. Lambda rows are curated snapshots (or gateway H100 evidence). Hyperstack rows are curated direct-provider 1x on-demand per-GPU prices from provider pages. Shadeform rows are curated marketplace 1x on-demand instance-type prices (hourly_price in cents/hr from the public API, reflecting the underlying cloud's price); they are comparable-only exact variant mappings and never divide multi-GPU node prices. Totals cover GPU time only and exclude storage, network egress and taxes."
             .to_string(),
     );
 
@@ -749,6 +749,19 @@ pub fn replay_example() -> Value {
     out
 }
 
+/// Providers that have a request-time live API fetch, derived from catalog mappings.
+pub fn live_provider_names() -> Vec<String> {
+    let mut out = Vec::new();
+    if catalog::CATALOG.iter().any(|v| v.runpod_id.is_some()) {
+        out.push("RunPod Secure".to_string());
+        out.push("RunPod Community".to_string());
+    }
+    if catalog::CATALOG.iter().any(|v| v.vast_name.is_some()) {
+        out.push("Vast.ai".to_string());
+    }
+    out
+}
+
 /// Distinct provider names present in the curated snapshot (plus live providers
 /// for completeness), in first-seen order. Derived at request time from
 /// data/quotes.json — never hardcoded counts.
@@ -759,12 +772,111 @@ pub fn provider_names() -> Vec<String> {
             out.push(row.provider);
         }
     }
-    for live in ["RunPod Secure", "RunPod Community", "Vast.ai"] {
-        if !out.iter().any(|p| p.eq_ignore_ascii_case(live)) {
-            out.push(live.to_string());
+    for live in live_provider_names() {
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(&live)) {
+            out.push(live);
         }
     }
     out
+}
+
+/// Per-provider freshness summary derived at request time from data/quotes.json
+/// metadata and catalog live mappings. Counts and dates are never hardcoded.
+pub fn provider_freshness_json(now_unix: i64) -> Value {
+    let rows = load_curated_rows().unwrap_or_default();
+    let live = live_provider_names();
+    let mut order: Vec<String> = Vec::new();
+    for row in &rows {
+        if !order.iter().any(|p| p.eq_ignore_ascii_case(&row.provider)) {
+            order.push(row.provider.clone());
+        }
+    }
+    for l in &live {
+        if !order.iter().any(|p| p.eq_ignore_ascii_case(l)) {
+            order.push(l.clone());
+        }
+    }
+    let entries: Vec<Value> = order
+        .iter()
+        .map(|provider| {
+            let p_rows: Vec<&QuoteRow> = rows
+                .iter()
+                .filter(|r| r.provider.eq_ignore_ascii_case(provider))
+                .collect();
+            let has_live = live.iter().any(|l| l.eq_ignore_ascii_case(provider));
+            let mut variants: Vec<String> = Vec::new();
+            let mut newest: Option<&str> = None;
+            let mut oldest: Option<&str> = None;
+            let mut labelled = 0usize;
+            let mut excluded = 0usize;
+            let mut stale_live = 0usize;
+            let mut fresh_live = 0usize;
+            for r in &p_rows {
+                let key = format!("{}|{}", r.gpu, r.variant);
+                if !variants.iter().any(|v| v == &key) {
+                    variants.push(key);
+                }
+                newest = Some(match newest {
+                    Some(prev) if prev >= r.checked_at.as_str() => prev,
+                    _ => r.checked_at.as_str(),
+                });
+                oldest = Some(match oldest {
+                    Some(prev) if prev <= r.checked_at.as_str() => prev,
+                    _ => r.checked_at.as_str(),
+                });
+                let is_live_row = is_live_source_type(&r.source_type);
+                let age = checked_age_seconds(&r.checked_at, now_unix);
+                if freshness_exclusion_reason(r, now_unix).is_some() {
+                    excluded += 1;
+                } else if is_live_row {
+                    fresh_live += 1;
+                } else if age > CURATED_LABEL_THRESHOLD_SECS {
+                    labelled += 1;
+                }
+                if is_live_row && age > LIVE_ROW_MAX_AGE_SECS {
+                    stale_live += 1;
+                }
+            }
+            let row_count = p_rows.len();
+            let state = if row_count == 0 {
+                "no-rows"
+            } else if excluded == row_count {
+                "all-excluded"
+            } else if excluded > 0 {
+                "some-excluded"
+            } else if labelled > 0 {
+                "some-labelled"
+            } else {
+                "fresh"
+            };
+            json!({
+                "provider": provider,
+                "sourceType": if has_live { "live-api" } else { "curated" },
+                "liveFetch": has_live,
+                "rowCount": row_count,
+                "curatedRowCount": p_rows.iter().filter(|r| !is_live_source_type(&r.source_type)).count(),
+                "variantCount": variants.len(),
+                "newestCheckedAt": newest,
+                "oldestCheckedAt": oldest,
+                "labelledCuratedCount": labelled,
+                "excludedCount": excluded,
+                "staleLiveRowCount": stale_live,
+                "freshLiveRowCount": fresh_live,
+                "freshnessState": state,
+            })
+        })
+        .collect();
+    json!({
+        "generatedAt": rfc3339_from_unix(now_unix.max(0) as u64),
+        "providerCount": entries.len(),
+        "providers": entries,
+        "freshnessSla": {
+            "liveApiMaxAgeSeconds": LIVE_ROW_MAX_AGE_SECS,
+            "curatedLabelAfterSeconds": CURATED_LABEL_THRESHOLD_SECS,
+            "curatedExcludeAfterSeconds": CURATED_MAX_AGE_SECS,
+        },
+        "notes": "Derived at request time from data/quotes.json row metadata and catalog live mappings; never hardcoded counts or dates. sourceType live-api means a request-time live API fetch exists for that provider (curated rows are fallback snapshots); curated means curated snapshots only. labelledCuratedCount = curated rows older than 7 days still included and labelled with checkedDate; excludedCount = rows excluded by the freshness SLA (curated older than 30 days or stale live-api rows). Per-provider verdict accuracy lives in /api/verdict-accuracy byProvider."
+    })
 }
 
 pub(crate) fn load_curated_rows() -> Result<Vec<QuoteRow>, String> {
@@ -1309,7 +1421,7 @@ mod tests {
     #[test]
     fn embedded_curated_snapshot_is_valid() {
         let rows = load_curated_rows().unwrap();
-        assert_eq!(rows.len(), 79);
+        assert_eq!(rows.len(), 103);
         // Every catalog GPU has at least one sourced curated fallback row.
         for gpu in crate::catalog::gpu_list() {
             assert!(rows.iter().any(|r| r.gpu == gpu), "no curated row for {gpu}");
@@ -1329,6 +1441,189 @@ mod tests {
             && r.variant == "SXM"
             && r.price_per_hour_usd == 7.99
             && r.source_passage_kind == "provider-page"));
+        assert!(rows.iter().any(|r| r.provider == "Hyperstack"
+            && r.gpu == "H100"
+            && r.variant == "SXM"
+            && r.price_per_hour_usd == 3.84
+            && r.source_url == "https://www.hyperstack.cloud/nvidia-h100-sxm"));
+        assert!(rows.iter().any(|r| r.provider == "Shadeform"
+            && r.gpu == "GH200"
+            && r.variant == "standard"
+            && r.price_per_hour_usd == 2.29
+            && r.source_passage_kind == "live-api-field"));
+    }
+
+    #[test]
+    fn new_provider_rows_are_sourced_exact_1x_variant_mappings() {
+        let rows = load_curated_rows().unwrap();
+        let hyperstack: Vec<&QuoteRow> =
+            rows.iter().filter(|r| r.provider == "Hyperstack").collect();
+        let shadeform: Vec<&QuoteRow> =
+            rows.iter().filter(|r| r.provider == "Shadeform").collect();
+        assert_eq!(hyperstack.len(), 9);
+        assert_eq!(shadeform.len(), 15);
+        for r in &hyperstack {
+            assert_eq!(r.billing, "on-demand");
+            assert_eq!(r.source_type, "curated");
+            assert_eq!(r.source_passage_kind, "provider-page");
+            assert!(r.source_url.starts_with("https://www.hyperstack.cloud/"));
+            assert_eq!(r.checked_at, "2026-12-24T20:06:59Z");
+            assert!(r.source_passage.contains('$'), "passage: {}", r.source_passage);
+            assert!(
+                crate::catalog::CATALOG
+                    .iter()
+                    .any(|v| v.gpu == r.gpu && v.variant == r.variant),
+                "{} {} not an exact catalog variant",
+                r.gpu,
+                r.variant
+            );
+        }
+        for r in &shadeform {
+            assert_eq!(r.billing, "on-demand");
+            assert_eq!(r.source_type, "curated");
+            assert_eq!(r.source_passage_kind, "live-api-field");
+            assert_eq!(r.source_url, "https://api.shadeform.ai/v1/instances/types");
+            assert_eq!(r.checked_at, "2026-12-24T20:07:07Z");
+            assert!(
+                r.source_passage.contains("hourly_price")
+                    && r.source_passage.contains("configuration.num_gpus = 1"),
+                "Shadeform passage must be a 1x GPU listing: {}",
+                r.source_passage
+            );
+            assert!(
+                crate::catalog::CATALOG
+                    .iter()
+                    .any(|v| v.gpu == r.gpu && v.variant == r.variant),
+                "{} {} not an exact catalog variant",
+                r.gpu,
+                r.variant
+            );
+        }
+    }
+
+    #[test]
+    fn provider_freshness_derives_per_provider_counts_at_request_time() {
+        // 2026-12-24T21:00:00Z
+        let now = 1_798_146_000i64;
+        let f = provider_freshness_json(now);
+        assert_eq!(f["providerCount"], 6);
+        let providers = f["providers"].as_array().unwrap();
+        let find = |name: &str| -> &Value {
+            providers.iter().find(|p| p["provider"] == name).unwrap()
+        };
+        let runpod = find("RunPod Secure");
+        assert_eq!(runpod["sourceType"], "live-api");
+        assert_eq!(runpod["liveFetch"], true);
+        assert_eq!(runpod["rowCount"], 34);
+        assert_eq!(runpod["excludedCount"], 0);
+        assert_eq!(runpod["freshnessState"], "fresh");
+
+        let vast = find("Vast.ai");
+        assert_eq!(vast["sourceType"], "live-api");
+        assert_eq!(vast["rowCount"], 2);
+
+        let lambda = find("Lambda");
+        assert_eq!(lambda["sourceType"], "curated");
+        assert_eq!(lambda["liveFetch"], false);
+        assert_eq!(lambda["rowCount"], 9);
+
+        let hyperstack = find("Hyperstack");
+        assert_eq!(hyperstack["sourceType"], "curated");
+        assert_eq!(hyperstack["rowCount"], 9);
+        assert_eq!(hyperstack["newestCheckedAt"], "2026-12-24T20:06:59Z");
+
+        let shadeform = find("Shadeform");
+        assert_eq!(shadeform["sourceType"], "curated");
+        assert_eq!(shadeform["rowCount"], 15);
+        assert_eq!(shadeform["variantCount"], 15);
+        assert_eq!(shadeform["newestCheckedAt"], "2026-12-24T20:07:07Z");
+
+        let total: u64 = providers
+            .iter()
+            .map(|p| p["rowCount"].as_u64().unwrap())
+            .sum();
+        assert_eq!(total, 103);
+
+        // Eight days later curated rows are still included but labelled.
+        let labelled = provider_freshness_json(now + 8 * 86_400);
+        let lambda8 = labelled["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "Lambda")
+            .unwrap();
+        assert_eq!(lambda8["excludedCount"], 0);
+        assert_eq!(lambda8["labelledCuratedCount"], 9);
+        assert_eq!(lambda8["freshnessState"], "some-labelled");
+
+        // 31 days later curated rows are excluded entirely.
+        let excluded = provider_freshness_json(now + 31 * 86_400);
+        let lambda31 = excluded["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "Lambda")
+            .unwrap();
+        assert_eq!(lambda31["excludedCount"], 9);
+        assert_eq!(lambda31["freshnessState"], "all-excluded");
+    }
+
+    #[test]
+    fn new_provider_rows_rank_only_on_exact_variant_and_billing() {
+        let rows = load_curated_rows().unwrap();
+        let gh200: Vec<QuoteRow> = rows
+            .iter()
+            .filter(|r| {
+                r.gpu == "GH200"
+                    && r.variant == "standard"
+                    && r.billing == "on-demand"
+                    && !r.provider.contains("RunPod")
+            })
+            .cloned()
+            .collect();
+        let comparison = build_comparison(
+            "GH200",
+            168,
+            "standard",
+            "on-demand",
+            gh200,
+            Vec::new(),
+            "2026-12-24T21:00:00Z",
+        );
+        assert_eq!(comparison["cheapestProvider"], "Shadeform");
+        let quotes = comparison["quotes"].as_array().unwrap();
+        assert!(quotes.iter().all(|q| q["comparable"] == true));
+        assert!(quotes.iter().any(|q| q["provider"] == "Lambda" && q["pricePerHourUsd"] == 2.59));
+
+        let h100_sxm: Vec<QuoteRow> = rows
+            .iter()
+            .filter(|r| {
+                r.gpu == "H100"
+                    && r.variant == "SXM"
+                    && r.billing == "on-demand"
+                    && !r.provider.contains("RunPod")
+                    && r.provider != "Vast.ai"
+            })
+            .cloned()
+            .collect();
+        let h100 = build_comparison(
+            "H100",
+            168,
+            "SXM",
+            "on-demand",
+            h100_sxm,
+            Vec::new(),
+            "2026-12-24T21:00:00Z",
+        );
+        assert_eq!(h100["cheapestProvider"], "Hyperstack");
+        assert!(h100["quotes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["provider"] == "Hyperstack"
+                && q["pricePerHourUsd"] == 3.84
+                && q["totalUsd"] == 645.12
+                && q["sourceUrl"] == "https://www.hyperstack.cloud/nvidia-h100-sxm"));
     }
 
     #[test]

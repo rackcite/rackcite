@@ -1642,6 +1642,10 @@ async fn combined_status_json(
         map.insert("inference".to_string(), inference::status_json());
         map.insert("analytics".to_string(), analytics::status_json());
         map.insert(
+            "providers".to_string(),
+            compare::provider_freshness_json(accounts::now_unix()),
+        );
+        map.insert(
             "researchGateway".to_string(),
             gateway::status_json(gateway_cfg, snapshot_store).await,
         );
@@ -1713,7 +1717,7 @@ async fn llms_txt() -> impl IntoResponse {
     (
         [(CONTENT_TYPE, "text/plain; charset=utf-8")],
         format!(
-            "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries). Settled output is the comparison JSON (quotes[], rejectedQuotes[], cheapestProvider, savingsVsMostExpensiveUsd, freshness, freshLiveRowCount, notes) plus a receipt; full schema in /openapi.json (QuoteResponse).\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history (full catalog: all 50 variants attempted per hourly snapshot; variants with no comparable quote are absent; earlier entries cover 6 top variants and exact first full-catalog entry time is derived as scope.firstFullScopeEntryAt): page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (all 50 catalog variants at 168h on-demand; legacy H100 SXM history retained; per-variant and per-provider breakdowns with n, small-sample labelled; starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n- Contact: {email} · {url}\n",
+            "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Provider freshness (per-provider sourceType live-api/curated, row counts, newest/oldest checkedAt, labelled/excluded counts derived at request time from data/quotes.json; curated providers include Lambda, Hyperstack and Shadeform; live RunPod Secure/Community and Vast.ai): GET https://rackcite.sieralabs.com/status (providers) and https://rackcite.sieralabs.com/docs#freshness\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries). Settled output is the comparison JSON (quotes[], rejectedQuotes[], cheapestProvider, savingsVsMostExpensiveUsd, freshness, freshLiveRowCount, notes) plus a receipt; full schema in /openapi.json (QuoteResponse).\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history (full catalog: all 50 variants attempted per hourly snapshot; variants with no comparable quote are absent; earlier entries cover 6 top variants and exact first full-catalog entry time is derived as scope.firstFullScopeEntryAt): page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (all 50 catalog variants at 168h on-demand; legacy H100 SXM history retained; per-variant and per-provider breakdowns with n, small-sample labelled; starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n- Contact: {email} · {url}\n",
             email = CONTACT_EMAIL,
             url = CONTACT_URL
         ),
@@ -1960,7 +1964,7 @@ pub(crate) fn catalog_json() -> Value {
         "gpus": gpus,
         "count": count,
         "variantCount": catalog::CATALOG.len(),
-        "notes": "liveProviders lists live API mappings only (RunPod Secure/Community are emitted only where RunPod offers that cloud for the model; Vast.ai requires a gpu_name mapping and a memory-matching verified listing). curatedProviders lists providers with a sourced snapshot row in data/quotes.json for that exact gpu+variant. Lambda is curated-snapshot only where present in data/quotes.json (H100 SXM/PCIe, B200 SXM, GH200 standard, A100 SXM-40GB/PCIe-40GB, A10 standard, RTXA6000 standard, QuadroRTX6000 standard), or gateway-refreshed for H100; models without Lambda curated rows and without live listings may return an empty quotes array rather than an invented price."
+        "notes": "liveProviders lists live API mappings only (RunPod Secure/Community are emitted only where RunPod offers that cloud for the model; Vast.ai requires a gpu_name mapping and a memory-matching verified listing). curatedProviders lists providers with a sourced snapshot row in data/quotes.json for that exact gpu+variant: Lambda (lambda.com/pricing 1x GPU rows, or gateway-refreshed H100), Hyperstack (direct provider 1x on-demand per-GPU pages), and Shadeform (public marketplace API 1x on-demand instance-type rows, hourly_price in cents/hr). Variants with neither live mapping (GH200 standard, A10 standard, A100 PCIe-40GB) are curated-only (Lambda, plus Shadeform where listed); models without live or sourced curated rows may return an empty quotes array rather than an invented price. Per-provider freshness is in GET /status under providers."
     })
 }
 
@@ -3044,7 +3048,7 @@ fn build_openapi_base() -> Value {
             "/api/catalog": {
                 "get": {
                     "summary": "Free GPU and variant catalog with live-provider mappings",
-                    "description": "Returns {gpus:[{gpu, variants:[{variant, memoryGb, liveProviders, curatedProviders}]}], count, variantCount, notes} for all catalog GPUs and variants. liveProviders lists live RunPod/Vast.ai API mappings; curatedProviders lists sourced snapshot providers for that exact gpu+variant; Lambda rows are curated snapshots (or gateway-refreshed for H100).",
+                    "description": "Returns {gpus:[{gpu, variants:[{variant, memoryGb, liveProviders, curatedProviders}]}], count, variantCount, notes} for all catalog GPUs and variants. liveProviders lists live RunPod/Vast.ai API mappings; curatedProviders lists sourced snapshot providers for that exact gpu+variant: Lambda (curated snapshots or gateway-refreshed H100), Hyperstack (direct provider 1x on-demand per-GPU pages), and Shadeform (public marketplace API 1x on-demand instance types).",
                     "responses": { "200": { "description": "GPU catalog JSON with variants, memoryGb, and mapped live providers" } }
                 }
             },
@@ -3114,7 +3118,7 @@ fn build_openapi_base() -> Value {
             "/mcp": { "get": { "summary": "MCP endpoint description (JSON-RPC itself is POST)", "responses": { "200": { "description": "Endpoint, methods, and tools" } } }, "post": { "summary": "MCP JSON-RPC tools/list and tools/call (catalog, preview, replay, quote challenge)", "responses": { "200": { "description": "JSON-RPC response" } } } },
             "/openapi.json": { "get": { "summary": "OpenAPI specification", "responses": { "200": { "description": "OpenAPI 3.1 document" } } } },
             "/docs": { "get": { "summary": "Human-readable API docs", "responses": { "200": html_response("HTML documentation") } } },
-            "/status": { "get": { "summary": "Integration, RPC perk, inference, and research-gateway snapshot status", "responses": { "200": { "description": "Honest status from environment configuration (no secrets)" } } } },
+            "/status": { "get": { "summary": "Integration, RPC perk, inference, and research-gateway snapshot status", "description": "Additive provider freshness object under providers: per-provider sourceType (live-api when a request-time live fetch exists, else curated), liveFetch, rowCount, curatedRowCount, variantCount, newestCheckedAt, oldestCheckedAt, labelledCuratedCount (>7d curated rows still included and labelled), excludedCount (rows excluded by the freshness SLA: curated >30d or stale live-api), freshnessState, plus freshnessSla and providerCount. Derived at request time from data/quotes.json metadata; never hardcoded counts or dates. Per-provider verdict accuracy is in /api/verdict-accuracy byProvider.", "responses": { "200": { "description": "Honest status from environment configuration (no secrets) plus additive providers freshness" } } } },
             "/api/accuracy": { "get": { "summary": "Label extraction accuracy report (deterministic baseline plus unmeasured model status)", "responses": { "200": { "description": "Baseline metrics and pending-approval/configured model status" } } } },
             "/admin/refresh-snapshot": {
                 "post": {
@@ -4989,6 +4993,14 @@ mod tests {
         assert_eq!(body["inference"]["accuracyEndpoint"], "/api/accuracy");
         assert_eq!(body["inference"]["fallback"], false);
         assert!(body["researchGateway"]["gatewayUrl"].is_string());
+        let providers = body["providers"]["providers"].as_array().unwrap();
+        assert!(providers.iter().any(|p| p["provider"] == "Hyperstack" && p["sourceType"] == "curated"));
+        assert!(providers.iter().any(|p| p["provider"] == "Shadeform" && p["sourceType"] == "curated"));
+        assert!(providers.iter().any(|p| p["provider"] == "RunPod Secure" && p["sourceType"] == "live-api"));
+        assert_eq!(
+            body["providers"]["providerCount"].as_u64().unwrap() as usize,
+            providers.len()
+        );
         let spec = build_openapi();
         for path in ["/api/replay", "/api/accuracy", "/admin/refresh-snapshot", "/api/catalog"] {
             assert!(spec["paths"][path].is_object(), "missing OpenAPI path {path}");
@@ -5343,11 +5355,11 @@ mod tests {
                 "gpu": "GH200",
                 "variant": "standard",
                 "billing": "on-demand",
-                "pricePerHourUsd": 2.59,
+                "pricePerHourUsd": 2.19,
                 "sourceUrl": "https://lambda.com/pricing",
                 "checkedAt": now,
                 "sourceType": "gateway-evidence",
-                "sourcePassage": "NVIDIA GH200 96 GB ... PRICE/GPU/HR $2.59 (1x GPU instance)",
+                "sourcePassage": "NVIDIA GH200 96 GB ... PRICE/GPU/HR $2.19 (1x GPU instance)",
                 "sourcePassageKind": "curated-snapshot"
             }],
             "attempts": []
