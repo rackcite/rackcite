@@ -2875,8 +2875,11 @@ fn build_openapi_base() -> Value {
                             "content": { "application/json": { "schema": { "type": "object", "required": ["x402Version", "error", "resource", "accepts"], "properties": { "x402Version": { "type": "integer" }, "error": { "type": "string" }, "resource": { "type": "object" }, "accepts": { "type": "array", "items": { "type": "object" } } } } } },
                         },
                         "503": {
-                            "description": "Explicit paid refusal when no fresh live-api row exists: no_fresh_live_rows. Settlement is not called, so no payment is charged (facilitator.verify is a non-charging signature check).",
-                            "content": { "application/json": { "schema": { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false }, "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] } } } } }
+                            "description": "Explicit paid refusal when no fresh live-api row exists (no_fresh_live_rows) or when a secure receipt identifier cannot be allocated (receipts_unavailable). Settlement is not called, so no payment is charged (facilitator.verify is a non-charging signature check).",
+                            "content": { "application/json": { "schema": { "anyOf": [
+                                { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false }, "freshness": { "anyOf": [{ "$ref": "#/components/schemas/Freshness" }, { "type": "null" }] } } },
+                                { "type": "object", "required": ["error", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "receipts_unavailable" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false } } }
+                            ] } } }
                         },
                     },
                 },
