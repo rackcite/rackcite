@@ -386,9 +386,31 @@ impl VerdictAccuracyStore {
         let bytes = serde_json::to_vec_pretty(entries)
             .map_err(|e| format!("failed to serialize verdict accuracy log: {e}"))?;
         let tmp = self.path().with_extension("json.tmp");
-        tokio::fs::write(&tmp, bytes)
-            .await
-            .map_err(|e| format!("failed to write verdict accuracy temp file: {e}"))?;
+        let write_result = async {
+            use tokio::io::AsyncWriteExt;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp)
+                .await
+                .map_err(|e| format!("failed to create temp verdict accuracy file: {e}"))?;
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| format!("failed to write temp verdict accuracy file: {e}"))?;
+            file.sync_all()
+                .await
+                .map_err(|e| format!("failed to sync temp verdict accuracy file: {e}"))?;
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(err) = write_result {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
         tokio::fs::rename(&tmp, self.path())
             .await
             .map_err(|e| format!("failed to replace verdict accuracy file: {e}"))?;

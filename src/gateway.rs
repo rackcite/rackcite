@@ -278,9 +278,30 @@ impl SnapshotStore {
             .map_err(|e| format!("failed to serialize snapshot: {e}"))?;
         bytes.push(b'\n');
 
-        if let Err(err) = tokio::fs::write(&tmp_path, &bytes).await {
+        let write_result = async {
+            use tokio::io::AsyncWriteExt;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .await
+                .map_err(|e| format!("failed to create temp snapshot file: {e}"))?;
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| format!("failed to write temp snapshot file: {e}"))?;
+            file.sync_all()
+                .await
+                .map_err(|e| format!("failed to sync temp snapshot file: {e}"))?;
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(err) = write_result {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(format!("failed to write temp snapshot file: {err}"));
+            return Err(err);
         }
         if let Err(err) = tokio::fs::rename(&tmp_path, self.path()).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
