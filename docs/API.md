@@ -363,15 +363,24 @@ events contain no email or PII and are only sent when the placeholder is set.
 
 Distinct from `GET /api/accuracy` (inference parser/model accuracy). A periodic
 job (interval `VERDICT_ACCURACY_INTERVAL_SECS`, default 3600, min 60) snapshots
-the quoted cheapest comparable verdict for H100 SXM on-demand 168h and later
-rechecks the same query, recording `stillHolds` (same provider still cheapest
-at the same price) and `priceDeltaUsd` (recheck price minus quoted price).
-Records are append-only and SHA-256 hash-chained (`prevHash` + canonical
-record), persisted to `VERDICT_ACCURACY_FILE` (default
-`data/verdict-accuracy.json`). History starts from zero with no backfill;
-`GET /api/verdict-accuracy` returns `accuracy: null` and an empty `records`
-array until the first real snapshot/recheck pair exists, and `/accuracy` shows
-the same honest empty state. `chainValid` reports hash-chain verification.
+the quoted cheapest comparable verdict for all 50 catalog variants at 168h
+on-demand and later rechecks the same queries, recording `stillHolds` (same
+provider still cheapest at the same price) and `priceDeltaUsd` (recheck price
+minus quoted price). Variants with no comparable quote at snapshot time are not
+snapshotted (never invented). Earlier history covers only H100 SXM on-demand
+168h and remains valid and counted; `scope.firstFullScopeAt` is derived from
+stored records (null until a non-legacy snapshot exists). Records are
+append-only and SHA-256 hash-chained (`prevHash` + canonical record), persisted
+to `VERDICT_ACCURACY_FILE` (default `data/verdict-accuracy.json`), up to 4000
+entries (~40 hours at 50 variants/hour). History starts from zero with no
+backfill; `GET /api/verdict-accuracy` returns `accuracy: null` and an empty
+`records` array until the first real snapshot/recheck pair exists, and
+`/accuracy` shows the same honest empty state. `chainValid` reports hash-chain
+verification. Additive summary fields: `pendingSnapshotCount`,
+`resolvedSnapshotCount`, `smallSample` (n<5), `scope`, `byVariant[]` (all 50
+catalog pairs, zeros when no records), and `byProvider[]` (counts only where
+logged snapshot/recheck pairs support it; `accuracy: null` with n=0 shows "not
+enough resolved snapshots yet"). Every percentage is accompanied by n.
 
 ## Accuracy honesty
 

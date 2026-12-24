@@ -230,53 +230,34 @@ fn spawn_fixing_loop(state: Arc<AppState>) {
 fn spawn_verdict_accuracy_loop(state: Arc<AppState>) {
     tokio::spawn(async move {
         let interval = verdict_accuracy::interval_secs_from_env();
+        let pairs = verdict_accuracy::scope_pairs();
         loop {
-            match state.verdict_accuracy.list().await {
-                Ok(entries) => {
-                    for snap in verdict_accuracy::pending_snapshots(&entries) {
-                        let comp = compare::compare_quotes(
-                            &snap.gpu,
-                            snap.hours,
-                            &snap.variant,
-                            &snap.billing,
-                        )
-                        .await;
-                        let current = verdict_accuracy::cheapest_from_comparison(&comp);
-                        if let Err(err) = state
-                            .verdict_accuracy
-                            .record_recheck(&snap.id, current.as_ref(), accounts::now_unix())
-                            .await
-                        {
-                            eprintln!("verdict accuracy recheck write failed: {err}");
-                        }
-                    }
-                }
-                Err(err) => eprintln!("verdict accuracy read failed: {err}"),
-            }
-            let comp = compare::compare_quotes(
-                verdict_accuracy::DEFAULT_QUERY_GPU,
-                verdict_accuracy::DEFAULT_QUERY_HOURS,
-                verdict_accuracy::DEFAULT_QUERY_VARIANT,
-                verdict_accuracy::DEFAULT_QUERY_BILLING,
-            )
-            .await;
-            if let Some(q) = verdict_accuracy::cheapest_from_comparison(&comp) {
-                match state
-                    .verdict_accuracy
-                    .record_snapshot_if_due(
-                        verdict_accuracy::DEFAULT_QUERY_GPU,
-                        verdict_accuracy::DEFAULT_QUERY_VARIANT,
-                        verdict_accuracy::DEFAULT_QUERY_BILLING,
-                        verdict_accuracy::DEFAULT_QUERY_HOURS,
-                        &q,
-                        accounts::now_unix(),
-                        interval,
-                    )
-                    .await
-                {
-                    Ok(Some(_)) | Ok(None) => {}
-                    Err(err) => eprintln!("verdict accuracy snapshot write failed: {err}"),
-                }
+            // Reuse the shared 60s quote cache (same 168h on-demand keys as the
+            // full-catalog fixing sweep) so upstream load is not doubled.
+            let results = state
+                .quote_cache
+                .compare_many(&pairs, verdict_accuracy::DEFAULT_QUERY_HOURS)
+                .await;
+            let current: Vec<(String, String, verdict_accuracy::CheapestQuote)> = results
+                .iter()
+                .filter_map(|(gpu, variant, comp)| {
+                    verdict_accuracy::cheapest_from_comparison(comp)
+                        .map(|q| (gpu.clone(), variant.clone(), q))
+                })
+                .collect();
+            if let Err(err) = state
+                .verdict_accuracy
+                .record_cycle(
+                    &pairs,
+                    verdict_accuracy::DEFAULT_QUERY_BILLING,
+                    verdict_accuracy::DEFAULT_QUERY_HOURS,
+                    &current,
+                    accounts::now_unix(),
+                    interval,
+                )
+                .await
+            {
+                eprintln!("verdict accuracy cycle write failed: {err}");
             }
             tokio::time::sleep(Duration::from_secs(interval)).await;
         }
@@ -1732,7 +1713,7 @@ async fn llms_txt() -> impl IntoResponse {
     (
         [(CONTENT_TYPE, "text/plain; charset=utf-8")],
         format!(
-            "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries). Settled output is the comparison JSON (quotes[], rejectedQuotes[], cheapestProvider, savingsVsMostExpensiveUsd, freshness, freshLiveRowCount, notes) plus a receipt; full schema in /openapi.json (QuoteResponse).\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history (full catalog: all 50 variants attempted per hourly snapshot; variants with no comparable quote are absent; earlier entries cover 6 top variants and exact first full-catalog entry time is derived as scope.firstFullScopeEntryAt): page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n- Contact: {email} · {url}\n",
+            "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries). Settled output is the comparison JSON (quotes[], rejectedQuotes[], cheapestProvider, savingsVsMostExpensiveUsd, freshness, freshLiveRowCount, notes) plus a receipt; full schema in /openapi.json (QuoteResponse).\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history (full catalog: all 50 variants attempted per hourly snapshot; variants with no comparable quote are absent; earlier entries cover 6 top variants and exact first full-catalog entry time is derived as scope.firstFullScopeEntryAt): page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (all 50 catalog variants at 168h on-demand; legacy H100 SXM history retained; per-variant and per-provider breakdowns with n, small-sample labelled; starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n- Contact: {email} · {url}\n",
             email = CONTACT_EMAIL,
             url = CONTACT_URL
         ),
@@ -2899,7 +2880,7 @@ fn apply_dashboard_openapi(spec: &mut Value) {
     spec["paths"]["/accuracy"] = json!({
         "get": {
             "summary": "Verdict-accuracy log (HTML)",
-            "description": "Periodic snapshot of the quoted cheapest verdict and later recheck of the same query, shown from real logged records only. Hash-chained append-only log; honest empty state until the first snapshot/recheck pair exists. Distinct from /api/accuracy (inference parser/model accuracy).",
+            "description": "Periodic snapshot of the quoted cheapest verdict and later recheck of the same query for all 50 catalog variants at 168h on-demand (variants with no comparable quote are not snapshotted; legacy H100 SXM history remains valid and counted), shown from real logged records only with per-variant and per-provider breakdowns (n shown with every percentage; smallSample for n<5). Hash-chained append-only log; honest empty state until the first snapshot/recheck pair exists. Distinct from /api/accuracy (inference parser/model accuracy).",
             "responses": {
                 "200": html_response("Verdict-accuracy log page (empty state or records with counts and accuracy)"),
                 "500": html_response("verdict_accuracy_unavailable error page")
@@ -2909,7 +2890,7 @@ fn apply_dashboard_openapi(spec: &mut Value) {
     spec["paths"]["/api/verdict-accuracy"] = json!({
         "get": {
             "summary": "Verdict-accuracy log JSON",
-            "description": "Returns {kind:'verdict_accuracy', distinctFrom, chainAlgorithm:'sha256', chainValid, snapshotCount, recheckCount, holdsCount, accuracy (null until at least one recheck; holdsCount/recheckCount), accuracyPct, historyBeginsAt, intervalSecs, records[], note}. Each record has id, kind (snapshot|recheck), recordedAt, gpu, variant, billing, hours, provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, freshness, snapshotId, stillHolds, recheckProvider, recheckPricePerHourUsd, priceDeltaUsd, prevHash, hash. History starts from zero with no backfill.",
+            "description": "Returns {kind:'verdict_accuracy', distinctFrom, chainAlgorithm:'sha256', chainValid, snapshotCount, recheckCount, holdsCount, accuracy (null until at least one recheck; holdsCount/recheckCount), accuracyPct, smallSample, pendingSnapshotCount, resolvedSnapshotCount, historyBeginsAt, intervalSecs, scope{catalogVariantCount,scopeVariantCount,billing,hours,variantsWithSnapshots,variantsWithRechecks,firstFullScopeAt,legacyQuery,note}, byVariant[{gpu,variant,billing,hours,snapshotCount,recheckCount,holdsCount,pendingCount,accuracy,accuracyPct,smallSample}], byProvider[{provider,quotedSnapshotCount,resolvedCount,holdsCount,recheckCheapestCount,accuracy,accuracyPct,smallSample,insufficientSample}], records[], note}. Scope is all 50 catalog variants at 168h on-demand; variants with no comparable quote are not snapshotted. Legacy H100 SXM history remains valid and counted; firstFullScopeAt is derived from stored records (null until a non-legacy snapshot exists). Each record has id, kind (snapshot|recheck), recordedAt, gpu, variant, billing, hours, provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, freshness, snapshotId, stillHolds, recheckProvider, recheckPricePerHourUsd, priceDeltaUsd, prevHash, hash. History starts from zero with no backfill; per-variant/per-provider accuracy is null when n=0 and smallSample marks n<5.",
             "responses": {
                 "200": { "description": "Verdict accuracy summary and hash-chained records" },
                 "500": { "description": "verdict_accuracy_unavailable", "content": error_content }
