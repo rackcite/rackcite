@@ -122,6 +122,9 @@ async fn main() {
         .route("/receipts", get(receipts_list))
         .route("/api/receipts", get(receipts_json))
         .route("/openapi.json", get(openapi))
+        .route("/llms.txt", get(llms_txt))
+        .route("/.well-known/x402", get(well_known_x402))
+        .route("/mcp", post(mcp))
         .route("/docs", get(docs))
         .route("/status", get(status))
         .route("/api/accuracy", get(accuracy))
@@ -338,6 +341,47 @@ async fn refresh_snapshot_admin(
             Json(report).into_response()
         }
     }
+}
+
+
+async fn llms_txt() -> impl IntoResponse {
+    ([(CONTENT_TYPE, "text/plain; charset=utf-8")], "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Free verdict preview: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog: GET https://rackcite.sieralabs.com/api/catalog\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, Monad eip155:143; unpaid returns HTTP 402)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n")
+}
+async fn well_known_x402(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({"x402Version":2,"service":"RackCite","description":"Cheapest comparable GPU quote, cited","resources":[{"resource":"https://rackcite.sieralabs.com/api/quote","method":"GET","scheme":"exact","network":NETWORK,"asset":USDC_ASSET,"amount":state.cfg.price_atomic,"priceUsdc":"0.02","payTo":state.cfg.pay_to}],"free":["/api/preview","/api/replay","/api/catalog","/llms.txt","/openapi.json"],"mcp":"https://rackcite.sieralabs.com/mcp"}))
+}
+async fn mcp(State(state): State<Arc<AppState>>, Json(req): Json<Value>) -> impl IntoResponse {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let result = match method {
+        "initialize" => json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"rackcite","version":"1.0.0"}}),
+        "tools/list" => json!({"tools":[
+            {"name":"gpu_catalog","description":"List catalog GPU models and variants (free)","inputSchema":{"type":"object","properties":{}}},
+            {"name":"preview_verdict","description":"Free real cheapest comparable verdict, limited fields","inputSchema":{"type":"object","properties":{"gpu":{"type":"string"},"variant":{"type":"string"},"hours":{"type":"integer"}},"required":["gpu"]}},
+            {"name":"replay_example","description":"Free deterministic replay with source passages and snapshot hashes","inputSchema":{"type":"object","properties":{}}},
+            {"name":"quote_challenge","description":"Paid full cited ranking via x402 0.02 USDC on Monad; returns the unpaid 402 challenge terms, payment happens over HTTP GET /api/quote","inputSchema":{"type":"object","properties":{"gpu":{"type":"string"},"variant":{"type":"string"},"hours":{"type":"integer"}},"required":["gpu"]}}
+        ]}),
+        "tools/call" => {
+            let name = req.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+            let args = req.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+            let text = match name {
+                "gpu_catalog" => catalog_json().to_string(),
+                "replay_example" => compare::replay_example().to_string(),
+                "preview_verdict" => {
+                    let gpu=args.get("gpu").and_then(Value::as_str).unwrap_or("H100");
+                    let variant=args.get("variant").and_then(Value::as_str).unwrap_or("");
+                    let hours=match args.get("hours") { None=>168, Some(v)=>v.as_u64().unwrap_or(0) };
+                    let q=format!("gpu={gpu}&variant={variant}&hours={hours}&billing=on-demand");
+                    match parse_quote_params(Some(&q)) { Ok(params)=>{let c=compare::compare_quotes(&params.gpu,params.hours,&params.variant,&params.billing).await; preview_from_comparison(&c,&params).to_string()} Err(e)=>json!({"error":"invalid_parameters","message":e}).to_string() }
+                }
+                "quote_challenge" => json!({"x402Version":2,"scheme":"exact","network":NETWORK,"asset":USDC_ASSET,"amount":state.cfg.price_atomic,"priceUsdc":"0.02","payTo":state.cfg.pay_to,"resource":"https://rackcite.sieralabs.com/api/quote","note":"Call GET /api/quote unpaid for HTTP 402 PAYMENT-REQUIRED, then retry with PAYMENT-SIGNATURE."}).to_string(),
+                _ => json!({"error":"unknown_tool","name":name}).to_string(),
+            };
+            json!({"content":[{"type":"text","text":text}],"isError":text.starts_with("{\"error\"")})
+        }
+        _ => return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}})),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
 async fn openapi() -> impl IntoResponse {
@@ -1055,7 +1099,7 @@ fn build_openapi() -> Value {
             },
             "/api/quote": {
                 "get": {
-                    "summary": "Comparable sourced GPU quote comparison (x402 v2 paid)",
+                    "summary": "Comparable sourced GPU quote comparison (x402 v2 paid)", "x-payment-info": {"protocol":"x402","version":2,"scheme":"exact","network":"eip155:143","asset":"USDC","amount":"20000","priceUsdc":"0.02","discovery":"/.well-known/x402"},
                     "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage) and snapshotHashAlgorithm. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
                     "parameters": quote_parameters_schema(),
                     "responses": {
@@ -1105,6 +1149,9 @@ fn build_openapi() -> Value {
             "/assets/logo-owner.png": { "get": { "summary": "Embedded full logo PNG", "responses": html_asset_response("image/png") } },
             "/assets/banner.jpg": { "get": { "summary": "Embedded banner JPEG", "responses": html_asset_response("image/jpeg") } },
             "/assets/three.module.min.js": { "get": { "summary": "Vendored Three.js 0.170.0 module for the landing hero", "responses": html_asset_response("text/javascript") } },
+            "/llms.txt": { "get": { "summary": "Agent-readable service summary", "responses": { "200": { "description": "text/plain llms.txt" } } } },
+            "/.well-known/x402": { "get": { "summary": "x402 discovery document", "responses": { "200": { "description": "Paid resource terms" } } } },
+            "/mcp": { "post": { "summary": "MCP JSON-RPC tools/list and tools/call (catalog, preview, replay, quote challenge)", "responses": { "200": { "description": "JSON-RPC response" } } } },
             "/openapi.json": { "get": { "summary": "OpenAPI specification", "responses": { "200": { "description": "OpenAPI 3.1 document" } } } },
             "/docs": { "get": { "summary": "Human-readable API docs", "responses": { "200": html_response("HTML documentation") } } },
             "/status": { "get": { "summary": "Integration, RPC perk, inference, and research-gateway snapshot status", "responses": { "200": { "description": "Honest status from environment configuration (no secrets)" } } } },
@@ -1526,6 +1573,19 @@ mod tests {
         assert!(!serialized.contains("ZuluExpensiveFixture"));
         assert!(!serialized.contains("RejectedCheapFixture"));
         assert_no_locked_keys(&out);
+    }
+
+    #[test]
+    #[test]
+    fn agent_surface_openapi_payment_info_and_paths() {
+        let spec = build_openapi();
+        for path in ["/llms.txt", "/.well-known/x402", "/mcp"] {
+            assert!(spec["paths"][path].is_object(), "missing {path}");
+        }
+        let info = &spec["paths"]["/api/quote"]["get"]["x-payment-info"];
+        assert_eq!(info["protocol"], "x402");
+        assert_eq!(info["network"], "eip155:143");
+        assert_eq!(info["priceUsdc"], "0.02");
     }
 
     #[test]

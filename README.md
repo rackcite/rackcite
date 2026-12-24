@@ -17,7 +17,7 @@ The catalog covers **39 GPU models and 50 variants** (H100, H200, B200, B300, A1
 
 Live: **[rackcite.sieralabs.com](https://rackcite.sieralabs.com)** ·
 [Dashboard](https://rackcite.sieralabs.com/dashboard) ·
-[Free replay](https://rackcite.sieralabs.com/api/replay) ·
+[Free replay](https://rackcite.sieralabs.com/api/replay) · [llms.txt](https://rackcite.sieralabs.com/llms.txt) · [x402 discovery](https://rackcite.sieralabs.com/.well-known/x402) · MCP `POST /mcp` ·
 [Docs](https://rackcite.sieralabs.com/docs) ·
 [OpenAPI](https://rackcite.sieralabs.com/openapi.json) ·
 [Receipts](https://rackcite.sieralabs.com/receipts) ·
@@ -355,3 +355,12 @@ One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Agent surface
+
+- `GET /llms.txt` — agent-readable summary with free and paid entry points.
+- `GET /.well-known/x402` — x402 discovery: paid resource, scheme `exact`, network `eip155:143`, 0.02 USDC.
+- `POST /mcp` — MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`): `gpu_catalog`, `preview_verdict`, `replay_example`, `quote_challenge`. Payment itself happens over HTTP `GET /api/quote` (unpaid → HTTP 402).
+- OpenAPI `/api/quote` carries `x-payment-info` so agents read the price before calling.
+
+Price ladder: free preview verdict ($0, limited fields) → full cited ranking (0.02 USDC/query) → history + alerts (planned, not live).
