@@ -1,18 +1,61 @@
 <p align="center">
-  <img src="docs/logo/logo-wordmark.png" alt="RackCite — H100 quotes, cited" width="640">
+  <img src="docs/banner.jpg" alt="RackCite — Cheapest H100 Rentals, Every Price Cited · x402 0.02 USDC per query" width="920">
 </p>
 
 # RackCite
 
+[![Live](https://img.shields.io/badge/live-rackcite.sieralabs.com-A3E635)](https://rackcite.sieralabs.com)
 [![CI](https://img.shields.io/github/actions/workflow/status/rackcite/rackcite/ci.yml?branch=main&label=CI)](https://github.com/rackcite/rackcite/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-2021%20edition-orange?logo=rust)](https://www.rust-lang.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-brightgreen)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/license-MIT-brightgreen)](LICENSE)
 [![Monad](https://img.shields.io/badge/Monad-Mainnet%20%C2%B7%20Chain%20143-836EF9)](https://monad.xyz/)
-[![x402](https://img.shields.io/badge/x402-v2%20exact-blue)](https://x402.org/)
+[![x402](https://img.shields.io/badge/x402-v2%20exact%20%C2%B7%200.02%20USDC-blue)](https://x402.org/)
 
-RackCite is a paid H100 GPU rental quote comparison API built in Rust with [axum](https://github.com/tokio-rs/axum), settled via [x402](https://x402.org/) on **Monad mainnet**.
+**Before an agent rents an H100, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad.**
 
-An agent requests a quote for a specific GPU variant and billing mode, pays **0.02 USDC** through x402, and receives a comparable price comparison. Every quote row carries its own `sourceUrl`, `checkedAt` timestamp, exact `sourcePassage`, and a recomputable SHA-256 `snapshotHash`. A free redacted preview and a free fixed replay example with full passages and hashes are available without payment.
+"Right now" means the latest available sourced rows: live RunPod pricing is attempted per paid request, other rows come from gateway evidence or curated snapshots, so always check each row's `checkedAt` before renting.
+
+Live: **[rackcite.sieralabs.com](https://rackcite.sieralabs.com)** ·
+[Dashboard](https://rackcite.sieralabs.com/dashboard) ·
+[Free replay](https://rackcite.sieralabs.com/api/replay) ·
+[Docs](https://rackcite.sieralabs.com/docs) ·
+[OpenAPI](https://rackcite.sieralabs.com/openapi.json) ·
+[Receipts](https://rackcite.sieralabs.com/receipts) ·
+[Perks](https://rackcite.sieralabs.com/perks)
+
+RackCite is a paid H100 GPU rental quote comparison API plus a premium web UI, built in Rust with [axum](https://github.com/tokio-rs/axum) as a single binary (server-rendered HTML, embedded assets, no frontend build step), settled via [x402](https://x402.org/) on **Monad mainnet** (`eip155:143`).
+
+An agent requests a quote for a specific GPU variant and billing mode, pays **0.02 USDC** through x402, and receives a comparable price comparison. Every quote row carries its own `sourceUrl`, `checkedAt` timestamp, exact `sourcePassage`, and a recomputable SHA-256 `snapshotHash`. Cheaper non-comparable rows (different variant or billing) are never ranked — they appear only in `rejectedQuotes` with reasons. A free redacted preview and a free fixed replay example with full passages and hashes are available without payment.
+
+<p align="center">
+  <img src="docs/screenshot-desktop.png" alt="RackCite landing page on desktop: cheapest comparable H100 verdict" width="920">
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-mobile.png" alt="RackCite landing page on mobile with sticky verdict bar" width="300">
+</p>
+
+## Example verdict (free replay snapshot, checked 2026-12-24)
+
+Fixed example — not a live quote. Live/current sourced comparison is the paid `GET /api/quote`.
+
+| Provider | Variant | Billing | $/h | Total 168h | Source |
+| --- | --- | --- | ---: | ---: | --- |
+| **Hyperstack (cheapest)** | SXM | on-demand | **$3.84** | **$645.12** | [hyperstack.cloud](https://www.hyperstack.cloud/nvidia-h100-sxm) |
+| RunPod Secure | SXM | on-demand | $4.39 | $737.52 | [runpod.io](https://www.runpod.io/gpu-models/h100-sxm) |
+
+Hyperstack saves **$92.40** over 168 hours. Rejected as non-comparable: Hyperstack PCIe $2.70/h, Hyperstack SXM reserved $2.72/h, RunPod Secure PCIe $2.89/h. Research-gateway snapshot evidence (refreshed 2026-12-24): Lambda H100 SXM $4.59/GPU·h (per-GPU price from the HGX H100 node row), Vast.ai H100 SXM typical $2.86/h, PCIe typical $2.67/h.
+
+## Web UI
+
+| Page | What it shows |
+| --- | --- |
+| [`/`](https://rackcite.sieralabs.com/) | Wedge, verdict above the comparable table, rejected rows, gateway evidence, proof strip, how 402 works, curl examples |
+| [`/dashboard`](https://rackcite.sieralabs.com/dashboard) | Redacted preview console (gpu/variant/hours/billing) with fragment swap, paid-quote panel, perk status summary — no fake wallet |
+| [`/receipts`](https://rackcite.sieralabs.com/receipts) | Mainnet receipts + settlement attempts (honest empty state), labelled testnet-only proof; JSON for API clients |
+| [`/perks`](https://rackcite.sieralabs.com/perks) | Fortytwo/Z.ai/QuickNode/Chainstack/Alchemy/research-gateway/PostHog status exactly as `/status` reports it |
+| [`/docs`](https://rackcite.sieralabs.com/docs) | Full API guide: x402 flow, endpoints, curl, validation, errors, hashes, freshness, honesty semantics |
+
 
 ## Source passages and snapshot hashes
 
@@ -54,14 +97,18 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 
 | Method | Path | Payment | Description |
 | --- | --- | --- | --- |
-| `GET` | `/` | Free | Minimal landing HTML page |
+| `GET` | `/` | Free | Landing page: verdict, comparable/rejected tables, gateway evidence |
+| `GET` | `/dashboard` | Free | Redacted preview console (400 with rendered error panel on invalid params) |
+| `GET` | `/partials/preview` | Free | HTML fragment of the redacted preview result |
+| `GET` | `/perks` | Free | Perk/RPC/inference/analytics/gateway status page |
 | `GET` | `/health` | Free | Liveness check: `{"ok":true,"service":"rackcite"}` |
 | `GET` | `/api/preview` | Free | Redacted sample quote response (`sourcePassage: null`, redacted `snapshotHash`, no exact prices) |
 | `GET` | `/api/replay` | Free | Deterministic fixed example with exact passages, hashes, and rejected rows |
 | `GET` | `/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand` | x402 | `402` challenge unpaid; comparison + receipt once settled |
-| `GET` | `/receipts` | Free | Public list of settled receipts |
+| `GET` | `/receipts` | Free | HTML page for browsers; original `{"receipts":[...]}` JSON for API clients (`?format=json\|html` override, `Vary: Accept`) |
+| `GET` | `/api/receipts` | Free | Always JSON `{"receipts":[...]}` |
 | `GET` | `/openapi.json` | Free | OpenAPI specification |
-| `GET` | `/docs` | Free | HTML API documentation |
+| `GET` | `/docs` | Free | HTML API documentation (see also [docs/API.md](docs/API.md)) |
 | `GET` | `/status` | Free | Perk, RPC, inference pass, and research-gateway snapshot status (`perks` keys plus `inference` and `researchGateway`; env presence only, never secret values) |
 | `GET` | `/api/accuracy` | Free | Label accuracy report: live deterministic baseline metrics plus model pass status (`modelAccuracy: null` until measured) |
 | `POST` | `/admin/refresh-snapshot` | Admin token | Manually refresh Lambda/Vast.ai snapshot rows via the research gateway (fail-soft) |
@@ -123,8 +170,9 @@ curl -i -s \
   -H "PAYMENT-SIGNATURE: $PAYMENT_SIGNATURE" \
   "$BASE/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand"
 
-# Public settled receipts, spec, docs, perk status, and accuracy report
+# Receipts (curl gets JSON; browsers get the HTML page), spec, docs, status, accuracy
 curl -s "$BASE/receipts"
+curl -s "$BASE/api/receipts"
 curl -s "$BASE/openapi.json"
 curl -s "$BASE/docs"
 curl -s "$BASE/status"
@@ -148,7 +196,13 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `FORTYTWO_API_KEY` | unset | No | Fortytwo API key for pass 1 (structured pricing extractor); independent of `ZAI_API_KEY` |
 | `ZAI_API_KEY` | unset | No | Z.ai API key for pass 2 (verbatim exception/caveat transcriber); independent of `FORTYTWO_API_KEY` |
 
-Optional: `FORTYTWO_MODEL` overrides the default Fortytwo model ID (`meta-llama/Llama-3.1-8B-Instruct`).
+| `FORTYTWO_MODEL` | `meta-llama/Llama-3.1-8B-Instruct` | No | Fortytwo model ID override |
+| `POSTHOG_API_KEY` | unset (analytics no-op, `pending-key`) | No | PostHog server-side analytics key |
+| `POSTHOG_HOST` | `https://us.i.posthog.com` | No | PostHog host override |
+| `RESEARCH_GATEWAY_URL` / `RESEARCH_GATEWAY_KEY` / `RESEARCH_GATEWAY_KEY_FILE` | see Snapshot refresh | No | Research-gateway snapshot refresh |
+| `SNAPSHOT_REFRESH_INTERVAL_SECS` / `SNAPSHOT_FILE` / `SNAPSHOT_ADMIN_TOKEN` | see Snapshot refresh | No | Snapshot persistence and admin trigger |
+
+Variable names only above — never commit values. `/status` reports presence labels, never secret values.
 
 ## Snapshot refresh (research gateway)
 
@@ -255,6 +309,10 @@ docker run --rm -p 4020:4020 -e PAY_TO=0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7
 
 The Docker image is multi-stage (`rust:1-slim` builder, `debian:bookworm-slim` runtime), runs as a non-root `rackcite` user, listens on port `4020`, and bundles `data/quotes.json` for fallback pricing. Mount a writable volume at `/app/data` if you want receipts to persist across container restarts.
 
+## Architecture
+
+One Rust binary serves UI, JSON API, and the x402 paid endpoint. Modules: `main.rs` (router/handlers/OpenAPI), `ui.rs` (server-rendered premium UI + embedded owner assets), `compare.rs` (comparable-only ranking, hashes, live RunPod + curated fallback, replay), `gateway.rs` (research-gateway snapshot refresh), `x402.rs` (challenge + facilitator verify/settle), `receipts.rs` (atomic file-backed store), `perks.rs`, `inference.rs`, `analytics.rs`. Full diagram and data flow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). API reference: [docs/API.md](docs/API.md) and live [`/docs`](https://rackcite.sieralabs.com/docs).
+
 ## Limitations
 
 - **Quote freshness and availability:** Live RunPod public pricing is attempted with a short timeout. Non-RunPod rows come from research-gateway evidence (`sourceType: gateway-evidence`) when refreshed, otherwise a curated snapshot (RunPod Secure/Community, Vast.ai, Lambda, checked 2026-12-24). Always inspect `sourceType`, `sourceUrl`, `checkedAt`, `sourcePassage`, `snapshotHash`, and `evidenceId` (when present) per quote row.
@@ -266,3 +324,7 @@ The Docker image is multi-stage (`rust:1-slim` builder, `debian:bookworm-slim` r
 - **Inference passes not wired into quotes:** LLM extraction and exception passes are non-authoritative and currently standalone (`run_inference` is not called by `/api/quote`); quoted prices always come from `compare_quotes`, never from an LLM.
 
 > Receipt storage is single-writer by design: run one RackCite process per RECEIPTS_FILE. The curated quote snapshot is embedded in the binary, so mounting a writable receipts directory never removes fallback pricing.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
