@@ -469,6 +469,7 @@ fn layout_with_viewer(
     let nav = [
         ("/console", "Console"),
         ("/pricing", "Pricing"),
+        ("/accuracy", "Accuracy"),
         ("/dashboard", "Dashboard"),
         ("/fixing", "Fixing"),
         ("/receipts", "Receipts"),
@@ -1605,6 +1606,165 @@ pub(crate) fn perks_page(status: &Value, accuracy: &Value, viewer: Option<&PageV
         "",
         "Honest environment-presence status for RPC, inference, analytics, and research-gateway integrations.",
         "perks-page",
+        &content,
+        viewer,
+    )
+}
+
+pub(crate) fn accuracy_error_page(viewer: Option<&PageViewer>) -> String {
+    let content = r##"<section class="page-head">
+  <span class="eyebrow">Verdict accuracy · unavailable</span>
+  <h1>Verdict accuracy log could not be read</h1>
+  <p class="lead">RackCite could not read <code>VERDICT_ACCURACY_FILE</code>. No accuracy, counts, or chain validity are claimed while the log is unreadable. Retry shortly; JSON clients receive HTTP 500 <code>verdict_accuracy_unavailable</code> from <a class="text-link" href="/api/verdict-accuracy">/api/verdict-accuracy</a>.</p>
+</section>"##;
+    layout_with_viewer(
+        "Verdict accuracy unavailable — RackCite",
+        "/accuracy",
+        "Verdict accuracy log unavailable error page.",
+        "accuracy-page",
+        content,
+        viewer,
+    )
+}
+
+pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> String {
+    let snapshot_count = summary.get("snapshotCount").and_then(Value::as_u64).unwrap_or(0);
+    let recheck_count = summary.get("recheckCount").and_then(Value::as_u64).unwrap_or(0);
+    let holds_count = summary.get("holdsCount").and_then(Value::as_u64).unwrap_or(0);
+    let interval = summary.get("intervalSecs").and_then(Value::as_u64).unwrap_or(3600);
+    let chain_valid = summary.get("chainValid").and_then(Value::as_bool).unwrap_or(false);
+    let chain_badge = if chain_valid {
+        "<span class=\"badge badge-lime\">chain valid</span>".to_string()
+    } else {
+        "<span class=\"badge freshness-stale\">chain invalid</span>".to_string()
+    };
+    let accuracy_html = match (
+        summary.get("accuracyPct").and_then(Value::as_f64),
+        summary.get("accuracy").and_then(Value::as_f64),
+    ) {
+        (Some(pct), Some(frac)) => format!(
+            "<strong class=\"mono\">{pct:.2}%</strong> <span class=\"muted\">({holds}/{total} holding · ratio {frac:.4})</span>",
+            pct = pct,
+            holds = holds_count,
+            total = recheck_count,
+            frac = frac,
+        ),
+        _ => "<strong class=\"mono\">Not measured yet</strong> <span class=\"muted\">(null until the first recheck)</span>".to_string(),
+    };
+    let history_begins = summary
+        .get("historyBeginsAt")
+        .and_then(Value::as_str)
+        .unwrap_or("—");
+
+    let records = summary
+        .get("records")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let table_html = if records.is_empty() {
+        format!(
+            r##"<div class="empty-state"><strong>No verdict snapshots recorded yet</strong><p>The periodic job records the first snapshot on its next tick (every {interval} seconds), then rechecks the same query later. History starts from zero — nothing is backfilled or fabricated, so accuracy stays null until a real snapshot/recheck pair exists.</p></div>"##,
+            interval = interval
+        )
+    } else {
+        let mut rows = String::new();
+        for r in records.iter().rev() {
+            let kind = str_at(r, "kind");
+            let quoted_provider = r.get("provider").and_then(Value::as_str).unwrap_or("—");
+            let quoted_price = r
+                .get("pricePerHourUsd")
+                .and_then(Value::as_f64)
+                .map(|p| format!("${p:.2}/h"))
+                .unwrap_or_else(|| "—".to_string());
+            let recheck_provider = r.get("recheckProvider").and_then(Value::as_str);
+            let recheck_price = r.get("recheckPricePerHourUsd").and_then(Value::as_f64);
+            let recheck_html = match (recheck_provider, recheck_price) {
+                (Some(p), Some(price)) => format!("{} at ${:.2}/h", esc(p), price),
+                (Some(p), None) => esc(p),
+                _ if kind == "recheck" => "No comparable quote".to_string(),
+                _ => "Pending recheck".to_string(),
+            };
+            let holds_html = match r.get("stillHolds").and_then(Value::as_bool) {
+                Some(true) => "<span class=\"badge badge-lime\">holds</span>".to_string(),
+                Some(false) => "<span class=\"badge freshness-stale\">changed</span>".to_string(),
+                None => "<span class=\"muted\">—</span>".to_string(),
+            };
+            let delta_html = r
+                .get("priceDeltaUsd")
+                .and_then(Value::as_f64)
+                .map(|d| format!("{}{:.2}", if d > 0.0 { "+$" } else if d < 0.0 { "-$" } else { "$" }, d.abs()))
+                .unwrap_or_else(|| "—".to_string());
+            let source_type = r.get("sourceType").and_then(Value::as_str).unwrap_or("—");
+            let fstatus = r
+                .pointer("/freshness/status")
+                .and_then(Value::as_str)
+                .unwrap_or("—");
+            let hash = str_at(r, "hash");
+            let hash_short: String = hash.chars().take(12).collect();
+            let quoted_html = format!("{} at {}", esc(quoted_provider), esc(&quoted_price));
+            rows.push_str(&format!(
+                "<tr><td data-label=\"Recorded\" class=\"mono small-mono wrap-anywhere\">{at}</td><td data-label=\"Kind\" class=\"mono\">{kind}</td><td data-label=\"Query\" class=\"mono\">{gpu} · {variant} · {billing} · {hours}h</td><td data-label=\"Quoted\">{quoted}</td><td data-label=\"Recheck\">{recheck}</td><td data-label=\"Holds\">{holds}</td><td data-label=\"Price delta\" class=\"mono\">{delta}</td><td data-label=\"Source / freshness\" class=\"mono small-mono\">{src} · {fstatus}</td><td data-label=\"Hash\" class=\"mono small-mono\" title=\"{hash}\">{hash_short}…</td></tr>",
+                at = esc(str_at(r, "recordedAt")),
+                kind = esc(kind),
+                gpu = esc(str_at(r, "gpu")),
+                variant = esc(str_at(r, "variant")),
+                billing = esc(str_at(r, "billing")),
+                hours = r.get("hours").and_then(Value::as_u64).unwrap_or(0),
+                quoted = quoted_html,
+                recheck = recheck_html,
+                holds = holds_html,
+                delta = esc(&delta_html),
+                src = esc(source_type),
+                fstatus = esc(fstatus),
+                hash = esc(hash),
+                hash_short = esc(&hash_short),
+            ));
+        }
+        format!(
+            "<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Recorded</th><th>Kind</th><th>Query</th><th>Quoted</th><th>Recheck</th><th>Holds</th><th>Price delta</th><th>Source / freshness</th><th>Hash</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        )
+    };
+
+    let content = format!(
+        r##"<section class="page-head">
+  <span class="eyebrow">Verdict accuracy · starts from zero</span>
+  <h1>Did the quoted cheapest verdict still hold later?</h1>
+  <p class="lead">A periodic job snapshots the quoted cheapest comparable verdict (gpu, variant, billing, provider, price, timestamp, sourceType, freshness) and later rechecks the same query, recording whether the quoted cheapest still holds and the price delta. Records are append-only and SHA-256 hash-chained. Nothing is backfilled or invented.</p>
+  <p class="muted small-note">This is <strong>verdict accuracy</strong> (did quoted prices stay cheapest at recheck). It is distinct from <a class="text-link" href="/api/accuracy">/api/accuracy</a>, which reports inference parser/model accuracy.</p>
+</section>
+
+<section class="metric-strip receipt-stats" aria-label="Verdict accuracy counters">
+  <div class="panel mini-stat"><span>Snapshots</span><strong class="mono">{snapshots}</strong></div>
+  <div class="panel mini-stat"><span>Rechecks</span><strong class="mono">{rechecks}</strong></div>
+  <div class="panel mini-stat"><span>Still holds</span><strong class="mono">{holds}</strong></div>
+  <div class="panel mini-stat"><span>Chain</span><strong>{chain_badge}</strong></div>
+</section>
+
+<section class="section-block" aria-labelledby="va-metric-title">
+  <div class="section-heading"><div><span class="eyebrow">Measured from logged records only</span><h2 id="va-metric-title">Accuracy</h2></div><span class="badge mono">interval {interval}s</span></div>
+  <div class="panel"><p>{accuracy_html}</p><p class="muted small-note">History begins at <span class="mono">{history_begins}</span>. stillHolds means the same provider was still cheapest at the same price at recheck time; priceDeltaUsd is recheck price minus quoted price.</p></div>
+</section>
+
+<section class="section-block" aria-labelledby="va-log-title">
+  <div class="section-heading"><div><span class="eyebrow">Hash-chained log</span><h2 id="va-log-title">Records</h2></div><a class="text-link mono" href="/api/verdict-accuracy">/api/verdict-accuracy</a></div>
+  {table_html}
+</section>
+
+<div class="cta-row"><a class="btn btn-primary" href="/api/verdict-accuracy">Verdict accuracy JSON</a><a class="btn btn-secondary" href="/api/accuracy">Inference accuracy JSON</a><a class="btn btn-ghost" href="/console">Try console</a></div>"##,
+        snapshots = snapshot_count,
+        rechecks = recheck_count,
+        holds = holds_count,
+        chain_badge = chain_badge,
+        interval = interval,
+        accuracy_html = accuracy_html,
+        history_begins = esc(history_begins),
+        table_html = table_html,
+    );
+    layout_with_viewer(
+        "Verdict accuracy — RackCite",
+        "/accuracy",
+        "Verdict-accuracy log: periodic snapshot and recheck of the quoted cheapest verdict, hash-chained from zero with honest empty state.",
+        "accuracy-page",
         &content,
         viewer,
     )
