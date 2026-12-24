@@ -230,12 +230,19 @@ impl ActivityLog {
     }
 }
 
+/// Full-catalog fixing rows: one row per catalog variant that yields a
+/// comparable quote at fixing time. Variants with no comparable quote are
+/// absent (never invented, never carried forward silently).
 pub async fn compute_fixing_rows(cache: &QuoteCache) -> Vec<crate::fixing::FixingRow> {
-    let pairs: Vec<(String, String)> = TOP_VARIANTS
-        .iter()
-        .map(|(g, v)| (g.to_string(), v.to_string()))
-        .collect();
+    let pairs = crate::fixing::fixing_scope_pairs();
     let results = cache.compare_many(&pairs, 168).await;
+    fixing_rows_from_comparisons(&results)
+}
+
+/// Pure row builder for tests: skips variants without a comparable quote.
+pub fn fixing_rows_from_comparisons(
+    results: &[(String, String, Value)],
+) -> Vec<crate::fixing::FixingRow> {
     let mut rows = Vec::new();
     for (gpu, variant, comp) in results {
         if let Some(first) = comp.get("quotes").and_then(Value::as_array).and_then(|q| q.first()) {
@@ -244,8 +251,8 @@ pub async fn compute_fixing_rows(cache: &QuoteCache) -> Vec<crate::fixing::Fixin
             if !provider.is_empty() {
                 if let Some(p) = price.filter(|x| x.is_finite() && *x > 0.0) {
                     rows.push(crate::fixing::FixingRow {
-                        gpu,
-                        variant,
+                        gpu: gpu.clone(),
+                        variant: variant.clone(),
                         provider: provider.to_string(),
                         price_per_hour_usd: p,
                         total_168h: first
@@ -512,6 +519,63 @@ mod tests {
         assert_eq!(fetches_a.load(Ordering::SeqCst), 1, "same-key miss must fetch once");
         assert_eq!(fetches_b.load(Ordering::SeqCst), 1, "different-key miss must fetch once");
         assert!(cache.inner.inflight.lock().await.is_empty(), "idle in-flight locks pruned");
+    }
+
+    #[test]
+    fn fixing_rows_skip_variants_without_comparable_quotes_and_never_invent() {
+        let results = vec![
+            (
+                "H100".to_string(),
+                "SXM".to_string(),
+                json!({"quotes": [{"provider": "RunPod Community", "pricePerHourUsd": 2.69, "totalUsd": 451.92, "checkedAt": "2026-12-25T00:00:00Z"}]}),
+            ),
+            ("GH200".to_string(), "standard".to_string(), json!({"quotes": []})),
+            ("A10".to_string(), "standard".to_string(), json!({"quotes": [], "rejectedQuotes": []})),
+            (
+                "L40".to_string(),
+                "standard".to_string(),
+                json!({"quotes": [{"provider": "Hyperstack", "pricePerHourUsd": 1.0, "totalUsd": 168.0, "checkedAt": "2026-12-25T00:00:00Z"}]}),
+            ),
+        ];
+        let rows = fixing_rows_from_comparisons(&results);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].gpu, "H100");
+        assert_eq!(rows[1].gpu, "L40");
+        assert!(rows.iter().all(|r| r.provider != "GH200" && r.provider != "A10"));
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live RunPod and Vast.ai public APIs; run manually for full-catalog sweep load measurement"]
+    async fn measure_full_catalog_sweep_load() {
+        crate::compare::reset_live_call_counters();
+        let cache = QuoteCache::new(Duration::from_secs(60));
+        let started = Instant::now();
+        let rows = compute_fixing_rows(&cache).await;
+        let first_ms = started.elapsed().as_millis();
+        let runpod = crate::compare::live_runpod_calls();
+        let vast = crate::compare::live_vast_calls();
+        let started_cached = Instant::now();
+        let rows_cached = compute_fixing_rows(&cache).await;
+        let cached_ms = started_cached.elapsed().as_millis();
+        let runpod_cached = crate::compare::live_runpod_calls();
+        let vast_cached = crate::compare::live_vast_calls();
+        println!(
+            "full_catalog_sweep pairs=50 rows={} wall_ms={} runpod_calls={} vast_calls={} total_upstream_calls={} cached_wall_ms={} cached_extra_upstream_calls={}",
+            rows.len(),
+            first_ms,
+            runpod,
+            vast,
+            runpod + vast,
+            cached_ms,
+            (runpod_cached + vast_cached) - (runpod + vast)
+        );
+        assert_eq!(crate::fixing::fixing_scope_pairs().len(), 50);
+        assert!(runpod <= 46, "runpod calls {runpod}");
+        assert!(vast <= 34, "vast calls {vast}");
+        assert!(!rows.is_empty());
+        assert_eq!(rows.len(), rows_cached.len());
+        assert_eq!(runpod_cached, runpod, "second sweep within 60s TTL must reuse cache");
+        assert_eq!(vast_cached, vast, "second sweep within 60s TTL must reuse cache");
     }
 
     #[tokio::test]
