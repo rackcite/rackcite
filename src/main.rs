@@ -1,3 +1,4 @@
+mod analytics;
 mod compare;
 mod inference;
 mod perks;
@@ -137,6 +138,7 @@ fn combined_status_json() -> Value {
     let mut body = perks::status_json();
     if let Value::Object(ref mut map) = body {
         map.insert("inference".to_string(), inference::status_json());
+        map.insert("analytics".to_string(), analytics::status_json());
     }
     body
 }
@@ -161,6 +163,7 @@ async fn not_found() -> impl IntoResponse {
 }
 
 async fn preview() -> impl IntoResponse {
+    analytics::capture("quote_preview", json!({"$lib": "rackcite-rust"}));
     Json(preview_json(&rfc3339_now()))
 }
 
@@ -290,6 +293,7 @@ async fn quote(
         .get("payment-signature")
         .and_then(|v| v.to_str().ok());
     let Some(signature_header) = signature_header else {
+        analytics::capture("quote_challenge_402", json!({"gpu": params.gpu, "variant": params.variant, "billing": params.billing, "hours": params.hours}));
         return payment_required_response(challenge);
     };
 
