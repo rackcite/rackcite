@@ -283,6 +283,7 @@ pub async fn build_live_feed(
             "pricePerHourUsd": price,
             "total168h": first.get("totalUsd").cloned().unwrap_or(Value::Null),
             "checkedAt": first.get("checkedAt").cloned().unwrap_or(Value::Null),
+            "freshness": first.get("freshness").cloned().unwrap_or(Value::Null),
             "deltaVsPrevFixingPct": delta_pct,
         }));
     }

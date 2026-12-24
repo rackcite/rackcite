@@ -39,6 +39,98 @@ fn default_source_type() -> String {
     "curated".to_string()
 }
 
+/// Freshness SLA thresholds.
+/// - live-api rows older than 60 minutes are stale and excluded from ranking/verdict.
+/// - curated rows older than 7 days are labelled curated with their checked date;
+///   curated rows older than 30 days are excluded entirely.
+pub const LIVE_ROW_MAX_AGE_SECS: i64 = 3_600;
+pub const CURATED_LABEL_THRESHOLD_SECS: i64 = 7 * 86_400;
+pub const CURATED_MAX_AGE_SECS: i64 = 30 * 86_400;
+const UNPARSEABLE_AGE_SECS: i64 = 9_999_999_999;
+
+fn is_live_source_type(source_type: &str) -> bool {
+    source_type.eq_ignore_ascii_case("live-api")
+        || source_type.eq_ignore_ascii_case("gateway-evidence")
+}
+
+fn checked_age_seconds(checked_at: &str, now_unix: i64) -> i64 {
+    match crate::fixing::rfc3339_to_unix(checked_at) {
+        Some(ts) => (now_unix - ts).max(0),
+        None => UNPARSEABLE_AGE_SECS,
+    }
+}
+
+/// Freshness object for a quote row:
+/// `{status, ageSeconds, thresholdSeconds, sourceType, checkedAt, checkedDate}`
+/// - sourceType: `live-api` for stored `live-api`/`gateway-evidence` rows, else `curated`.
+/// - live-api: status `fresh` when ageSeconds <= 3600, otherwise `stale` (excluded).
+/// - curated: status `curated`; thresholdSeconds is the 7-day label threshold
+///   (rows older than that are still labelled curated with checkedDate);
+///   `maxAgeSeconds` is the 30-day exclusion limit.
+pub fn row_freshness(row: &QuoteRow, now_unix: i64) -> Value {
+    let live = is_live_source_type(&row.source_type);
+    let source_type = if live { "live-api" } else { "curated" };
+    let age = checked_age_seconds(&row.checked_at, now_unix);
+    let (status, threshold) = if live {
+        (
+            if age <= LIVE_ROW_MAX_AGE_SECS {
+                "fresh"
+            } else {
+                "stale"
+            },
+            LIVE_ROW_MAX_AGE_SECS,
+        )
+    } else {
+        ("curated", CURATED_LABEL_THRESHOLD_SECS)
+    };
+    let checked_date = row.checked_at.get(..10).unwrap_or(&row.checked_at);
+    let mut obj = json!({
+        "status": status,
+        "ageSeconds": age,
+        "thresholdSeconds": threshold,
+        "sourceType": source_type,
+        "checkedAt": row.checked_at,
+        "checkedDate": checked_date,
+    });
+    if !live {
+        obj["maxAgeSeconds"] = json!(CURATED_MAX_AGE_SECS);
+    }
+    obj
+}
+
+/// Returns the exclusion reason when a row violates the freshness SLA.
+pub fn freshness_exclusion_reason(row: &QuoteRow, now_unix: i64) -> Option<String> {
+    let live = is_live_source_type(&row.source_type);
+    let age = checked_age_seconds(&row.checked_at, now_unix);
+    if live && age > LIVE_ROW_MAX_AGE_SECS {
+        return Some(format!(
+            "live-api row stale: age {age}s exceeds {LIVE_ROW_MAX_AGE_SECS}s threshold (checkedAt {})",
+            row.checked_at
+        ));
+    }
+    if !live && age > CURATED_MAX_AGE_SECS {
+        return Some(format!(
+            "curated row older than 30 days: age {age}s exceeds {CURATED_MAX_AGE_SECS}s maximum (checkedAt {})",
+            row.checked_at
+        ));
+    }
+    None
+}
+
+/// True when a comparison contains at least one fresh live-api row in its ranking.
+pub fn comparison_has_fresh_live_row(comparison: &Value) -> bool {
+    comparison
+        .get("quotes")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter().any(|row| {
+                row.pointer("/freshness/sourceType").and_then(Value::as_str) == Some("live-api")
+                    && row.pointer("/freshness/status").and_then(Value::as_str) == Some("fresh")
+            })
+        })
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Deserialize)]
 struct CuratedFile {
     quotes: Vec<QuoteRow>,
@@ -58,6 +150,7 @@ struct ScoredQuote {
     source_passage_kind: String,
     evidence_id: Option<String>,
     request_id: Option<String>,
+    freshness: Value,
 }
 
 /// Overlay refreshed/live rows over curated rows by (provider, gpu, variant, billing),
@@ -283,6 +376,11 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
     notes.push(format!(
         "Curated rows are point-in-time snapshots checked {CURATED_CHECKED_DATE} (Lambda 1x GPU rows checked 2026-12-24T13:50:00Z), not live quotes; confirm current rates and availability on each sourceUrl before renting."
     ));
+    notes.push(format!(
+        "Freshness SLA: live-api rows older than {} minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with their checked date and excluded entirely after {} days.",
+        LIVE_ROW_MAX_AGE_SECS / 60,
+        CURATED_MAX_AGE_SECS / 86_400
+    ));
     notes.push(
         "Marketplace pricing (RunPod Community, Vast.ai) varies by host, location, uptime/reliability and supply. Live Vast.ai rows are the cheapest verified 1x GPU listing matching the RAM filter at check time; gateway-refreshed Vast.ai rows are Aliteq typical rates; curated Vast.ai rows are point-in-time snapshots. Lambda rows are curated snapshots (or gateway H100 evidence). Totals cover GPU time only and exclude storage, network egress and taxes."
             .to_string(),
@@ -312,6 +410,7 @@ pub fn build_comparison(
     let mut comparable: Vec<ScoredQuote> = Vec::new();
     let mut rejected_quotes: Vec<Value> = Vec::new();
     let mut skipped_other_gpu = 0usize;
+    let now_unix = crate::fixing::rfc3339_to_unix(generated_at).unwrap_or(0);
 
     for row in candidates {
         let gpu_matches = row.gpu.eq_ignore_ascii_case(gpu);
@@ -320,6 +419,7 @@ pub fn build_comparison(
             continue;
         }
 
+        let freshness = row_freshness(&row, now_unix);
         let mut reasons = Vec::new();
         if !row.variant.eq_ignore_ascii_case(variant) {
             reasons.push(format!("variant {} != {}", row.variant, variant));
@@ -329,6 +429,9 @@ pub fn build_comparison(
         }
         if !row.price_per_hour_usd.is_finite() || row.price_per_hour_usd <= 0.0 {
             reasons.push(format!("invalid price {}", row.price_per_hour_usd));
+        }
+        if let Some(reason) = freshness_exclusion_reason(&row, now_unix) {
+            reasons.push(reason);
         }
 
         let price_cents = (row.price_per_hour_usd * 100.0).round() as i64;
@@ -374,6 +477,7 @@ pub fn build_comparison(
                 "snapshotHashAlgorithm": "sha256",
                 "comparable": false,
                 "rejectionReasons": reasons,
+                "freshness": freshness,
             });
             if let Some(ev) = row.evidence_id {
                 obj["evidenceId"] = json!(ev);
@@ -399,6 +503,7 @@ pub fn build_comparison(
             source_passage_kind,
             evidence_id: row.evidence_id,
             request_id: row.request_id,
+            freshness,
         });
     }
 
@@ -419,6 +524,16 @@ pub fn build_comparison(
         .first()
         .map(|q| Value::String(q.provider.clone()))
         .unwrap_or(Value::Null);
+    let cheapest_freshness: Value = comparable
+        .first()
+        .map(|q| q.freshness.clone())
+        .unwrap_or(Value::Null);
+    let fresh_live_row_count = comparable
+        .iter()
+        .filter(|q| {
+            q.freshness["sourceType"] == "live-api" && q.freshness["status"] == "fresh"
+        })
+        .count();
 
     let savings_usd = if let (Some(first), Some(last)) = (comparable.first(), comparable.last()) {
         (last.total_cents - first.total_cents) as f64 / 100.0
@@ -459,6 +574,7 @@ pub fn build_comparison(
                 "snapshotHash": hash,
                 "snapshotHashAlgorithm": "sha256",
                 "comparable": true,
+                "freshness": q.freshness,
             });
             if let Some(ev) = q.evidence_id {
                 obj["evidenceId"] = json!(ev);
@@ -480,6 +596,8 @@ pub fn build_comparison(
         "rejectedQuotes": rejected_quotes,
         "cheapestProvider": cheapest_provider,
         "savingsVsMostExpensiveUsd": savings_usd,
+        "freshness": cheapest_freshness,
+        "freshLiveRowCount": fresh_live_row_count,
         "notes": notes,
     })
 }
@@ -1184,7 +1302,7 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_eq!(q["snapshotHashAlgorithm"], "sha256");
-        assert!(q["sourcePassage"].as_str().unwrap().len() > 0);
+        assert!(!q["sourcePassage"].as_str().unwrap().is_empty());
         assert!(!q["sourcePassageKind"].as_str().unwrap().is_empty());
 
         let price_cents = (q["pricePerHourUsd"].as_f64().unwrap() * 100.0).round() as i64;
@@ -1254,7 +1372,7 @@ mod tests {
         assert_eq!(rejected.len(), 2);
         for r in rejected {
             assert_eq!(r["comparable"], false);
-            assert!(r["rejectionReasons"].as_array().unwrap().len() >= 1);
+            assert!(!r["rejectionReasons"].as_array().unwrap().is_empty());
             assert_valid_hash(r);
         }
 
@@ -1417,6 +1535,7 @@ mod tests {
         ];
         let mut fresh = row("Lambda", "H100", "sxm", "ON-DEMAND", 4.59);
         fresh.source_type = "gateway-evidence".to_string();
+        fresh.checked_at = "2026-12-24T12:00:00Z".to_string();
         fresh.evidence_id = Some("ev_123".to_string());
         fresh.request_id = Some("req_123".to_string());
         let extra = row("NewCo", "H100", "SXM", "on-demand", 3.0);
@@ -1467,5 +1586,199 @@ mod tests {
         h100_only = overlay_rows(&h100_only, &[other_gpu]);
         assert_eq!(h100_only.len(), 2);
         assert_eq!(h100_only[0].gpu, "H100");
+    }
+
+    fn row_at(source_type: &str, checked_at: &str, price: f64) -> QuoteRow {
+        let mut r = row("FreshnessHost", "H100", "SXM", "on-demand", price);
+        r.source_type = source_type.to_string();
+        r.checked_at = checked_at.to_string();
+        r
+    }
+
+    #[test]
+    fn live_api_freshness_boundary_exactly_60_minutes() {
+        // Exactly 60 minutes old is still fresh and included.
+        let at_threshold = row_at("live-api", "2026-12-24T11:00:00Z", 2.50);
+        let out = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![at_threshold],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert_eq!(out["quotes"].as_array().unwrap().len(), 1);
+        assert_eq!(out["quotes"][0]["freshness"]["status"], "fresh");
+        assert_eq!(out["quotes"][0]["freshness"]["sourceType"], "live-api");
+        assert_eq!(out["quotes"][0]["freshness"]["ageSeconds"], 3600);
+        assert_eq!(out["quotes"][0]["freshness"]["thresholdSeconds"], 3600);
+        assert_eq!(out["freshLiveRowCount"], 1);
+        assert!(comparison_has_fresh_live_row(&out));
+
+        // One second past 60 minutes is stale and excluded from ranking/verdict.
+        let stale = row_at("live-api", "2026-12-24T10:59:59Z", 1.00);
+        let out = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![stale],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert!(out["quotes"].as_array().unwrap().is_empty());
+        assert!(out["cheapestProvider"].is_null());
+        assert_eq!(out["freshLiveRowCount"], 0);
+        assert!(!comparison_has_fresh_live_row(&out));
+        let rejected = out["rejectedQuotes"].as_array().unwrap();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["freshness"]["status"], "stale");
+        assert_eq!(rejected[0]["freshness"]["ageSeconds"], 3601);
+        assert!(rejected[0]["rejectionReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("live-api row stale")));
+    }
+
+    #[test]
+    fn stale_live_row_is_excluded_while_fresh_live_row_ranks() {
+        let candidates = vec![
+            row_at("live-api", "2026-12-24T10:00:00Z", 0.50), // 2h old -> stale, cheaper
+            row_at("live-api", "2026-12-24T11:30:00Z", 3.00), // 30m old -> fresh
+        ];
+        let out = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            candidates,
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        let quotes = out["quotes"].as_array().unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0]["pricePerHourUsd"], 3.0);
+        assert_eq!(quotes[0]["freshness"]["status"], "fresh");
+        assert_eq!(out["cheapestProvider"], "FreshnessHost");
+        assert_eq!(out["freshLiveRowCount"], 1);
+    }
+
+    #[test]
+    fn curated_freshness_boundaries_7d_and_30d() {
+        // Exactly 7 days: still curated, age == threshold (not older).
+        let at_7d = row_at("curated", "2026-12-17T12:00:00Z", 2.00);
+        let out = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![at_7d],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        let f = &out["quotes"][0]["freshness"];
+        assert_eq!(f["status"], "curated");
+        assert_eq!(f["sourceType"], "curated");
+        assert_eq!(f["ageSeconds"], 7 * 86_400);
+        assert_eq!(f["thresholdSeconds"], 7 * 86_400);
+        assert_eq!(f["checkedDate"], "2026-12-17");
+        assert_eq!(f["maxAgeSeconds"], 30 * 86_400);
+
+        // 7 days + 1 second: still included, labelled curated with checkedDate.
+        let over_7d = row_at("curated", "2026-12-17T11:59:59Z", 2.00);
+        let out = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![over_7d],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert_eq!(out["quotes"].as_array().unwrap().len(), 1);
+        let f = &out["quotes"][0]["freshness"];
+        assert_eq!(f["status"], "curated");
+        assert_eq!(f["ageSeconds"], 7 * 86_400 + 1);
+        assert_eq!(f["checkedDate"], "2026-12-17");
+
+        // Exactly 30 days: still included.
+        let at_30d = row_at("curated", "2026-11-24T12:00:00Z", 2.00);
+        let out = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![at_30d],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert_eq!(out["quotes"].as_array().unwrap().len(), 1);
+        assert_eq!(out["quotes"][0]["freshness"]["ageSeconds"], 30 * 86_400);
+
+        // 30 days + 1 second: excluded entirely.
+        let over_30d = row_at("curated", "2026-11-24T11:59:59Z", 2.00);
+        let out = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![over_30d],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert!(out["quotes"].as_array().unwrap().is_empty());
+        assert!(out["cheapestProvider"].is_null());
+        assert_eq!(out["freshness"], Value::Null);
+        let rejected = out["rejectedQuotes"].as_array().unwrap();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["freshness"]["ageSeconds"], 30 * 86_400 + 1);
+        assert!(rejected[0]["rejectionReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("curated row older than 30 days")));
+    }
+
+    #[test]
+    fn paid_refusal_helper_requires_fresh_live_row() {
+        // Curated-only comparison: paid verdict must refuse.
+        let curated = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![row_at("curated", "2026-12-24T12:00:00Z", 2.00)],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert!(!comparison_has_fresh_live_row(&curated));
+        assert_eq!(curated["quotes"][0]["freshness"]["status"], "curated");
+
+        // Stale gateway-evidence row is excluded, so still no fresh live row.
+        let stale = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![row_at("gateway-evidence", "2026-12-24T10:00:00Z", 2.00)],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert!(!comparison_has_fresh_live_row(&stale));
+
+        // Fresh gateway-evidence row counts as live-api fresh.
+        let fresh = build_comparison(
+            "H100",
+            1,
+            "SXM",
+            "on-demand",
+            vec![row_at("gateway-evidence", "2026-12-24T11:30:00Z", 2.00)],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert!(comparison_has_fresh_live_row(&fresh));
+        assert_eq!(fresh["quotes"][0]["freshness"]["sourceType"], "live-api");
     }
 }

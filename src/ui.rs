@@ -367,6 +367,37 @@ fn external_source_link(url: &str) -> String {
     )
 }
 
+fn freshness_badge(freshness: &Value) -> String {
+    let status = str_at(freshness, "status");
+    if status.is_empty() {
+        return String::new();
+    }
+    let source = str_at(freshness, "sourceType");
+    let checked_at = str_at(freshness, "checkedAt");
+    let checked_date = str_at(freshness, "checkedDate");
+    let age = freshness.get("ageSeconds").and_then(Value::as_i64).unwrap_or(0);
+    let threshold = freshness
+        .get("thresholdSeconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let label = match status {
+        "fresh" => format!("Fresh · {source} · checked {checked_at}"),
+        "stale" => format!("Stale · {source} · excluded"),
+        "curated" if threshold > 0 && age > threshold => {
+            format!("Curated · older than 7 days · checked {checked_date}")
+        }
+        "curated" => format!("Curated · checked {checked_date}"),
+        other => format!("{other} · {source}"),
+    };
+    format!(
+        "<span class=\"badge freshness-badge freshness-{cls}\" data-freshness-status=\"{status}\" data-freshness-source=\"{source}\">{label}</span>",
+        cls = esc(status),
+        status = esc(status),
+        source = esc(source),
+        label = esc(&label)
+    )
+}
+
 fn status_pill(status: &str) -> String {
     let modifier = match status {
         "configured" | "settled" | "ok" => "positive",
@@ -585,6 +616,7 @@ pub(crate) fn landing_page(
     <span class="badge badge-lime">Verdict</span>
   </div>
   <p class="snapshot-label">Example snapshot · checked {date} · not a live quote</p>
+  <div class="freshness-row">{freshness_badge}</div>
   <div class="verdict-metrics">
     <div class="metric"><span class="metric-label">Hourly rate</span><strong class="metric-value lime mono">{rate}<small>/h</small></strong><span class="metric-sub">{winner}</span></div>
     <div class="metric"><span class="metric-label">Total for {hours} hours</span><strong class="metric-value mono">{total}</strong><span class="metric-sub">{variant} · {billing}</span></div>
@@ -610,6 +642,7 @@ pub(crate) fn landing_page(
                 savings = savings,
                 verbatim = esc(str_at(replay, "verdict")),
                 quote_href = esc(&quote_href),
+                freshness_badge = freshness_badge(&replay["freshness"]),
             );
             let bar = format!(
                 r##"<div class="mobile-verdict" role="region" aria-label="Example verdict summary">
@@ -1155,6 +1188,20 @@ pub(crate) fn render_preview_result(
         let checked_at = str_at(verdict, "checkedAt");
         let source_type = str_at(verdict, "sourceType");
         let generated_at = str_at(preview, "generatedAt");
+        let freshness = &verdict["freshness"];
+        let freshness_html = freshness_badge(freshness);
+        let freshness_status = str_at(freshness, "status");
+        let freshness_source = str_at(freshness, "sourceType");
+        let freshness_age = freshness
+            .get("ageSeconds")
+            .and_then(Value::as_i64)
+            .map(|n| format!("{n}s"))
+            .unwrap_or_else(|| "—".to_string());
+        let freshness_threshold = freshness
+            .get("thresholdSeconds")
+            .and_then(Value::as_i64)
+            .map(|n| format!("{n}s"))
+            .unwrap_or_else(|| "—".to_string());
         format!(
             r##"<section class="panel preview-panel" data-verdict-key="{verdict_key}" aria-labelledby="preview-heading">
     <div class="preview-head">
@@ -1162,6 +1209,7 @@ pub(crate) fn render_preview_result(
       <span class="badge mono">{gpu} · {variant} · {hours}h · {billing}</span>
     </div>
     <p class="snapshot-label">Comparison result from the real quote engine — only the cheapest comparable row is shown in the free preview.</p>
+    <div class="freshness-row">{freshness_html}<span class="muted small-note">SLA: live-api rows fresh for 60 minutes; curated rows labelled with checked date and excluded after 30 days.</span></div>
     <div class="verdict-metrics">
       <div class="metric"><span class="metric-label">Hourly rate ($/h)</span><strong class="metric-value lime mono">{rate}<small>/h</small></strong><span class="metric-sub">Cheapest provider: {cheapest}</span></div>
       <div class="metric"><span class="metric-label">Total for {hours} hours</span><strong class="metric-value mono">{total}</strong><span class="metric-sub">{variant} · {billing}</span></div>
@@ -1176,6 +1224,7 @@ pub(crate) fn render_preview_result(
       <div><dt>Cheapest provider</dt><dd>{cheapest}</dd></div>
       <div><dt>checkedAt</dt><dd class="mono">{checked_at}</dd></div>
       <div><dt>sourceType</dt><dd class="mono">{source_type}</dd></div>
+      <div><dt>freshness</dt><dd class="mono">{freshness_status} · {freshness_age} / {freshness_threshold} · {freshness_source}</dd></div>
       <div><dt>generatedAt</dt><dd class="mono">{generated_at}</dd></div>
     </dl>
     <details class="evidence-details"><summary>Preview notes</summary><ul class="passage-list plain-list">{notes}</ul></details>
@@ -1194,6 +1243,11 @@ pub(crate) fn render_preview_result(
             checked_at = esc(checked_at),
             source_type = esc(source_type),
             generated_at = esc(generated_at),
+            freshness_html = freshness_html,
+            freshness_status = esc(freshness_status),
+            freshness_age = esc(&freshness_age),
+            freshness_threshold = esc(&freshness_threshold),
+            freshness_source = esc(freshness_source),
             notes = notes,
         )
     } else {
@@ -1570,10 +1624,10 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
         ("GET", "/receipts", "Free", "text/html or application/json", "Content-negotiated receipts page or unchanged {receipts:[...]} JSON; ?format=html / ?format=json override Accept."),
         ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),        ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
         ("GET", "/openapi.json", "Free", "application/json", "OpenAPI 3.1 machine-readable specification."),
-        ("GET", "/api/preview", "Free", "application/json", "Free limited preview JSON (limited: true): real cheapest comparable verdict and cheapest row only (provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable); full ranking, other provider prices, and source details locked."),
+        ("GET", "/api/preview", "Free", "application/json", "Free limited preview JSON (limited: true): real cheapest comparable verdict and cheapest row only (provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable, freshness); full ranking, other provider prices, and source details locked. Freshness SLA: live-api rows older than 60 minutes are stale and excluded; curated rows are labelled curated with checkedDate and excluded after 30 days."),
         ("GET", "/api/catalog", "Free", "application/json", "GPU and variant catalog ({gpus:[{gpu,variants:[{variant,memoryGb,liveProviders,curatedProviders}]}],count,variantCount,notes}); liveProviders lists live RunPod/Vast.ai mappings, curatedProviders lists sourced snapshot providers per gpu+variant, Lambda is curated-snapshot only where listed."),
         ("GET", "/api/replay", "Free", "application/json", "Deterministic 168h H100 SXM on-demand example snapshot checked 2026-12-24 with exact passages, hashes, rejectedQuotes, and proof links."),
-        ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED. Settled responses include receipt and PAYMENT-RESPONSE."),
+        ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED. Settled responses include receipt, freshness on verdict/rows, and PAYMENT-RESPONSE. Refuses with HTTP 503 no_fresh_live_rows before settlement when no fresh live-api row exists (not charged)."),
         ("GET", "/status", "Free", "application/json", "combined_status_json(): perk keys plus inference, analytics, and researchGateway (env presence only)."),
         ("GET", "/api/accuracy", "Free", "application/json", "Live accuracy_report(): deterministic baseline metrics and model status with modelAccuracy null until measured."),
         ("GET", "/health", "Free", "application/json", "Liveness check {\"ok\":true,\"service\":\"rackcite\"}."),
@@ -1608,6 +1662,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
         ("403", "csrf_rejected", "POST form missing or invalid CSRF token (_csrf field plus rackcite_csrf cookie for anonymous forms, or session-bound token when logged in)."),
         ("429", "rate_limited", "Login or signup rate limit exceeded (in-memory per-instance counter, resets on restart)."),
         ("503", "admin_not_configured", "POST /admin/refresh-snapshot called when SNAPSHOT_ADMIN_TOKEN is not configured on the server."),
+        ("503", "no_fresh_live_rows", "Paid GET /api/quote refused because no live-api price row fresher than 60 minutes exists. The payment signature was verified (non-charging) but settlement was never called, so charged:false and settlementAttempted:false; free /api/preview still shows labelled curated rows when available."),
         ("404", "not_found", "Unknown route; JSON body {error:\"not_found\", message:\"Route not found\"}."),
         ("500", "receipts_unavailable", "Receipt store could not be read on /receipts or /api/receipts (JSON returns this code; HTML Accept renders a 500 error page)."),
     ]
@@ -1775,6 +1830,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
       <li><strong>Lambda curated snapshots</strong> come from <code>https://lambda.com/pricing</code> (<code>sourceType: curated</code>, <code>sourcePassageKind: provider-page</code>): existing H100 SXM $4.89 / PCIe $3.79 rows, plus 1x GPU rows checked 2026-12-24T13:50:00Z for B200 SXM ($7.99), GH200 standard ($2.59), A100 SXM-40GB ($1.99), A100 PCIe-40GB ($1.99), A10 standard ($1.29), RTXA6000 standard ($1.09), and QuadroRTX6000 standard ($0.69). Lambda has no live API fetch here — these are point-in-time curated snapshots (and gateway-refreshed H100 SXM evidence when configured). Research-gateway refreshed rows overlay on <code>provider + gpu + variant + billing</code>; live RunPod and live Vast.ai rows also replace only matching <code>provider + gpu + variant + billing</code> rows. Their <code>checkedAt</code> and the gateway fields in <code>/status</code> (<code>refreshIntervalSecs</code>, <code>lastUpdatedAt</code>, <code>attempts</code>) report when content was pulled. Failed fetches are fail-soft and keep previous/curated rows. Totals cover GPU time only and exclude storage, egress, and taxes.</li>
       <li><strong>Curated-only models / variants:</strong> variants with neither <code>runpod_id</code> nor <code>vast_name</code> (<code>GH200 standard</code>, <code>A10 standard</code>, <code>A100 PCIe-40GB</code>) are curated-only (Lambda snapshot rows above). Variants with no matching live or sourced curated row return an empty ranked <code>quotes</code> array (<code>cheapestProvider: null</code>) rather than an invented price. Prices are never fabricated from catalog memory or GPU names.</li>
     </ul>
+    <p><strong>Freshness SLA and <code>freshness</code> field semantics:</strong> every preview verdict/row and paid quote row carries <code>freshness: {{"status", "ageSeconds", "thresholdSeconds", "sourceType", "checkedAt", "checkedDate"}}</code> (curated rows also carry <code>maxAgeSeconds</code>). <code>sourceType</code> is <code>live-api</code> for stored <code>live-api</code>/<code>gateway-evidence</code> rows and <code>curated</code> otherwise. Live-api rows with <code>ageSeconds &lt;= 3600</code> are <code>fresh</code>; older live-api rows are <code>stale</code> and excluded from ranking and verdict (they appear only in <code>rejectedQuotes</code> with the stale reason). Curated rows have <code>status: "curated"</code> and <code>thresholdSeconds: 604800</code> (7 days): rows older than 7 days stay included but are labelled curated with their <code>checkedDate</code> shown in the preview badge; curated rows older than 30 days (<code>maxAgeSeconds: 2592000</code>) are excluded entirely. If a paid <code>/api/quote</code> request has no fresh live-api row, RackCite explicitly refuses with HTTP 503 <code>no_fresh_live_rows</code> (<code>charged:false</code>, <code>settlementAttempted:false</code>). The facilitator signature verify step runs before the refusal, but settlement is never called, so no payment is charged. The free preview still returns labelled curated data when available.</p>
     <p>Live links: replay <a class="text-link" href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, unpaid mainnet quote challenge <a class="text-link mono wrap-anywhere" href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a> (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143 for 0.02 USDC; no mainnet payment claimed), receipts <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>.</p>
   </div>
 </section>
@@ -2760,6 +2816,11 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .chip-grid .badge { min-height: 44px; justify-content: center; padding: 6px 10px; font-size: .74rem; text-align: center; transition: border-color .16s ease, color .16s ease, background .16s ease; }
 .chip-grid .badge:hover { color: var(--lime); border-color: var(--lime-line); background: var(--lime-soft); }
 .badge-lime { color: var(--lime); border-color: var(--lime-line); background: var(--lime-soft); }
+.freshness-badge { font-weight: 600; }
+.freshness-fresh { color: var(--lime); border-color: var(--lime-line); background: var(--lime-soft); }
+.freshness-curated { color: #CFC5FF; border-color: rgba(131,110,249,.42); background: var(--violet-soft); }
+.freshness-stale { color: #FBBF24; border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.1); }
+.freshness-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 4px; }
 .badge-violet { color: #CFC5FF; border-color: rgba(131,110,249,.42); background: var(--violet-soft); letter-spacing: .08em; font-weight: 700; }
 .mini-badge { display: inline-flex; font-size: .68rem; color: var(--lime); background: var(--lime-soft); border: 1px solid var(--lime-line); padding: 2px 7px; border-radius: 6px; margin-top: 6px; width: fit-content; }
 .snapshot-label { margin-top: 12px; color: var(--muted); font-family: var(--mono); font-size: .8rem; }

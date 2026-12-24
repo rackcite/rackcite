@@ -1593,6 +1593,10 @@ pub(crate) fn preview_from_comparison(comparison: &Value, params: &QuoteParams) 
             ),
         };
 
+    let freshness = first
+        .and_then(|row| row.get("freshness"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let preview_quotes: Vec<Value> = first
         .map(|row| {
             vec![json!({
@@ -1602,6 +1606,7 @@ pub(crate) fn preview_from_comparison(comparison: &Value, params: &QuoteParams) 
                 "checkedAt": row.get("checkedAt").cloned().unwrap_or(Value::Null),
                 "sourceType": row.get("sourceType").cloned().unwrap_or(Value::Null),
                 "comparable": row.get("comparable").cloned().unwrap_or(json!(true)),
+                "freshness": freshness.clone(),
             })]
         })
         .unwrap_or_default();
@@ -1624,6 +1629,7 @@ pub(crate) fn preview_from_comparison(comparison: &Value, params: &QuoteParams) 
             params.gpu, params.variant, params.hours, params.billing
         ),
         "Paid GET /api/quote unlocks full sourced detail for 0.02 USDC (20000 atomic units) on eip155:143 via x402 v2.".to_string(),
+        "Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with their checked date and excluded entirely after 30 days. Paid /api/quote refuses with no_fresh_live_rows when no fresh live-api row exists.".to_string(),
         "Free GET /api/replay is a fixed example with exact passages/hashes.".to_string(),
     ];
     if quote_count == 0 {
@@ -1650,9 +1656,11 @@ pub(crate) fn preview_from_comparison(comparison: &Value, params: &QuoteParams) 
             "rejectedCount": rejected_count,
             "checkedAt": checked_at,
             "sourceType": source_type,
+            "freshness": freshness,
         },
         "cheapestProvider": cheapest_provider,
         "savingsVsMostExpensiveUsd": savings_usd,
+        "freshness": freshness,
         "quotes": preview_quotes,
         "locked": PREVIEW_LOCKED,
         "notes": notes,
@@ -1836,6 +1844,42 @@ async fn quote(
     let comparison =
         crate::compare::compare_quotes(&params.gpu, params.hours, &params.variant, &params.billing)
             .await;
+
+    // Freshness SLA: a paid verdict requires at least one fresh live-api row.
+    // Refuse explicitly here, before settlement: facilitator.verify only checks
+    // the payment signature, so no payment is charged when we return this error.
+    if !crate::compare::comparison_has_fresh_live_row(&comparison) {
+        analytics::capture(
+            "quote_refused_no_fresh_live_rows",
+            json!({
+                "gpu": params.gpu,
+                "variant": params.variant,
+                "billing": params.billing,
+                "hours": params.hours
+            }),
+        );
+        state
+            .activity
+            .record("quote-refused-stale", Some(&params.gpu), Some(&params.variant))
+            .await;
+        let refused = json!({
+            "error": "no_fresh_live_rows",
+            "code": "no_fresh_live_rows",
+            "message": format!(
+                "Paid verdict refused: no live-api price row fresher than 60 minutes is available for {} {} {}. No settlement was attempted and no payment was charged. The free preview still shows labelled curated rows when available.",
+                params.gpu, params.variant, params.billing
+            ),
+            "gpu": params.gpu,
+            "variant": params.variant,
+            "billing": params.billing,
+            "hours": params.hours,
+            "freshLiveRowCount": 0,
+            "charged": false,
+            "settlementAttempted": false,
+            "freshness": comparison.get("freshness").cloned().unwrap_or(Value::Null),
+        });
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(refused)).into_response();
+    }
 
     // Record a recoverable attempt before settling: a facilitator timeout does
     // not prove payment failed, so the attempt stays on record for reconciliation.
@@ -2259,7 +2303,7 @@ fn build_openapi_base() -> Value {
             "/api/preview": {
                 "get": {
                     "summary": "Free limited preview with the real cheapest verdict",
-                    "description": "Runs the same comparison engine as paid GET /api/quote and returns limited:true and redacted:false. Exposes the real cheapest comparable verdict plus at most one quotes row (only provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable). Full ranking, other provider prices, sourceUrl, sourcePassage, snapshotHash and rejectedQuotes detail are locked and omitted as keys. When no comparable quote exists, verdict price fields are null and quotes is empty.",
+                    "description": "Runs the same comparison engine as paid GET /api/quote and returns limited:true and redacted:false. Exposes the real cheapest comparable verdict plus at most one quotes row (only provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable, freshness). Full ranking, other provider prices, sourceUrl, sourcePassage, snapshotHash and rejectedQuotes detail are locked and omitted as keys. When no comparable quote exists, verdict price fields are null and quotes is empty. Freshness SLA: live-api rows older than 60 minutes (3600s) are stale and excluded from ranking/verdict; curated rows are labelled curated with checkedDate (older than 7 days still labelled curated with checked date) and excluded entirely after 30 days (2592000s). Every verdict/row carries freshness {status: fresh|stale|curated, ageSeconds, thresholdSeconds, sourceType: live-api|curated, checkedAt, checkedDate}; for curated rows thresholdSeconds is the 7-day label threshold and maxAgeSeconds is the 30-day exclusion limit.",
                     "parameters": quote_parameters_schema(),
                     "responses": {
                         "200": {
@@ -2281,11 +2325,11 @@ fn build_openapi_base() -> Value {
             "/api/quote": {
                 "get": {
                     "summary": "Comparable sourced GPU quote comparison (x402 v2 paid)", "x-payment-info": {"protocol":"x402","version":2,"scheme":"exact","network":"eip155:143","asset":"USDC","amount":"20000","priceUsdc":"0.02","discovery":"/.well-known/x402"},
-                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage) and snapshotHashAlgorithm. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
+                    "description": "Current sourced comparison for any catalog gpu/variant (live RunPod Secure/Community gated by cloud flags, live Vast.ai cheapest verified RAM-matched listing, Lambda curated snapshots, and gateway evidence where refreshed). Each accepted and rejected row includes sourcePassage, sourcePassageKind, snapshotHash (SHA-256 of provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage), snapshotHashAlgorithm, and freshness {status, ageSeconds, thresholdSeconds, sourceType, checkedAt, checkedDate}. Freshness SLA: live-api rows older than 60 minutes are stale and excluded from ranking/verdict; curated rows are labelled curated with checked date and excluded after 30 days. If no fresh live-api row exists, the paid verdict is explicitly refused with HTTP 503 {error:no_fresh_live_rows, charged:false, settlementAttempted:false}: the payment signature was verified but settlement was never called, so no payment is charged. Variants must belong to the selected gpu; default variant is per-GPU (H100 defaults to SXM).",
                     "parameters": quote_parameters_schema(),
                     "responses": {
                         "200": {
-                            "description": "Paid comparison with sourcePassage, snapshotHash and settlement receipt",
+                            "description": "Paid comparison with sourcePassage, snapshotHash, freshness and settlement receipt",
                             "headers": { "PAYMENT-RESPONSE": { "description": "Base64-encoded x402 settle result", "schema": { "type": "string" } } },
                         },
                         "400": { "description": "Invalid query parameters (invalid_parameters) or malformed PAYMENT-SIGNATURE (invalid_payment_signature)", "content": error_content },
@@ -2293,6 +2337,10 @@ fn build_openapi_base() -> Value {
                             "description": "x402 payment required (or payment failed verification/settlement; fails closed)",
                             "headers": { "PAYMENT-REQUIRED": { "description": "Base64-encoded payment requirements", "schema": { "type": "string" } } },
                             "content": { "application/json": { "schema": { "type": "object", "required": ["x402Version", "error", "resource", "accepts"], "properties": { "x402Version": { "type": "integer" }, "error": { "type": "string" }, "resource": { "type": "object" }, "accepts": { "type": "array", "items": { "type": "object" } } } } } },
+                        },
+                        "503": {
+                            "description": "Explicit paid refusal when no fresh live-api row exists: no_fresh_live_rows. Settlement is not called, so no payment is charged (facilitator.verify is a non-charging signature check).",
+                            "content": { "application/json": { "schema": { "type": "object", "required": ["error", "code", "charged", "settlementAttempted"], "properties": { "error": { "type": "string", "const": "no_fresh_live_rows" }, "code": { "type": "string", "const": "no_fresh_live_rows" }, "message": { "type": "string" }, "charged": { "type": "boolean", "const": false }, "settlementAttempted": { "type": "boolean", "const": false }, "freshness": { "$ref": "#/components/schemas/Freshness" } } } } }
                         },
                     },
                 },
@@ -2381,9 +2429,24 @@ fn build_openapi_base() -> Value {
                         "comparable": { "type": "boolean" },
                         "rejectionReasons": { "type": "array", "items": { "type": "string" }, "description": "Present on rejectedQuotes rows only" },
                         "evidenceId": { "type": ["string", "null"], "description": "Research-gateway evidence id when refreshed via gateway" },
-                        "requestId": { "type": ["string", "null"], "description": "Research-gateway request id when refreshed via gateway" }
+                        "requestId": { "type": ["string", "null"], "description": "Research-gateway request id when refreshed via gateway" },
+                        "freshness": { "$ref": "#/components/schemas/Freshness" }
                     },
-                    "required": ["provider", "gpu", "variant", "billing", "pricePerHourUsd", "totalUsd", "sourceUrl", "checkedAt", "sourceType", "sourcePassage", "sourcePassageKind", "snapshotHash", "snapshotHashAlgorithm"]
+                    "required": ["provider", "gpu", "variant", "billing", "pricePerHourUsd", "totalUsd", "sourceUrl", "checkedAt", "sourceType", "sourcePassage", "sourcePassageKind", "snapshotHash", "snapshotHashAlgorithm", "freshness"]
+                },
+                "Freshness": {
+                    "type": "object",
+                    "description": "Freshness SLA metadata. sourceType live-api covers stored live-api and gateway-evidence rows (60-minute threshold: fresh if ageSeconds <= thresholdSeconds, stale otherwise and excluded from ranking/verdict). sourceType curated rows have status curated, thresholdSeconds 604800 (7-day label threshold; older rows stay labelled curated with checkedDate) and maxAgeSeconds 2592000 (30-day exclusion limit).",
+                    "properties": {
+                        "status": { "type": "string", "enum": ["fresh", "stale", "curated"] },
+                        "ageSeconds": { "type": "integer", "minimum": 0 },
+                        "thresholdSeconds": { "type": "integer", "minimum": 0 },
+                        "sourceType": { "type": "string", "enum": ["live-api", "curated"] },
+                        "checkedAt": { "type": "string" },
+                        "checkedDate": { "type": "string", "description": "YYYY-MM-DD date portion of checkedAt, shown for curated rows" },
+                        "maxAgeSeconds": { "type": "integer", "description": "Present for curated rows: 30-day exclusion limit" }
+                    },
+                    "required": ["status", "ageSeconds", "thresholdSeconds", "sourceType", "checkedAt", "checkedDate"]
                 },
                 "PreviewQuote": {
                     "type": "object",
@@ -2395,9 +2458,10 @@ fn build_openapi_base() -> Value {
                         "totalUsd": { "type": ["number", "null"] },
                         "checkedAt": { "type": ["string", "null"] },
                         "sourceType": { "type": ["string", "null"] },
-                        "comparable": { "type": "boolean" }
+                        "comparable": { "type": "boolean" },
+                        "freshness": { "$ref": "#/components/schemas/Freshness" }
                     },
-                    "required": ["provider", "pricePerHourUsd", "totalUsd", "checkedAt", "sourceType", "comparable"]
+                    "required": ["provider", "pricePerHourUsd", "totalUsd", "checkedAt", "sourceType", "comparable", "freshness"]
                 },
                 "PreviewVerdict": {
                     "type": "object",
@@ -2409,9 +2473,10 @@ fn build_openapi_base() -> Value {
                         "quoteCount": { "type": "integer", "minimum": 0 },
                         "rejectedCount": { "type": "integer", "minimum": 0 },
                         "checkedAt": { "type": ["string", "null"] },
-                        "sourceType": { "type": ["string", "null"] }
+                        "sourceType": { "type": ["string", "null"] },
+                        "freshness": { "$ref": "#/components/schemas/Freshness" }
                     },
-                    "required": ["cheapestProvider", "pricePerHourUsd", "totalUsd", "savingsVsMostExpensiveUsd", "quoteCount", "rejectedCount", "checkedAt", "sourceType"]
+                    "required": ["cheapestProvider", "pricePerHourUsd", "totalUsd", "savingsVsMostExpensiveUsd", "quoteCount", "rejectedCount", "checkedAt", "sourceType", "freshness"]
                 },
                 "Preview": {
                     "type": "object",
@@ -2427,11 +2492,12 @@ fn build_openapi_base() -> Value {
                         "verdict": { "$ref": "#/components/schemas/PreviewVerdict" },
                         "cheapestProvider": { "type": ["string", "null"] },
                         "savingsVsMostExpensiveUsd": { "type": ["number", "null"] },
+                        "freshness": { "$ref": "#/components/schemas/Freshness" },
                         "quotes": { "type": "array", "maxItems": 1, "items": { "$ref": "#/components/schemas/PreviewQuote" } },
                         "locked": { "type": "array", "items": { "type": "string" }, "example": ["full ranking", "other provider prices", "sourceUrl", "sourcePassage", "snapshotHash", "rejectedQuotes detail"] },
                         "notes": { "type": "array", "items": { "type": "string" } }
                     },
-                    "required": ["limited", "redacted", "gpu", "variant", "hours", "billing", "generatedAt", "verdict", "cheapestProvider", "savingsVsMostExpensiveUsd", "quotes", "locked", "notes"]
+                    "required": ["limited", "redacted", "gpu", "variant", "hours", "billing", "generatedAt", "verdict", "cheapestProvider", "savingsVsMostExpensiveUsd", "freshness", "quotes", "locked", "notes"]
                 },
                 "Receipt": {
                     "type": "object",
@@ -2588,7 +2654,15 @@ mod tests {
                     "snapshotHashAlgorithm": "sha256",
                     "comparable": true,
                     "evidenceId": "ev_secret_alpha_999",
-                    "requestId": "req_secret_alpha_999"
+                    "requestId": "req_secret_alpha_999",
+                    "freshness": {
+                        "status": "fresh",
+                        "ageSeconds": 60,
+                        "thresholdSeconds": 3600,
+                        "sourceType": "live-api",
+                        "checkedAt": "2026-12-24T11:59:00Z",
+                        "checkedDate": "2026-12-24"
+                    }
                 },
                 {
                     "provider": "ZuluExpensiveFixture",
@@ -2629,6 +2703,14 @@ mod tests {
             ],
             "cheapestProvider": "AlphaCheapestFixture",
             "savingsVsMostExpensiveUsd": 480.48,
+            "freshness": {
+                "status": "fresh",
+                "ageSeconds": 60,
+                "thresholdSeconds": 3600,
+                "sourceType": "live-api",
+                "checkedAt": "2026-12-24T11:59:00Z",
+                "checkedDate": "2026-12-24"
+            },
             "notes": ["ZuluExpensiveFixture at 5.17/h vs RejectedCheapFixture at 1.19/h"]
         })
     }
@@ -2692,6 +2774,11 @@ mod tests {
         assert_eq!(verdict["rejectedCount"], 1);
         assert_eq!(verdict["checkedAt"], "2026-12-24T11:59:00Z");
         assert_eq!(verdict["sourceType"], "live-api");
+        assert_eq!(verdict["freshness"]["status"], "fresh");
+        assert_eq!(verdict["freshness"]["sourceType"], "live-api");
+        assert_eq!(verdict["freshness"]["ageSeconds"], 60);
+        assert_eq!(verdict["freshness"]["thresholdSeconds"], 3600);
+        assert_eq!(out["freshness"], verdict["freshness"]);
         assert_eq!(out["cheapestProvider"], verdict["cheapestProvider"]);
         assert_eq!(
             out["savingsVsMostExpensiveUsd"],
@@ -2712,6 +2799,7 @@ mod tests {
             vec![
                 "checkedAt",
                 "comparable",
+                "freshness",
                 "pricePerHourUsd",
                 "provider",
                 "sourceType",
@@ -2720,6 +2808,7 @@ mod tests {
         );
         assert_eq!(rows[0]["provider"], "AlphaCheapestFixture");
         assert_eq!(rows[0]["comparable"], true);
+        assert_eq!(rows[0]["freshness"]["status"], "fresh");
 
         assert_eq!(
             out["locked"],
@@ -2791,9 +2880,11 @@ mod tests {
             "savingsVsMostExpensiveUsd",
             "checkedAt",
             "sourceType",
+            "freshness",
         ] {
             assert!(verdict[field].is_null(), "expected null verdict.{field}");
         }
+        assert!(out["freshness"].is_null());
         assert_eq!(verdict["quoteCount"], 0);
         assert_eq!(verdict["rejectedCount"], 1);
         assert!(out["cheapestProvider"].is_null());
@@ -2894,6 +2985,17 @@ mod tests {
 
         let quote_schema = &spec["components"]["schemas"]["Quote"];
         assert!(quote_schema["properties"]["redacted"].is_null());
+        assert!(quote_schema["properties"]["freshness"].is_object());
+        let freshness_schema = &spec["components"]["schemas"]["Freshness"];
+        assert_eq!(freshness_schema["properties"]["status"]["enum"], json!(["fresh", "stale", "curated"]));
+        assert_eq!(freshness_schema["properties"]["sourceType"]["enum"], json!(["live-api", "curated"]));
+        assert!(spec["paths"]["/api/quote"]["get"]["responses"]["503"].is_object());
+        let quote_desc = spec["paths"]["/api/quote"]["get"]["description"].as_str().unwrap();
+        assert!(quote_desc.contains("no_fresh_live_rows"));
+        assert!(quote_desc.contains("settlement was never called"));
+        let preview_desc = spec["paths"]["/api/preview"]["get"]["description"].as_str().unwrap();
+        assert!(preview_desc.contains("freshness"));
+        assert!(preview_desc.contains("60 minutes"));
         let kinds = quote_schema["properties"]["sourcePassageKind"]["enum"]
             .as_array()
             .unwrap();
