@@ -6,6 +6,7 @@ COPY src ./src
 COPY assets ./assets
 COPY data/quotes.json ./data/quotes.json
 COPY data/labels.json ./data/labels.json
+COPY data/model-accuracy.json ./data/model-accuracy.json
 
 RUN cargo build --release
 
