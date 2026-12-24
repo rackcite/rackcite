@@ -10,7 +10,9 @@ pub const DEFAULT_PAY_TO: &str = "0x8a3c7524Aaed081825aC88eC7f4cCECFc583ee7D";
 pub const DEFAULT_FACILITATOR_URL: &str = "https://x402-facilitator.molandak.org";
 pub const DEFAULT_PRICE_ATOMIC: &str = "20000";
 pub const MAX_TIMEOUT_SECONDS: u64 = 300;
-pub const MAX_SIGNATURE_HEADER_LEN: usize = 65_536;
+// Real x402 exact payloads are ~1-2 KB base64; cap well below proxy header
+// limits so oversized headers get a graceful 400 instead of a dropped conn.
+pub const MAX_SIGNATURE_HEADER_LEN: usize = 8_192;
 
 #[derive(Clone, Debug)]
 pub struct X402Config {

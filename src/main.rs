@@ -14,6 +14,8 @@ use axum::extract::{RawQuery, State};
 use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE, HOST};
 use axum::http::{StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
+use axum::extract::Request;
+use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -35,7 +37,7 @@ const LANDING_HTML: &str = r#"<!doctype html>
   <ul>
     <li><a href="/api/preview">GET /api/preview</a> — free redacted sample (no exact prices)</li>
     <li><a href="/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">GET /api/quote</a> — paid comparison (x402 v2)</li>
-    <li><a href="/receipts">GET /receipts</a> — public settled receipts</li>
+    <li><a href="/receipts">GET /receipts</a> — public receipts (settled plus settlement attempts for reconciliation)</li>
     <li><a href="/status">GET /status</a> — integration and RPC perk status</li>
     <li><a href="/docs">GET /docs</a> and <a href="/openapi.json">GET /openapi.json</a> — API documentation</li>
     <li><a href="/health">GET /health</a> — health check</li>
@@ -52,7 +54,7 @@ const DOCS_HTML: &str = r#"<!doctype html>
   <h1>RackCite API</h1>
   <p>Machine-readable OpenAPI spec: <a href="/openapi.json">/openapi.json</a></p>
   <p>Endpoint: <code>GET /api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</code></p>
-  <p>Parameters: <code>gpu</code> (H100, default H100), <code>hours</code> (integer 1..=8760, default 168), <code>variant</code> (SXM or PCIe, default SXM), <code>billing</code> (on-demand, spot, or reserved; default on-demand).</p>
+  <p>Parameters: <code>gpu</code> (H100, default H100), <code>hours</code> (integer 1..=8760, default 168), <code>variant</code> (SXM or PCIe, default SXM), <code>billing</code> (on-demand only; spot/reserved are not sourced yet; default on-demand).</p>
   <ol>
     <li>Unpaid requests receive HTTP 402 with a base64 <code>PAYMENT-REQUIRED</code> header and a matching x402 v2 JSON body (scheme <code>exact</code>, network <code>eip155:143</code>, amount <code>20000</code> atomic USDC).</li>
     <li>Sign the payment requirements with an EIP-712 wallet supporting USDC (name <code>USDC</code>, version <code>2</code>) and retry with header <code>PAYMENT-SIGNATURE: base64(JSON.stringify(paymentPayload))</code>.</li>
@@ -160,6 +162,7 @@ async fn main() {
         .route("/api/accuracy", get(accuracy))
         .route("/admin/refresh-snapshot", post(refresh_snapshot_admin))
         .fallback(not_found)
+        .layer(middleware::from_fn(security_headers))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
@@ -170,6 +173,18 @@ async fn main() {
         eprintln!("server error: {err}");
         std::process::exit(1);
     }
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        "referrer-policy",
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 async fn landing() -> Html<&'static str> {
@@ -267,16 +282,26 @@ async fn not_found() -> impl IntoResponse {
     )
 }
 
-async fn preview() -> impl IntoResponse {
+async fn preview(RawQuery(raw_query): RawQuery) -> Response {
+    let params = match parse_quote_params(raw_query.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_parameters", "message": msg})),
+            )
+                .into_response();
+        }
+    };
     analytics::capture("quote_preview", json!({"$lib": "rackcite-rust"}));
-    Json(preview_json(&rfc3339_now()))
+    Json(preview_json(&rfc3339_now(), &params)).into_response()
 }
 
 async fn replay() -> impl IntoResponse {
     Json(compare::replay_example())
 }
 
-fn preview_json(now: &str) -> Value {
+fn preview_json(now: &str, params: &QuoteParams) -> Value {
     let samples = [
         "sample-provider-a (redacted)",
         "sample-provider-b (redacted)",
@@ -288,9 +313,9 @@ fn preview_json(now: &str) -> Value {
             // placeholders match the null sourceUrl / sourcePassage fields below.
             let hash = compare::snapshot_hash(
                 provider,
-                "H100",
-                "SXM",
-                "on-demand",
+                &params.gpu,
+                &params.variant,
+                &params.billing,
                 0,
                 "",
                 now,
@@ -317,10 +342,10 @@ fn preview_json(now: &str) -> Value {
 
     json!({
         "redacted": true,
-        "gpu": "H100",
-        "hours": 168,
-        "variant": "SXM",
-        "billing": "on-demand",
+        "gpu": params.gpu,
+        "hours": params.hours,
+        "variant": params.variant,
+        "billing": params.billing,
         "generatedAt": now,
         "quotes": quotes,
         "cheapestProvider": null,
@@ -600,10 +625,16 @@ fn parse_quote_params(raw_query: Option<&str>) -> Result<QuoteParams, String> {
         .map(String::as_str)
         .unwrap_or("on-demand")
         .to_ascii_lowercase();
+    // Only on-demand rows exist in the curated/live data today. Accepting
+    // spot/reserved would settle payment for an empty comparison, so reject
+    // them up front until comparable spot/reserved rows are sourced.
     let billing = match billing_raw.as_str() {
-        "on-demand" | "spot" | "reserved" => billing_raw,
+        "on-demand" => billing_raw,
         _ => {
-            return Err("Parameter 'billing' must be one of: on-demand, spot, reserved".to_string())
+            return Err(
+                "Parameter 'billing' must be on-demand (spot/reserved quotes are not sourced yet)"
+                    .to_string(),
+            )
         }
     };
 
@@ -666,7 +697,7 @@ fn build_openapi() -> Value {
                         { "name": "gpu", "in": "query", "schema": { "type": "string", "enum": ["H100"], "default": "H100" } },
                         { "name": "hours", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 168 } },
                         { "name": "variant", "in": "query", "schema": { "type": "string", "enum": ["SXM", "PCIe"], "default": "SXM" } },
-                        { "name": "billing", "in": "query", "schema": { "type": "string", "enum": ["on-demand", "spot", "reserved"], "default": "on-demand" } },
+                        { "name": "billing", "in": "query", "schema": { "type": "string", "enum": ["on-demand"], "default": "on-demand" } },
                     ],
                     "responses": {
                         "200": {
@@ -761,10 +792,13 @@ mod tests {
         );
 
         let custom =
-            parse_quote_params(Some("gpu=h100&hours=24&variant=pcie&billing=spot")).unwrap();
+            parse_quote_params(Some("gpu=h100&hours=24&variant=pcie&billing=on-demand")).unwrap();
         assert_eq!(custom.variant, "PCIe");
         assert_eq!(custom.hours, 24);
-        assert_eq!(custom.billing, "spot");
+        assert_eq!(custom.billing, "on-demand");
+        // spot/reserved have no sourced comparable rows yet: reject before payment
+        assert!(parse_quote_params(Some("billing=spot")).is_err());
+        assert!(parse_quote_params(Some("billing=reserved")).is_err());
 
         assert!(parse_quote_params(Some("gpu=A100")).is_err());
         assert!(parse_quote_params(Some("hours=0")).is_err());
@@ -777,7 +811,15 @@ mod tests {
 
     #[test]
     fn preview_json_redacts_prices_and_passages_but_includes_hashes() {
-        let out = preview_json("2026-12-24T00:00:00Z");
+        let out = preview_json(
+            "2026-12-24T00:00:00Z",
+            &QuoteParams {
+                gpu: "H100".to_string(),
+                hours: 168,
+                variant: "SXM".to_string(),
+                billing: "on-demand".to_string(),
+            },
+        );
         let rows = out["quotes"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         for row in rows {

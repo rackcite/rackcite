@@ -71,7 +71,7 @@ Quote parameters:
 - `gpu` — GPU model, e.g. `H100`
 - `hours` — rental duration in hours, e.g. `168` (one week)
 - `variant` — GPU variant, e.g. `SXM` or `PCIe` (only matching variants are compared)
-- `billing` — billing type, e.g. `on-demand` (only matching billing modes are compared)
+- `billing` — `on-demand` only for now (spot/reserved are rejected with 400 until comparable rows are sourced, so payment never settles for an empty comparison)
 
 ### Free replay example (`GET /api/replay`)
 
