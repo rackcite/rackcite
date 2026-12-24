@@ -25,6 +25,10 @@ pub struct QuoteRow {
     pub source_passage: String,
     #[serde(default)]
     pub source_passage_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 fn default_source_type() -> String {
@@ -48,6 +52,26 @@ struct ScoredQuote {
     source_type: String,
     source_passage: String,
     source_passage_kind: String,
+    evidence_id: Option<String>,
+    request_id: Option<String>,
+}
+
+/// Overlay refreshed snapshot rows over curated rows by (provider, variant, billing), case-insensitive.
+/// Existing curated order is preserved for replacements; unmatched refreshed rows are appended.
+pub fn overlay_rows(curated: &[QuoteRow], refreshed: &[QuoteRow]) -> Vec<QuoteRow> {
+    let mut out = curated.to_vec();
+    for fresh in refreshed {
+        let existing = out.iter_mut().find(|row| {
+            row.provider.eq_ignore_ascii_case(&fresh.provider)
+                && row.variant.eq_ignore_ascii_case(&fresh.variant)
+                && row.billing.eq_ignore_ascii_case(&fresh.billing)
+        });
+        match existing {
+            Some(slot) => *slot = fresh.clone(),
+            None => out.push(fresh.clone()),
+        }
+    }
+    out
 }
 
 /// Effective source passage and its kind. When `source_passage` is empty we
@@ -144,6 +168,31 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
         }
     };
 
+    let refreshed_rows = crate::gateway::SnapshotStore::from_env()
+        .load()
+        .await
+        .rows;
+    if !refreshed_rows.is_empty() {
+        let mut summary = Vec::new();
+        for r in &refreshed_rows {
+            match &r.evidence_id {
+                Some(ev) => summary.push(format!(
+                    "{} {} {} (${:.2}/h, evidence {ev}, checked {})",
+                    r.provider, r.variant, r.billing, r.price_per_hour_usd, r.checked_at
+                )),
+                None => summary.push(format!(
+                    "{} {} {} (${:.2}/h, no evidence id, checked {})",
+                    r.provider, r.variant, r.billing, r.price_per_hour_usd, r.checked_at
+                )),
+            }
+        }
+        candidates = overlay_rows(&candidates, &refreshed_rows);
+        notes.push(format!(
+            "Research-gateway refreshed rows (sourceType gateway-evidence) overlaid where provider/variant/billing match: {}. Unrefreshed rows remain curated.",
+            summary.join("; ")
+        ));
+    }
+
     if gpu.eq_ignore_ascii_case("H100") {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(LIVE_TIMEOUT_SECS))
@@ -167,7 +216,7 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
                 });
                 candidates.extend(live_rows);
                 notes.push(format!(
-                    "Live from RunPod public GraphQL API (checked {live_checked_at}): {}; other providers remain curated snapshots checked {CURATED_CHECKED_DATE}.",
+                    "Live from RunPod public GraphQL API (checked {live_checked_at}): {}; non-RunPod providers come from refreshed gateway rows (where present) or curated snapshots checked {CURATED_CHECKED_DATE}.",
                     live_providers.join(", ")
                 ));
             }
@@ -187,7 +236,7 @@ pub async fn compare_quotes(gpu: &str, hours: u64, variant: &str, billing: &str)
         "Curated rows are point-in-time snapshots checked {CURATED_CHECKED_DATE}, not live quotes; confirm current rates and availability on each sourceUrl before renting."
     ));
     notes.push(
-        "Marketplace pricing (RunPod Community, Vast.ai) varies by host, location, uptime/reliability and supply; Vast.ai rows are median/typical rates (H100 SXM listings from $1.73/h). Totals cover GPU time only and exclude storage, network egress and taxes."
+        "Marketplace pricing (RunPod Community, Vast.ai) varies by host, location, uptime/reliability and supply. Vast.ai rows reflect the typical on-demand rate from research-gateway evidence (Aliteq) when refreshed, otherwise the curated snapshot. Totals cover GPU time only and exclude storage, network egress and taxes."
             .to_string(),
     );
 
@@ -261,7 +310,7 @@ pub fn build_comparison(
                 &source_passage_kind,
                 &source_passage,
             );
-            rejected_quotes.push(json!({
+            let mut obj = json!({
                 "provider": row.provider,
                 "gpu": row.gpu,
                 "variant": row.variant,
@@ -277,7 +326,14 @@ pub fn build_comparison(
                 "snapshotHashAlgorithm": "sha256",
                 "comparable": false,
                 "rejectionReasons": reasons,
-            }));
+            });
+            if let Some(ev) = row.evidence_id {
+                obj["evidenceId"] = json!(ev);
+            }
+            if let Some(rid) = row.request_id {
+                obj["requestId"] = json!(rid);
+            }
+            rejected_quotes.push(obj);
             continue;
         }
 
@@ -293,6 +349,8 @@ pub fn build_comparison(
             source_type: row.source_type,
             source_passage,
             source_passage_kind,
+            evidence_id: row.evidence_id,
+            request_id: row.request_id,
         });
     }
 
@@ -338,7 +396,7 @@ pub fn build_comparison(
                 &q.source_passage_kind,
                 &q.source_passage,
             );
-            json!({
+            let mut obj = json!({
                 "provider": q.provider,
                 "gpu": q.gpu,
                 "variant": q.variant,
@@ -353,7 +411,14 @@ pub fn build_comparison(
                 "snapshotHash": hash,
                 "snapshotHashAlgorithm": "sha256",
                 "comparable": true,
-            })
+            });
+            if let Some(ev) = q.evidence_id {
+                obj["evidenceId"] = json!(ev);
+            }
+            if let Some(rid) = q.request_id {
+                obj["requestId"] = json!(rid);
+            }
+            obj
         })
         .collect();
 
@@ -387,6 +452,8 @@ pub fn replay_example() -> Value {
             source_type: "curated".to_string(),
             source_passage: "NVIDIA H100 SXM is available on demand from $3.84 per hour.".to_string(),
             source_passage_kind: "provider-page".to_string(),
+            evidence_id: None,
+            request_id: None,
         },
         QuoteRow {
             provider: "RunPod Secure".to_string(),
@@ -399,6 +466,8 @@ pub fn replay_example() -> Value {
             source_type: "curated".to_string(),
             source_passage: "Rent NVIDIA H100 SXM GPUs from $4.39 /hr".to_string(),
             source_passage_kind: "provider-page".to_string(),
+            evidence_id: None,
+            request_id: None,
         },
         QuoteRow {
             provider: "Hyperstack".to_string(),
@@ -411,6 +480,8 @@ pub fn replay_example() -> Value {
             source_type: "curated".to_string(),
             source_passage: "On Hyperstack, the NVIDIA H100 costs $2.70/hour for PCIe, $2.80/hour for PCIe with NVLink and $3.84/hour for SXM.".to_string(),
             source_passage_kind: "provider-page".to_string(),
+            evidence_id: None,
+            request_id: None,
         },
         QuoteRow {
             provider: "Hyperstack".to_string(),
@@ -423,6 +494,8 @@ pub fn replay_example() -> Value {
             source_type: "curated".to_string(),
             source_passage: "On Hyperstack, reserved NVIDIA H100 SXM is from $2.72 per hour against $3.84 on demand.".to_string(),
             source_passage_kind: "provider-page".to_string(),
+            evidence_id: None,
+            request_id: None,
         },
         QuoteRow {
             provider: "RunPod Secure".to_string(),
@@ -435,6 +508,8 @@ pub fn replay_example() -> Value {
             source_type: "curated".to_string(),
             source_passage: String::new(),
             source_passage_kind: String::new(),
+            evidence_id: None,
+            request_id: None,
         },
     ];
 
@@ -590,6 +665,8 @@ fn parse_runpod_live(
                     "gpuTypes[id=\"{target_id}\"].securePrice = {rounded_price:.2}"
                 ),
                 source_passage_kind: "live-api-field".to_string(),
+                evidence_id: None,
+                request_id: None,
             });
         }
     }
@@ -609,6 +686,8 @@ fn parse_runpod_live(
                     "gpuTypes[id=\"{target_id}\"].communityPrice = {rounded_price:.2}"
                 ),
                 source_passage_kind: "live-api-field".to_string(),
+                evidence_id: None,
+                request_id: None,
             });
         }
     }
@@ -622,7 +701,7 @@ fn parse_runpod_live(
     Ok(rows)
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -631,7 +710,7 @@ fn now_rfc3339() -> String {
 }
 
 /// Convert Unix seconds to an RFC3339 UTC string without external date crates.
-fn rfc3339_from_unix(secs: u64) -> String {
+pub(crate) fn rfc3339_from_unix(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
@@ -666,6 +745,8 @@ mod tests {
             source_type: "curated".to_string(),
             source_passage: String::new(),
             source_passage_kind: String::new(),
+            evidence_id: None,
+            request_id: None,
         }
     }
 
@@ -1101,5 +1182,45 @@ mod tests {
             assert_eq!(q["sourcePassageKind"], "live-api-field");
             assert_valid_hash(q);
         }
+    }
+
+    #[test]
+    fn overlay_replaces_matching_and_keeps_unmatched_rows() {
+        let mut curated = vec![
+            row("Lambda", "H100", "SXM", "on-demand", 4.89),
+            row("Lambda", "H100", "PCIe", "on-demand", 3.79),
+            row("Vast.ai", "H100", "SXM", "on-demand", 2.21),
+        ];
+        let mut fresh = row("Lambda", "H100", "sxm", "ON-DEMAND", 4.59);
+        fresh.source_type = "gateway-evidence".to_string();
+        fresh.evidence_id = Some("ev_123".to_string());
+        fresh.request_id = Some("req_123".to_string());
+        let extra = row("NewCo", "H100", "SXM", "on-demand", 3.0);
+
+        let merged = overlay_rows(&curated, &[fresh, extra]);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].provider, "Lambda");
+        assert_eq!(merged[0].price_per_hour_usd, 4.59);
+        assert_eq!(merged[0].evidence_id.as_deref(), Some("ev_123"));
+        assert_eq!(merged[1].price_per_hour_usd, 3.79);
+        assert_eq!(merged[2].price_per_hour_usd, 2.21);
+        assert_eq!(merged[3].provider, "NewCo");
+
+        let out = build_comparison(
+            "H100",
+            10,
+            "SXM",
+            "on-demand",
+            vec![merged[0].clone()],
+            Vec::new(),
+            "2026-12-24T12:00:00Z",
+        );
+        assert_eq!(out["quotes"][0]["evidenceId"], "ev_123");
+        assert_eq!(out["quotes"][0]["requestId"], "req_123");
+        assert_valid_hash(&out["quotes"][0]);
+
+        // Confirm curated input is not mutated and PCIe stays untouched by SXM overlay.
+        assert_eq!(curated[0].price_per_hour_usd, 4.89);
+        curated.clear();
     }
 }
