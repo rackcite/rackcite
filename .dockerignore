@@ -1,0 +1,12 @@
+target
+**/target
+.git
+.gitignore
+.github
+.coderabbit.yaml
+.env
+.env.*
+*.log
+data/receipts.json
+Dockerfile
+.dockerignore
