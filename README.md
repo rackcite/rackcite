@@ -201,6 +201,10 @@ It is a fixed snapshot checked 2026-12-24, not a live quote — confirm rates on
 - Records are append-only JSONL lines in `WAITLIST_FILE` (default `data/waitlist.jsonl` inside the data volume), created with mode `0600`. Emails are never logged and there is no GET listing endpoint (`GET /api/waitlist` is 405). The dashboard watchlist exposes the same form with `gpu`/`variant` context, with honest copy that alerts are not live yet.
 - PostHog: the deployment environment has no `POSTHOG_API_KEY`; `/status` reports `pending-key` and `analytics::capture` is a no-op. Pageview (`pricing_view`) and waitlist (`waitlist_join`, no email/PII) events are wired and will only be sent if the env placeholder is configured.
 
+## 402 Index domain verification
+
+`GET /.well-known/402index-verify.txt` returns the public 402 Index domain-claim verification hash as the entire `text/plain` body (default is the real hash from the domain claim; `402INDEX_VERIFY_HASH` can override it). Only the hash is served or committed — the raw verification token is never stored, logged, or reported. Unknown `/.well-known/*` paths still return `404 not_found`.
+
 ## Verdict accuracy (`/accuracy`, `/api/verdict-accuracy`)
 
 - Distinct from `/api/accuracy` (inference parser/model accuracy). This log measures whether the quoted cheapest verdict still holds later.
@@ -304,6 +308,7 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 | `FIXING_FILE` | `data/fixing.json` | No | JSON file for hash-chained fixing snapshots |
 | `FIXING_INTERVAL_SECS` | `3600` | No | Fixing snapshot interval in seconds (minimum clamp 60) |
 | `WAITLIST_FILE` | `data/waitlist.jsonl` | No | Append-only price-alert waitlist JSONL (mode 0600; never publicly listed) |
+| `402INDEX_VERIFY_HASH` | built-in public hash | No | Optional override for the 402 Index domain-claim verification hash served at `/.well-known/402index-verify.txt` (hash only; never the raw verification token) |
 | `VERDICT_ACCURACY_FILE` | `data/verdict-accuracy.json` | No | Hash-chained verdict-accuracy log (starts from zero, no backfill) |
 | `VERDICT_ACCURACY_INTERVAL_SECS` | `3600` | No | Snapshot/recheck interval in seconds (minimum clamp 60) |
 | `QUICKNODE_RPC_URL` | unset (falls back to public RPC) | No | Dedicated QuickNode Monad RPC endpoint |

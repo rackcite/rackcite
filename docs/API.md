@@ -314,6 +314,14 @@ The mainnet receipt list was empty when observed on 2026-12-24 — check
 `/receipts` for its current state; no mainnet payment is claimed here. One testnet-only settle (Monad testnet `eip155:10143`) proved
 the paid flow; see `/receipts` and the README for the labelled proof.
 
+## 402 Index domain verification
+
+`GET /.well-known/402index-verify.txt` serves the public 402 Index domain
+verification hash as the entire body with `Content-Type: text/plain;
+charset=utf-8` (default built-in hash; optional `402INDEX_VERIFY_HASH`
+override). Unknown `/.well-known/*` paths return `404 not_found`. The raw
+verification token is never committed, logged, or reported.
+
 ## Pricing and price-alert waitlist
 
 `GET /pricing` renders the honest tiers: free limited preview, full verdict

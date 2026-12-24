@@ -192,6 +192,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/openapi.json", get(openapi))
         .route("/llms.txt", get(llms_txt))
         .route("/.well-known/x402", get(well_known_x402))
+        .route("/.well-known/402index-verify.txt", get(index402_verify_txt))
         .route("/mcp", get(mcp_info).post(mcp))
         .route("/docs", get(docs))
         .route("/status", get(status))
@@ -1663,6 +1664,26 @@ async fn refresh_snapshot_admin(
 async fn llms_txt() -> impl IntoResponse {
     ([(CONTENT_TYPE, "text/plain; charset=utf-8")], "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries)\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history: page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n")
 }
+/// Public 402 Index domain-claim verification hash (hash only; the raw
+/// verification token is never committed, logged, or served).
+pub const DEFAULT_402INDEX_VERIFY_HASH: &str =
+    "8a4986756a59dd025da3e085873e642f043f55934e4855afa22f71395160303d";
+
+fn index402_verify_body() -> String {
+    std::env::var("402INDEX_VERIFY_HASH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_402INDEX_VERIFY_HASH.to_string())
+}
+
+async fn index402_verify_txt() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+        index402_verify_body(),
+    )
+}
+
 async fn well_known_x402(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let monad = state.cfg.payment_requirements_for(NETWORK).unwrap_or(Value::Null);
     let base = state.cfg.payment_requirements_for(BASE_NETWORK).unwrap_or(Value::Null);
@@ -2612,6 +2633,15 @@ fn apply_dashboard_openapi(spec: &mut Value) {
             "responses": {
                 "200": html_response("Authenticated account dashboard HTML"),
                 "303": { "description": "Redirect to /login?next=/dashboard when unauthenticated" }
+            }
+        }
+    });
+    spec["paths"]["/.well-known/402index-verify.txt"] = json!({
+        "get": {
+            "summary": "402 Index domain verification file",
+            "description": "Returns the public 402 Index domain-claim verification hash as the entire text/plain body (env override 402INDEX_VERIFY_HASH; live default serves the real hash). Unknown /.well-known/* paths still return 404.",
+            "responses": {
+                "200": { "description": "Verification hash text/plain", "content": { "text/plain": { "schema": { "type": "string" } } } }
             }
         }
     });
@@ -4879,5 +4909,42 @@ mod tests {
         assert_eq!(r.status(), 402);
         std::env::remove_var("SNAPSHOT_FILE");
         let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[tokio::test]
+    async fn index402_verify_file_serves_exact_hash_and_unknown_well_known_404() {
+        let srv = spawn_test_server().await;
+        let client = test_client();
+        std::env::remove_var("402INDEX_VERIFY_HASH");
+        let resp = client
+            .get(format!("{}/.well-known/402index-verify.txt", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(content_type.starts_with("text/plain"), "content-type {content_type}");
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, DEFAULT_402INDEX_VERIFY_HASH);
+        assert_eq!(body.len(), 64);
+        assert!(body.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let unknown = client
+            .get(format!("{}/.well-known/unknown-verify.txt", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), 404);
+        let unknown_body: Value = unknown.json().await.unwrap();
+        assert_eq!(unknown_body["error"], "not_found");
+
+        let spec = build_openapi();
+        assert!(spec["paths"]["/.well-known/402index-verify.txt"]["get"].is_object());
     }
 }
