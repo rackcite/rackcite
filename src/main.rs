@@ -1,5 +1,6 @@
 mod analytics;
 mod compare;
+mod gateway;
 mod inference;
 mod perks;
 mod receipts;
@@ -13,7 +14,7 @@ use axum::extract::{RawQuery, State};
 use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE, HOST};
 use axum::http::{StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
@@ -60,7 +61,8 @@ const DOCS_HTML: &str = r#"<!doctype html>
   </ol>
   <p>Only comparable quotes (same variant and billing model, with a source URL and check time) are ranked. Non-comparable listings are listed under <code>rejectedQuotes</code> (and explained in <code>notes</code>), never mixed into the ranking.</p>
   <p>RackCite tells you which comparable H100 rental is cheapest and cites the exact source passage behind every price. Hyperstack wins: $645.12 for 168 hours of H100 SXM on-demand, $92.40 less than RunPod Secure at $737.52. Free example: <a href="/api/replay"><code>GET /api/replay</code></a> — no payment. Returns a deterministic example comparison (Hyperstack $3.84/h = $645.12 vs RunPod Secure $4.39/h = $737.52 for 168h H100 SXM on-demand) with exact <code>sourcePassage</code> text and three cheaper non-comparable rows under <code>rejectedQuotes</code>. Live URLs: <a href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, mainnet quote challenge (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143, 0.02 USDC; no mainnet payment claimed): <a href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a>, receipts: <a href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>. Testnet only (Monad testnet eip155:10143): one x402 exact settle of 0.02 USDC proved the paid flow end to end — tx hash <code>0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c</code>, receipt <code>4e9c929b-e22c-4ac3-b3ea-3721b527d7b4</code>. This is not a mainnet payment. <code>GET /api/preview</code> is a redacted sample: exact prices and <code>sourcePassage</code> are omitted.</p>
-  <p>Every quote row carries <code>sourcePassage</code> (verbatim provider passage, GraphQL field reference, or a clearly labeled <code>curated-snapshot</code> summary), <code>sourcePassageKind</code> (<code>provider-page</code>, <code>live-api-field</code>, <code>curated-snapshot</code>, or <code>redacted</code>), and <code>snapshotHash</code> (<code>snapshotHashAlgorithm: "sha256"</code>). Canonical hash input (UTF-8, <code>|</code>-separated in exact order, where <code>priceCents</code> is rounded integer cents): <code>provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage</code>. Anyone can recompute the lowercase hex SHA-256 of this string and verify the quote snapshot.</p>
+  <p>Every quote row carries <code>sourcePassage</code> (verbatim provider passage, GraphQL field reference, or a clearly labeled <code>curated-snapshot</code> summary), <code>sourcePassageKind</code> (<code>provider-page</code>, <code>live-api-field</code>, <code>curated-snapshot</code>, or <code>redacted</code>), and <code>snapshotHash</code> (<code>snapshotHashAlgorithm: "sha256"</code>). Canonical hash input (UTF-8, <code>|</code>-separated in exact order, where <code>priceCents</code> is rounded integer cents): <code>provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage</code>. Anyone can recompute the lowercase hex SHA-256 of this string and verify the quote snapshot. Gateway-refreshed rows also carry <code>evidenceId</code> and <code>requestId</code> when present.</p>
+  <p>Snapshot refresh: Lambda H100 SXM and Vast.ai typical H100 rates can be refreshed periodically through the configured research gateway, or on demand with <code>POST /admin/refresh-snapshot</code> (requires <code>x-admin-token</code> or <code>Authorization: Bearer</code>). Refreshed rows have <code>sourceType</code> <code>gateway-evidence</code> and include gateway <code>evidenceId</code>/<code>requestId</code> plus content <code>checkedAt</code>; failed or unrefreshed sources keep prior or curated rows. <code>GET /api/accuracy</code> reports label accuracy and the two independent inference passes.</p>
 </main>
 </body>
 </html>"#;
@@ -69,6 +71,8 @@ struct AppState {
     cfg: X402Config,
     http_client: reqwest::Client,
     store: ReceiptStore,
+    gateway_cfg: Arc<gateway::GatewayConfig>,
+    snapshot_store: gateway::SnapshotStore,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,10 +96,55 @@ async fn main() {
         .build()
         .expect("failed to build HTTP client");
 
+    let gateway_cfg = Arc::new(gateway::GatewayConfig::from_env());
+    let snapshot_store = gateway::SnapshotStore::new(gateway_cfg.snapshot_file.clone());
+
+    if gateway_cfg.configured() {
+        if gateway_cfg.refresh_interval_secs > 0 {
+            let bg_cfg = gateway_cfg.clone();
+            let bg_store = snapshot_store.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let client = reqwest::Client::new();
+                loop {
+                    let report =
+                        gateway::refresh_once(&bg_cfg, &bg_store, &client).await;
+                    let summary = report
+                        .attempts
+                        .iter()
+                        .map(|a| {
+                            let status = if a.ok {
+                                "ok".to_string()
+                            } else {
+                                a.error.clone().unwrap_or_else(|| "error".to_string())
+                            };
+                            format!("{}={status}", a.provider)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "snapshot refresh: ok={} updatedRows={} ({summary})",
+                        report.ok, report.updated_rows
+                    );
+                    tokio::time::sleep(Duration::from_secs(
+                        bg_cfg.refresh_interval_secs,
+                    ))
+                    .await;
+                }
+            });
+        } else {
+            println!("Research gateway snapshot periodic refresh disabled (interval 0)");
+        }
+    } else {
+        println!("Research gateway not configured; snapshot background refresh disabled");
+    }
+
     let state = Arc::new(AppState {
         cfg,
         http_client,
         store: ReceiptStore::from_env(),
+        gateway_cfg,
+        snapshot_store,
     });
 
     let app = Router::new()
@@ -109,6 +158,7 @@ async fn main() {
         .route("/docs", get(docs))
         .route("/status", get(status))
         .route("/api/accuracy", get(accuracy))
+        .route("/admin/refresh-snapshot", post(refresh_snapshot_admin))
         .fallback(not_found)
         .with_state(state);
 
@@ -134,21 +184,76 @@ async fn health() -> impl IntoResponse {
     Json(json!({"ok": true, "service": "rackcite"}))
 }
 
-fn combined_status_json() -> Value {
+async fn combined_status_json(
+    gateway_cfg: &gateway::GatewayConfig,
+    snapshot_store: &gateway::SnapshotStore,
+) -> Value {
     let mut body = perks::status_json();
     if let Value::Object(ref mut map) = body {
         map.insert("inference".to_string(), inference::status_json());
         map.insert("analytics".to_string(), analytics::status_json());
+        map.insert(
+            "researchGateway".to_string(),
+            gateway::status_json(gateway_cfg, snapshot_store).await,
+        );
     }
     body
 }
 
-async fn status() -> impl IntoResponse {
-    Json(combined_status_json())
+async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(combined_status_json(&state.gateway_cfg, &state.snapshot_store).await)
 }
 
 async fn accuracy() -> impl IntoResponse {
     Json(inference::accuracy_report())
+}
+
+async fn refresh_snapshot_admin(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let provided = headers
+        .get("x-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| {
+                    let (scheme, token) = s.split_once(' ')?;
+                    if scheme.eq_ignore_ascii_case("Bearer") {
+                        Some(token.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+        });
+
+    match gateway::admin_authorized(
+        state.gateway_cfg.admin_token.as_deref(),
+        provided.as_deref(),
+    ) {
+        gateway::AdminAuth::NotConfigured => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "admin_not_configured"})),
+        )
+            .into_response(),
+        gateway::AdminAuth::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response(),
+        gateway::AdminAuth::Ok => {
+            let report = gateway::refresh_once(
+                &state.gateway_cfg,
+                &state.snapshot_store,
+                &state.http_client,
+            )
+            .await;
+            Json(report).into_response()
+        }
+    }
 }
 
 async fn openapi() -> impl IntoResponse {
@@ -584,11 +689,41 @@ fn build_openapi() -> Value {
             },
             "/openapi.json": { "get": { "summary": "OpenAPI specification", "responses": { "200": { "description": "OpenAPI 3.1 document" } } } },
             "/docs": { "get": { "summary": "Human-readable API docs", "responses": { "200": { "description": "HTML documentation" } } } },
-            "/status": { "get": { "summary": "Integration and RPC perk status", "responses": { "200": { "description": "Honest status from environment configuration" } } } },
+            "/status": { "get": { "summary": "Integration, RPC perk, inference, and research-gateway snapshot status", "responses": { "200": { "description": "Honest status from environment configuration (no secrets)" } } } },
             "/api/accuracy": { "get": { "summary": "Label extraction accuracy report (deterministic baseline plus unmeasured model status)", "responses": { "200": { "description": "Baseline metrics and pending-approval/configured model status" } } } },
+            "/admin/refresh-snapshot": {
+                "post": {
+                    "summary": "Manually refresh Lambda and Vast.ai snapshot rows via the research gateway (fail-soft)",
+                    "parameters": [
+                        { "name": "x-admin-token", "in": "header", "required": false, "schema": { "type": "string" }, "description": "Admin token (or Authorization: Bearer <token>). Required when SNAPSHOT_ADMIN_TOKEN is set." }
+                    ],
+                    "responses": {
+                        "200": { "description": "Refresh report {ok, updatedRows, attempts}; per-source attempts report ok:false on failure" },
+                        "401": { "description": "Wrong or missing admin token" },
+                        "503": { "description": "SNAPSHOT_ADMIN_TOKEN is not configured" }
+                    }
+                }
+            },
         },
         "components": {
             "schemas": {
+                "Quote": {
+                    "type": "object",
+                    "properties": {
+                        "provider": { "type": "string" },
+                        "pricePerHourUsd": { "type": "number" },
+                        "totalUsd": { "type": "number" },
+                        "sourceUrl": { "type": "string" },
+                        "checkedAt": { "type": "string" },
+                        "sourceType": { "type": "string" },
+                        "sourcePassage": { "type": ["string", "null"] },
+                        "sourcePassageKind": { "type": "string" },
+                        "snapshotHash": { "type": "string" },
+                        "snapshotHashAlgorithm": { "type": "string" },
+                        "evidenceId": { "type": ["string", "null"], "description": "Research-gateway evidence id when refreshed via gateway" },
+                        "requestId": { "type": ["string", "null"], "description": "Research-gateway request id when refreshed via gateway" }
+                    }
+                },
                 "Receipt": {
                     "type": "object",
                     "properties": {
@@ -704,14 +839,25 @@ mod tests {
         assert!(DOCS_HTML.contains("priceCents"));
     }
 
-    #[test]
-    fn status_extends_perks_without_changing_existing_keys() {
-        let body = combined_status_json();
+    #[tokio::test]
+    async fn status_extends_perks_without_changing_existing_keys() {
+        let cfg = gateway::GatewayConfig::from_env();
+        let store = gateway::SnapshotStore::new(
+            std::env::temp_dir().join(format!("rackcite-status-test-{}.json", std::process::id())),
+        );
+        let body = combined_status_json(&cfg, &store).await;
         for key in ["quicknode", "alchemy", "chainstack", "fortytwo", "zai"] {
             assert_eq!(body[key], perks::status_json()[key]);
         }
         assert_eq!(body["inference"]["accuracyEndpoint"], "/api/accuracy");
         assert_eq!(body["inference"]["fallback"], false);
-        assert!(build_openapi()["paths"]["/api/accuracy"].is_object());
+        assert!(body["researchGateway"]["gatewayUrl"].is_string());
+        let spec = build_openapi();
+        for path in ["/api/replay", "/api/accuracy", "/admin/refresh-snapshot"] {
+            assert!(spec["paths"][path].is_object(), "missing OpenAPI path {path}");
+        }
+        for field in ["sourcePassage", "snapshotHash", "evidenceId", "requestId"] {
+            assert!(spec["components"]["schemas"]["Quote"]["properties"][field].is_object());
+        }
     }
 }

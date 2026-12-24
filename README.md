@@ -31,7 +31,7 @@ provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePas
 
 Fields are joined with `|` in the exact order above, and `priceCents` is the rounded integer cents of the hourly price (`round(pricePerHourUsd * 100)`). In `/api/preview` responses, each row carries `sourcePassage: null`, `sourcePassageKind: "redacted"`, and a `snapshotHash` computed over fixed redacted-sample fields (`priceCents` `0`, empty URL/passage strings) — no exact price or passage is exposed or hashed.
 
-Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Rows rejected for variant mismatch, billing mismatch, or invalid price (and matching the requested GPU) appear in `rejectedQuotes` with `comparable: false` and a `rejectionReasons` array of strings. Rejected rows are never ranked or mixed into `quotes`, and the human-readable `notes` array still explains rejections.
+Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Rows refreshed through the research gateway carry `sourceType: "gateway-evidence"` and include `evidenceId` and `requestId` when the gateway supplied them (in both `quotes` and `rejectedQuotes`). Rows rejected for variant mismatch, billing mismatch, or invalid price (and matching the requested GPU) appear in `rejectedQuotes` with `comparable: false` and a `rejectionReasons` array of strings. Rejected rows are never ranked or mixed into `quotes`, and the human-readable `notes` array still explains rejections.
 
 ## How payment works (x402 v2, `exact`)
 
@@ -62,8 +62,9 @@ Accepted rows also carry `gpu`, `variant`, `billing`, and `comparable: true`. Ro
 | `GET` | `/receipts` | Free | Public list of settled receipts |
 | `GET` | `/openapi.json` | Free | OpenAPI specification |
 | `GET` | `/docs` | Free | HTML API documentation |
-| `GET` | `/status` | Free | Perk, RPC, and inference pass configuration status (env presence only, never secret values) |
+| `GET` | `/status` | Free | Perk, RPC, inference pass, and research-gateway snapshot status (`perks` keys plus `inference` and `researchGateway`; env presence only, never secret values) |
 | `GET` | `/api/accuracy` | Free | Label accuracy report: live deterministic baseline metrics plus model pass status (`modelAccuracy: null` until measured) |
+| `POST` | `/admin/refresh-snapshot` | Admin token | Manually refresh Lambda/Vast.ai snapshot rows via the research gateway (fail-soft) |
 
 Quote parameters:
 
@@ -149,9 +150,58 @@ All configuration is via environment variables. Never commit API keys or RPC URL
 
 Optional: `FORTYTWO_MODEL` overrides the default Fortytwo model ID (`meta-llama/Llama-3.1-8B-Instruct`).
 
+## Snapshot refresh (research gateway)
+
+RackCite can refresh selected non-RunPod rows through a research gateway (`POST {RESEARCH_GATEWAY_URL}/v1/research/fetch`, authenticated with `Authorization: Bearer <key>` and `User-Agent: rackcite/0.1`) and persist them to a local JSON snapshot file. Refreshed rows overlay curated rows in quote comparisons when `provider` + `variant` + `billing` match (case-insensitive). RunPod live GraphQL pricing is unchanged.
+
+### Environment variables
+
+API keys and admin tokens are never logged or exposed in `/status`; `gatewayUrl` and `refreshIntervalSecs` ARE public in `/status`. Only variable names and defaults are listed below.
+
+| Variable | Default / behavior |
+| --- | --- |
+| `RESEARCH_GATEWAY_URL` | Base URL of the research gateway (trailing slashes trimmed). |
+| `RESEARCH_GATEWAY_KEY` | Direct gateway API key (takes precedence over the key file). |
+| `RESEARCH_GATEWAY_KEY_FILE` | Path to a mode-`600` key file: either a raw key, or `name=value` lines (prefers `sekar=...` when present, otherwise the first `name=value` entry). Missing/unreadable files are treated as unconfigured. |
+| `SNAPSHOT_REFRESH_INTERVAL_SECS` | Periodic refresh interval (default 21600, i.e. 6 hours). `0` disables the background loop. When enabled and configured, a first refresh runs about 5 seconds after startup. |
+| `SNAPSHOT_FILE` | Path to the persisted snapshot JSON (default `data/snapshot.json`, `{updatedAt, rows, attempts}`). |
+| `SNAPSHOT_ADMIN_TOKEN` | Token required to call `POST /admin/refresh-snapshot`. If unset, that endpoint returns `503 {"error":"admin_not_configured"}`. |
+
+### Sources and evidence semantics
+
+- **Lambda SXM:** scraped from `https://lambda.com/pricing` via the gateway — only the `## Instances pricing` table row containing `HGX H100` (cluster prices above it are ignored), validated to `0.5..=15.0` USD/h. Its `sourcePassage` is the exact matched table row line (trimmed) with `sourcePassageKind: "provider-page"`.
+- **Vast.ai SXM and PCIe typical rates:** sourced from `https://aliteq.com/vast-ai-pricing` via the gateway. SXM typical comes from the prose `typical $Y` (its `sourcePassage` is that exact trimmed prose line); PCIe typical is taken from the `Typical` column (4th cell, index 3) of the `[H100 PCIE]` table row **only** when that cell is a `$`-price and the SXM table row's `Typical` cell agrees with the prose typical within `0.005` (never falls back to spot prices; PCIe `sourcePassage` is that exact trimmed table row line). Both carry `sourcePassageKind: "provider-page"`.
+- Refreshed quote rows carry `sourceType: "gateway-evidence"`, `sourceUrl`, `checkedAt` (the gateway's `fetched_at` converted to UTC RFC3339, i.e. when content was actually pulled), `sourcePassage`, `sourcePassageKind`, and `evidenceId` / `requestId` from the gateway response (omitted from comparison output if the gateway omitted them); comparison output also includes `snapshotHash` and `snapshotHashAlgorithm` on quote rows.
+- Refresh attempt records (`RefreshAttempt`) in `/admin/refresh-snapshot` `attempts` and public `/status` `researchGateway.attempts` (latest attempt per provider) contain `provider`, `ok`, `evidenceId`, `requestId`, `checkedAt`, `sourceUrl`, and optional `error` (omitted when absent; `evidenceId` and `requestId` are `null` when missing). Attempts do **not** have `sourceType`, `sourcePassage`, `sourcePassageKind`, or `snapshotHash` — those belong to quote rows. The API key and admin token are never included.
+
+### Fail-soft behavior
+
+- Without a gateway key, periodic refresh does not run and `refresh_once` records `error: "gateway_not_configured"` without making network calls.
+- Lambda and Vast.ai sources are fetched and parsed independently (30-second timeout per fetch). A fetch error, non-2xx gateway status, or parse/validation failure keeps the previous good snapshot row (or the curated row if none exists) and records the error string per attempt.
+- Missing or corrupt snapshot files load as an empty snapshot without panicking. Snapshot writes are atomic (temp file in the same directory plus rename) and mutex-serialized.
+- `POST /admin/refresh-snapshot` returns HTTP `200` with `{ok, updatedRows, attempts}` even when the gateway is down (`ok: false` on failed attempts). `ok` on the report is true when at least one row was refreshed. Public `/status` includes `researchGateway` with `configured`, `gatewayUrl`, `refreshIntervalSecs`, `snapshotFileRows`, `lastUpdatedAt`, and latest `attempts`.
+
+### Manual trigger
+
+```bash
+# Requires SNAPSHOT_ADMIN_TOKEN to be set on the server (otherwise 503).
+# Header x-admin-token or "Authorization: Bearer <token>" is accepted.
+curl -s -X POST http://localhost:4020/admin/refresh-snapshot \
+  -H "x-admin-token: <your-admin-token>"
+
+curl -s http://localhost:4020/status
+```
+
+### Honest limits
+
+- **Lambda PCIe stays curated:** Lambda's official Instances pricing page currently lists only HGX H100 (SXM), so Lambda PCIe remains the curated snapshot row.
+- **Vast.ai typical via Aliteq evidence:** refreshed Vast.ai figures are typical on-demand rates reported by Aliteq evidence, not live host-by-host quotes; marketplace prices still vary by host, location, and reliability.
+- **Official Vast.ai page is not a refresh source:** `https://vast.ai/pricing` is a JavaScript-rendered page whose fetched markdown has no parseable H100 prices, so it is never used as a refresh source.
+- Gateway-evidence rows are snapshots pulled at `checkedAt` (evidence-backed, not guaranteed current inventory) and are only refreshed when the background job or an authenticated manual trigger runs.
+
 ## Perks and provider status
 
-`GET /status` reports configuration status from **environment variable presence only** — it never returns environment values, and it does not probe live endpoints.
+`GET /status` preserves the perk keys below and adds `inference` (two-pass configuration status) and `researchGateway` (gateway configuration and persisted snapshot/attempt summary). Perk and inference fields use **environment variable presence only** — never returning secret values or probing live endpoints.
 
 | Perk | Env variable | Status when set | Status when unset | Role |
 | --- | --- | --- | --- | --- |
@@ -172,7 +222,7 @@ Each pass reports its own status: `pending-approval` (key unset; no network call
 
 `GET /api/accuracy` (also specified in `/openapi.json`) serves a live report from the human-labeled dataset in `data/labels.json` (embedded at compile time with `include_str!`):
 
-- **Dataset size:** 8 cases transcribed from the curated snapshot `data/quotes.json` (checked 2026-12-24): RunPod Secure/Community, Vast.ai, and Lambda H100 SXM/PCIe on-demand rows. `sourceText` lines are human transcriptions, not live scrapes; `sourceSpan` and every entry in `exceptions` (including the Vast.ai marketplace-median, `$1.73/h` starting-listing, and host-variation caveats) are exact substrings of `sourceText`. `labeledBy` is `"human"`.
+- **Dataset size:** 8 cases transcribed from the curated snapshot `data/quotes.json` (checked 2026-12-24): RunPod Secure/Community, Vast.ai, and Lambda H100 SXM/PCIe on-demand rows. `sourceText` lines are human transcriptions, not live scrapes; `sourceSpan` and every entry in `exceptions` (including the Vast.ai marketplace-median, starting-listing, and host-variation caveats from the curated label transcription) are exact substrings of `sourceText`. `labeledBy` is `"human"`.
 - **Deterministic baseline (not model accuracy):** a simple string parser (`baseline_extract` / `baseline_exceptions`, no LLM, no network) provides measurable numbers today without keys. Measured from `cargo test` on this dataset:
   - Per-field exact-match accuracy: `provider` 1.0, `gpu` 1.0, `variant` 1.0, `pricePerHourUsd` 1.0 (tolerance `0.005`), `unit` 1.0, `billing` 1.0, `sourceSpan` 1.0.
   - Overall field accuracy: **1.0**; case exact-match rate: **1.0**.
@@ -207,9 +257,9 @@ The Docker image is multi-stage (`rust:1-slim` builder, `debian:bookworm-slim` r
 
 ## Limitations
 
-- **Quote freshness and availability:** Live RunPod public pricing is attempted with a short timeout. If live pricing fails, RackCite serves a curated snapshot (RunPod Secure/Community, Vast.ai median, Lambda, checked 2026-12-24). Always inspect `sourceType`, `sourceUrl`, and `checkedAt` per quote row.
+- **Quote freshness and availability:** Live RunPod public pricing is attempted with a short timeout. Non-RunPod rows come from research-gateway evidence (`sourceType: gateway-evidence`) when refreshed, otherwise a curated snapshot (RunPod Secure/Community, Vast.ai, Lambda, checked 2026-12-24). Always inspect `sourceType`, `sourceUrl`, `checkedAt`, `sourcePassage`, `snapshotHash`, and `evidenceId` (when present) per quote row.
 - **Comparability:** Rows are compared only when `variant` and `billing` match the request. Non-comparable rows are excluded from the ranking, returned under `rejectedQuotes` with `rejectionReasons`, and explained in `notes`.
-- **Market variance:** Listed prices do not guarantee inventory, regional availability, spot capacity, or identical network/storage terms at deploy time. Vast.ai figures are marketplace medians/typical values and fluctuate.
+- **Market variance:** Listed prices do not guarantee inventory, regional availability, spot capacity, or identical network/storage terms at deploy time. Refreshed Vast.ai figures are Aliteq-reported typical on-demand values, and curated Vast.ai values are point-in-time snapshots; marketplace rates fluctuate by host.
 - **Settlement dependency:** Paid access requires a reachable facilitator and Monad mainnet settlement. Facilitator outages fail closed; RackCite never serves paid data without settlement.
 - **File-backed receipts:** Receipts are stored in a local JSON file (`RECEIPTS_FILE`), not a replicated database. Use durable storage in production.
 - **Status endpoint scope:** `/status` reflects environment configuration and fallback labels (`public-fallback`, `pending-approval`), not live RPC health checks or proof of third-party approval.
