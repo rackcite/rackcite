@@ -1,0 +1,1848 @@
+//! Server-rendered premium HTML UI. Pure rendering functions keep data sourcing explicit:
+//! quote figures come from replay_example/preview_json, statuses from combined_status_json,
+//! gateway rows from SnapshotStore::load, and receipt rows from ReceiptStore.
+
+use axum::http::StatusCode;
+use serde_json::Value;
+
+use crate::compare::QuoteRow;
+use crate::receipts::Receipt;
+use crate::{form_decode, parse_quote_params, preview_json, QuoteParams};
+
+pub(crate) const LOGO_MARK_PNG: &[u8] = include_bytes!("../assets/logo-mark.png");
+pub(crate) const LOGO_OWNER_PNG: &[u8] = include_bytes!("../assets/logo-owner.png");
+pub(crate) const BANNER_JPG: &[u8] = include_bytes!("../assets/banner.jpg");
+
+const TESTNET_TX: &str = "0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c";
+const TESTNET_RECEIPT_ID: &str = "4e9c929b-e22c-4ac3-b3ea-3721b527d7b4";
+const TESTNET_EXPLORER_URL: &str =
+    "https://testnet.monadexplorer.com/tx/0x64cf141ce085aee91f86c76baaa59d85527b24d3b70213ea9f581de0660be40c";
+
+/// Escape untrusted text for both HTML text nodes and double-quoted attributes.
+pub(crate) fn esc(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn money(value: &Value) -> String {
+    value
+        .as_f64()
+        .filter(|n| n.is_finite())
+        .map(|n| format!("${n:.2}"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn short_prefix(value: &str, len: usize) -> &str {
+    value.get(..len).unwrap_or(value)
+}
+
+fn hash_html(hash: &str) -> String {
+    if hash.is_empty() {
+        return "<span class=\"mono muted\">—</span>".to_string();
+    }
+    format!(
+        "<span class=\"mono hash\" title=\"{full}\">{short}…</span>",
+        full = esc(hash),
+        short = esc(short_prefix(hash, 12))
+    )
+}
+
+fn optional_mono(value: Option<&str>, max: usize) -> String {
+    match value.filter(|s| !s.is_empty()) {
+        Some(s) if max > 0 => format!(
+            "<span class=\"mono wrap-anywhere\" title=\"{full}\">{short}</span>",
+            full = esc(s),
+            short = esc(short_prefix(s, max))
+        ),
+        Some(s) => format!("<span class=\"mono wrap-anywhere\">{}</span>", esc(s)),
+        None => "<span class=\"muted\">—</span>".to_string(),
+    }
+}
+
+fn source_host(url: &str) -> String {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = without_scheme.split('/').next().unwrap_or(without_scheme);
+    host.strip_prefix("www.").unwrap_or(host).to_string()
+}
+
+fn external_source_link(url: &str) -> String {
+    if url.is_empty() {
+        return "<span class=\"muted\">Hidden</span>".to_string();
+    }
+    format!(
+        "<a class=\"table-link mono wrap-anywhere\" href=\"{href}\" target=\"_blank\" rel=\"noopener noreferrer\">{host} ↗</a>",
+        href = esc(url),
+        host = esc(&source_host(url))
+    )
+}
+
+fn status_pill(status: &str) -> String {
+    let modifier = match status {
+        "configured" | "settled" | "ok" => "positive",
+        "pending-approval" | "pending-key" | "settlement_attempted" => "pending",
+        "public-fallback" => "fallback",
+        s if s.starts_with("settlement_pending") || s.starts_with("settlement_unknown") => "warn",
+        "error" => "danger",
+        _ => "neutral",
+    };
+    format!(
+        "<span class=\"status-pill status-{modifier}\">{text}</span>",
+        text = esc(status)
+    )
+}
+
+fn selected(current: &str, expected: &str) -> &'static str {
+    if current.eq_ignore_ascii_case(expected) {
+        "selected"
+    } else {
+        ""
+    }
+}
+
+fn quote_query(params: &QuoteParams) -> String {
+    format!(
+        "gpu={}&hours={}&variant={}&billing={}",
+        params.gpu, params.hours, params.variant, params.billing
+    )
+}
+
+fn quote_path(params: &QuoteParams) -> String {
+    format!("/api/quote?{}", quote_query(params))
+}
+
+fn raw_form_value(raw_query: Option<&str>, name: &str, default: &str) -> String {
+    if let Some(q) = raw_query {
+        for pair in q.split('&').filter(|p| !p.is_empty()) {
+            let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+            if form_decode(raw_key) == name {
+                return form_decode(raw_val);
+            }
+        }
+    }
+    default.to_string()
+}
+
+fn code_block(label: &str, command: &str) -> String {
+    format!(
+        "<div class=\"code-block\"><div class=\"code-head\"><span>{label}</span><button type=\"button\" class=\"copy-btn js-only\" aria-label=\"Copy command\">Copy</button></div><pre><code>{code}</code></pre></div>",
+        label = esc(label),
+        code = esc(command)
+    )
+}
+
+fn layout(
+    title: &str,
+    active: &str,
+    description: &str,
+    body_class: &str,
+    content: &str,
+) -> String {
+    let nav = [
+        ("/dashboard", "Dashboard"),
+        ("/receipts", "Receipts"),
+        ("/perks", "Perks"),
+        ("/docs", "Docs"),
+    ]
+    .into_iter()
+    .map(|(href, label)| {
+        let current = if active == href {
+            " aria-current=\"page\""
+        } else {
+            ""
+        };
+        format!(
+            "<a href=\"{href}\"{current}>{label}</a>",
+            href = href,
+            current = current,
+            label = label
+        )
+    })
+    .collect::<String>();
+
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="{description}">
+<meta property="og:title" content="{title}">
+<meta property="og:description" content="{description}">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://rackcite.sieralabs.com/assets/banner.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#050607">
+<link rel="icon" type="image/png" href="/assets/logo-mark.png">
+<title>{title}</title>
+<style>{css}</style>
+</head>
+<body class="{body_class}">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="container nav-inner">
+    <a class="brand" href="/" aria-label="RackCite home">
+      <span class="logo-tile"><img src="/assets/logo-mark.png" alt="" width="32" height="28"></span>
+      <span class="brand-name">RackCite</span>
+    </a>
+    <nav class="nav-links" aria-label="Primary">{nav}</nav>
+    <a class="btn btn-primary nav-cta" href="/api/replay">Free replay</a>
+  </div>
+</header>
+<main id="main" class="container main-stack">
+{content}
+</main>
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div class="footer-brand">
+      <span class="footer-logo-tile"><img src="/assets/logo-mark.png" alt="RackCite logo"></span>
+      <div><strong>RackCite</strong><p class="muted">Sourced comparable H100 quotes. Every price cited, paid per query via x402 on Monad.</p></div>
+    </div>
+    <div class="footer-links">
+      <a href="/status">Status JSON</a>
+      <a href="/openapi.json">OpenAPI</a>
+      <a href="/api/receipts">Receipts JSON</a>
+      <a href="/api/accuracy">Accuracy JSON</a>
+    </div>
+  </div>
+</footer>
+<script>{js}</script>
+</body>
+</html>"##,
+        title = esc(title),
+        description = esc(description),
+        body_class = esc(body_class),
+        css = CSS,
+        js = JS,
+        content = content
+    )
+}
+
+pub(crate) fn landing_page(
+    replay: &Value,
+    snapshot_rows: &[QuoteRow],
+    price_atomic: &str,
+) -> String {
+    let gpu = str_at(replay, "gpu");
+    let variant = str_at(replay, "variant");
+    let billing = str_at(replay, "billing");
+    let hours = replay.get("hours").and_then(Value::as_u64).unwrap_or(168);
+    let params = QuoteParams {
+        gpu: gpu.to_string(),
+        hours,
+        variant: variant.to_string(),
+        billing: billing.to_string(),
+    };
+    let quote_href = quote_path(&params);
+    let quotes = replay
+        .get("quotes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let rejected = replay
+        .get("rejectedQuotes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let checked_at = quotes
+        .first()
+        .map(|q| str_at(q, "checkedAt"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| str_at(replay, "generatedAt"));
+    let checked_date = short_prefix(checked_at, 10);
+
+    let (verdict_body, mobile_verdict) = match (quotes.first(), quotes.get(1)) {
+        (Some(winner), Some(runner)) => {
+            let winner_name = str_at(winner, "provider");
+            let runner_name = str_at(runner, "provider");
+            let savings = money(&replay["savingsVsMostExpensiveUsd"]);
+            let body = format!(
+                r##"<article class="panel verdict-card" aria-labelledby="verdict-title">
+  <div class="verdict-top">
+    <div><span class="eyebrow eyebrow-lime">Cheapest comparable quote</span><h2 id="verdict-title">{winner} leads for {gpu} {variant} · {billing}</h2></div>
+    <span class="badge badge-lime">Verdict</span>
+  </div>
+  <p class="snapshot-label">Example snapshot · checked {date} · not a live quote</p>
+  <div class="verdict-metrics">
+    <div class="metric"><span class="metric-label">Hourly rate</span><strong class="metric-value lime mono">{rate}<small>/h</small></strong><span class="metric-sub">{winner}</span></div>
+    <div class="metric"><span class="metric-label">Total for {hours} hours</span><strong class="metric-value mono">{total}</strong><span class="metric-sub">{variant} · {billing}</span></div>
+    <div class="metric"><span class="metric-label">Saves vs {runner}</span><strong class="metric-value lime mono">{savings}</strong><span class="metric-sub">vs {runner_total} ({runner})</span></div>
+  </div>
+  <p class="verdict-verbatim">{verbatim}</p>
+  <div class="verdict-actions">
+    <a class="btn btn-primary" href="/dashboard">Open preview console</a>
+    <a class="btn btn-secondary" href="/api/replay">Inspect replay JSON</a>
+    <a class="text-link" href="{quote_href}">Paid quote challenge (unpaid GET → 402)</a>
+  </div>
+</article>"##,
+                winner = esc(winner_name),
+                runner = esc(runner_name),
+                gpu = esc(gpu),
+                variant = esc(variant),
+                billing = esc(billing),
+                date = esc(checked_date),
+                hours = hours,
+                rate = money(&winner["pricePerHourUsd"]),
+                total = money(&winner["totalUsd"]),
+                runner_total = money(&runner["totalUsd"]),
+                savings = savings,
+                verbatim = esc(str_at(replay, "verdict")),
+                quote_href = esc(&quote_href),
+            );
+            let bar = format!(
+                r##"<div class="mobile-verdict" role="region" aria-label="Example verdict summary">
+  <div class="mobile-verdict-copy"><span>Example · not live</span><strong>{winner} <b class="lime mono">{rate}/h</b></strong><small>Saves {savings} vs {runner}</small></div>
+  <a class="btn btn-primary btn-compact" href="/api/replay">Free replay</a>
+</div>"##,
+                winner = esc(winner_name),
+                rate = money(&winner["pricePerHourUsd"]),
+                savings = savings,
+                runner = esc(runner_name),
+            );
+            (body, bar)
+        }
+        _ => (
+            "<article class=\"panel verdict-card\"><h2>No comparable replay rows returned</h2><p class=\"muted\">The replay payload did not include ranked quotes.</p></article>".to_string(),
+            String::new(),
+        ),
+    };
+
+    let mut rows_html = String::new();
+    for (idx, q) in quotes.iter().enumerate() {
+        let provider = str_at(q, "provider");
+        let rank_badge = if idx == 0 {
+            "<span class=\"mini-badge\">Cheapest</span>"
+        } else {
+            ""
+        };
+        rows_html.push_str(&format!(
+            r##"<tr class="{row_class}">
+  <td data-label="Provider"><div class="provider-cell"><strong>{provider}</strong>{rank_badge}</div></td>
+  <td data-label="Variant" class="mono">{variant}</td>
+  <td data-label="Billing"><span class="mono">{billing}</span></td>
+  <td data-label="$/h" class="price-cell mono">{rate}<small>/h</small></td>
+  <td data-label="Total {hours}h" class="mono">{total}</td>
+  <td data-label="Source">{source}</td>
+  <td data-label="checkedAt" class="mono small-mono">{checked}</td>
+  <td data-label="snapshotHash">{hash}</td>
+</tr>"##,
+            row_class = if idx == 0 { "winner-row" } else { "" },
+            provider = esc(provider),
+            rank_badge = rank_badge,
+            variant = esc(str_at(q, "variant")),
+            billing = esc(str_at(q, "billing")),
+            rate = money(&q["pricePerHourUsd"]),
+            hours = hours,
+            total = money(&q["totalUsd"]),
+            source = external_source_link(str_at(q, "sourceUrl")),
+            checked = esc(str_at(q, "checkedAt")),
+            hash = hash_html(str_at(q, "snapshotHash")),
+        ));
+    }
+
+    let mut passages_html = String::new();
+    for q in &quotes {
+        passages_html.push_str(&format!(
+            "<li><strong>{provider} {variant}</strong> <span class=\"badge\">{kind}</span><p class=\"passage-text\">“{passage}”</p><code class=\"block-hash\">{hash}</code></li>",
+            provider = esc(str_at(q, "provider")),
+            variant = esc(str_at(q, "variant")),
+            kind = esc(str_at(q, "sourcePassageKind")),
+            passage = esc(str_at(q, "sourcePassage")),
+            hash = esc(str_at(q, "snapshotHash")),
+        ));
+    }
+
+    let mut rejected_rows = String::new();
+    for r in &rejected {
+        let reasons = r
+            .get("rejectionReasons")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| format!("<li><code>{}</code></li>", esc(s)))
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        rejected_rows.push_str(&format!(
+            r##"<tr>
+  <td data-label="Provider"><strong>{provider}</strong></td>
+  <td data-label="Variant" class="mono">{variant}</td>
+  <td data-label="Billing" class="mono">{billing}</td>
+  <td data-label="$/h" class="mono">{rate}<small>/h</small></td>
+  <td data-label="Total" class="mono">{total}</td>
+  <td data-label="rejectionReasons"><ul class="reason-list">{reasons}</ul></td>
+  <td data-label="Source">{source}</td>
+  <td data-label="snapshotHash">{hash}</td>
+</tr>"##,
+            provider = esc(str_at(r, "provider")),
+            variant = esc(str_at(r, "variant")),
+            billing = esc(str_at(r, "billing")),
+            rate = money(&r["pricePerHourUsd"]),
+            total = money(&r["totalUsd"]),
+            reasons = reasons,
+            source = external_source_link(str_at(r, "sourceUrl")),
+            hash = hash_html(str_at(r, "snapshotHash")),
+        ));
+    }
+
+    let evidence_strip = if snapshot_rows.is_empty() {
+        "<div class=\"empty-state\"><strong>No gateway snapshot rows stored yet</strong><p>This evidence strip only renders rows returned by <code>snapshot_store.load()</code>. No gateway-refreshed price has been persisted here yet; curated replay figures above are labelled separately.</p></div>".to_string()
+    } else {
+        let cards = snapshot_rows
+            .iter()
+            .map(|row| {
+                let provider_lower = row.provider.to_ascii_lowercase();
+                let caveat = if provider_lower.contains("lambda") {
+                    "per-GPU price from the HGX H100 node row"
+                } else if provider_lower.contains("vast") {
+                    "typical marketplace rate"
+                } else {
+                    "gateway-refreshed provider snapshot row"
+                };
+                let evidence = row.evidence_id.as_deref().map(|id| {
+                    format!(
+                        "<span class=\"mono wrap-anywhere\" title=\"{full}\">{short}…</span>",
+                        full = esc(id),
+                        short = esc(short_prefix(id, 12))
+                    )
+                }).unwrap_or_else(|| "<span class=\"muted\">evidenceId not supplied</span>".to_string());
+                format!(
+                    r##"<article class="evidence-card">
+  <div class="evidence-head"><strong>{provider}</strong><span class="badge mono">{variant} · {billing}</span></div>
+  <p class="evidence-price mono">${price:.2}<small>/GPU·h</small></p>
+  <p class="evidence-caveat">{caveat}</p>
+  <dl class="mini-meta"><div><dt>checkedAt</dt><dd class="mono">{checked}</dd></div><div><dt>evidenceId</dt><dd>{evidence}</dd></div></dl>
+  <div class="evidence-source">{source}</div>
+</article>"##,
+                    provider = esc(&row.provider),
+                    variant = esc(&row.variant),
+                    billing = esc(&row.billing),
+                    price = row.price_per_hour_usd,
+                    caveat = caveat,
+                    checked = esc(&row.checked_at),
+                    evidence = evidence,
+                    source = external_source_link(&row.source_url),
+                )
+            })
+            .collect::<String>();
+        format!("<div class=\"evidence-grid\">{cards}</div>")
+    };
+
+    let content = format!(
+        r##"
+<section class="hero">
+  <div class="hero-copy">
+    <div class="eyebrow-row"><span class="eyebrow">H100 rental intelligence for agents</span><span class="monad-badge mono">Monad · eip155:143</span></div>
+    <h1>Know the cheapest <span class="lime-text">comparable</span> H100 quote before you rent.</h1>
+    <p class="hero-wedge">Before an agent rents an H100, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="/dashboard">Preview console</a>
+      <a class="btn btn-secondary" href="/api/replay">Free replay JSON</a>
+      <a class="btn btn-ghost" href="{quote_href_esc}">Paid quote (0.02 USDC)</a>
+    </div>
+    <p class="hero-microcopy">No wallet connection on this site. Paid access runs over HTTP <code>402</code> with x402 v2 <code>exact</code>; unpaid calls receive payment requirements only.</p>
+  </div>
+</section>
+
+{verdict_body}
+
+<section class="section-block" aria-labelledby="compare-title">
+  <div class="section-heading"><div><span class="eyebrow">Comparable set</span><h2 id="compare-title">Same variant, same billing mode, ranked</h2></div><p class="section-note">{gpu} · {variant} · {billing} · {hours}h</p></div>
+  <div class="panel table-panel">
+    <table class="data-table">
+      <thead><tr><th>Provider</th><th>Variant</th><th>Billing</th><th>$/h</th><th>Total {hours}h</th><th>Source</th><th>checkedAt</th><th>snapshotHash</th></tr></thead>
+      <tbody>{rows_html}</tbody>
+    </table>
+  </div>
+  <details class="evidence-details"><summary>Verbatim source passages and full SHA-256 hashes ({quote_count})</summary><ul class="passage-list">{passages_html}</ul></details>
+</section>
+
+<section class="section-block muted-section" aria-labelledby="rejected-title">
+  <div class="section-heading"><div><span class="eyebrow">Excluded from ranking</span><h2 id="rejected-title">Rejected quotes are cheaper — and not comparable</h2></div><span class="badge">rejectedQuotes: {rejected_count}</span></div>
+  <p class="muted">Different PCIe variants or reserved billing can look cheaper on a price-only feed. RackCite never mixes them into the ranking; each row explains why in <code>rejectionReasons</code>.</p>
+  <div class="panel table-panel muted-panel">
+    <table class="data-table rejected-table">
+      <thead><tr><th>Provider</th><th>Variant</th><th>Billing</th><th>$/h</th><th>Total</th><th>rejectionReasons</th><th>Source</th><th>snapshotHash</th></tr></thead>
+      <tbody>{rejected_rows}</tbody>
+    </table>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="evidence-title">
+  <div class="section-heading"><div><span class="eyebrow">Research gateway evidence</span><h2 id="evidence-title">Refreshed provider snapshots</h2></div><a class="text-link" href="/perks">Gateway status</a></div>
+  {evidence_strip}
+</section>
+
+<section class="proof-strip" aria-label="Payment and settlement proof">
+  <div class="proof-item"><span class="proof-label">Price</span><strong class="mono lime-text">0.02 USDC</strong><small>per paid query</small></div>
+  <div class="proof-item"><span class="proof-label">Network</span><strong class="mono">Monad</strong><span class="monad-badge mono">eip155:143</span></div>
+  <div class="proof-item"><span class="proof-label">Protocol</span><strong class="mono">x402 v2</strong><small class="mono">scheme: exact</small></div>
+  <div class="proof-item"><span class="proof-label">Settlement</span><strong>On-chain receipt</strong><small>txHash + <code>PAYMENT-RESPONSE</code></small></div>
+</section>
+
+<section class="split-feature">
+  <figure class="panel banner-card">
+    <img src="/assets/banner.jpg" alt="Cheapest H100 Rentals, Every Price Cited — x402 0.02 USDC per query" width="1600" height="900">
+    <figcaption>One price per sourced query. Every accepted row cites its provider passage, source URL, timestamp, and recomputable SHA-256 hash.</figcaption>
+  </figure>
+  <div class="panel curl-card">
+    <span class="eyebrow">Try it from your terminal</span>
+    <h2>Free replay first. Paid data on 402.</h2>
+    {curl_replay}
+    {curl_challenge}
+    <div class="cta-row">
+      <a class="btn btn-secondary" href="/dashboard">Preview console</a>
+      <a class="btn btn-ghost" href="/docs">Read the docs</a>
+    </div>
+  </div>
+</section>
+
+<section class="section-block" aria-labelledby="how-title">
+  <div class="section-heading"><div><span class="eyebrow">HTTP-native payment</span><h2 id="how-title">How 402 works</h2></div><span class="mono muted">{price_atomic} atomic units</span></div>
+  <ol class="steps-grid">
+    <li class="panel step-card"><span class="step-num mono">01</span><h3>Request the quote</h3><p>Call <code>GET /api/quote</code> with <code>gpu</code>, <code>hours</code>, <code>variant</code>, and <code>billing=on-demand</code>.</p></li>
+    <li class="panel step-card"><span class="step-num mono">02</span><h3>Receive HTTP 402</h3><p>Unpaid requests get a <code>PAYMENT-REQUIRED</code> header and JSON body with x402 v2 <code>exact</code> requirements on <code>eip155:143</code> for <code>{price_atomic}</code> atomic USDC (0.02 USDC).</p></li>
+    <li class="panel step-card"><span class="step-num mono">03</span><h3>Sign and retry</h3><p>Your x402 client signs USDC EIP-712 authorization and retries with <code>PAYMENT-SIGNATURE</code>. RackCite verifies and settles via the facilitator, failing closed on errors.</p></li>
+    <li class="panel step-card"><span class="step-num mono">04</span><h3>Get quotes + receipt</h3><p>A settled response returns ranked quotes, passages, hashes, a persisted <code>receipt</code> object, and base64 <code>PAYMENT-RESPONSE</code>. Mainnet history appears on <a href="/receipts">Receipts</a>.</p></li>
+  </ol>
+</section>
+{mobile_verdict}
+"##,
+        quote_href_esc = esc(&quote_href),
+        verdict_body = verdict_body,
+        gpu = esc(gpu),
+        variant = esc(variant),
+        billing = esc(billing),
+        hours = hours,
+        rows_html = rows_html,
+        quote_count = quotes.len(),
+        passages_html = passages_html,
+        rejected_count = rejected.len(),
+        rejected_rows = rejected_rows,
+        evidence_strip = evidence_strip,
+        curl_replay = code_block(
+            "Free deterministic replay",
+            "curl -s https://rackcite.sieralabs.com/api/replay"
+        ),
+        curl_challenge = code_block(
+            "Unpaid x402 challenge (HTTP 402 + PAYMENT-REQUIRED)",
+            &format!("curl -i -s 'https://rackcite.sieralabs.com{quote_href}'"),
+        ),
+        price_atomic = esc(price_atomic),
+        mobile_verdict = mobile_verdict,
+    );
+
+    layout(
+        "RackCite — Cheapest comparable H100 quotes, cited",
+        "",
+        "Before an agent rents an H100, RackCite compares only matching variant and billing quotes — every row sourced, timestamped, and settled via x402 on Monad.",
+        "landing-page",
+        &content,
+    )
+}
+
+fn render_status_summary(status: &Value) -> String {
+    let items = [
+        ("QuickNode RPC", "quicknode"),
+        ("Alchemy RPC", "alchemy"),
+        ("Chainstack RPC", "chainstack"),
+        ("Fortytwo pass 1", "fortytwo"),
+        ("Z.ai pass 2", "zai"),
+        ("PostHog analytics", "analytics"),
+    ];
+    let mut out = String::new();
+    for (label, key) in items {
+        let entry = &status[key];
+        let pill_status = str_at(entry, "status");
+        let env_name = str_at(entry, "env");
+        out.push_str(&format!(
+            "<div class=\"status-chip\"><div><strong>{label}</strong><span class=\"mono chip-env\">{env}</span></div>{pill}</div>",
+            label = esc(label),
+            env = esc(env_name),
+            pill = status_pill(if pill_status.is_empty() { "unknown" } else { pill_status })
+        ));
+    }
+    let gateway = &status["researchGateway"];
+    let gw_status = if gateway["configured"].as_bool() == Some(true) {
+        "configured"
+    } else {
+        "pending-key"
+    };
+    out.push_str(&format!(
+        "<div class=\"status-chip\"><div><strong>Research gateway</strong><span class=\"mono chip-env\">RESEARCH_GATEWAY_KEY</span></div>{pill}</div>",
+        pill = status_pill(gw_status)
+    ));
+    out
+}
+
+/// Both dashboard_page and preview_partial return HTTP 400 with rendered error HTML
+/// for invalid parameters so partial swaps and direct full-page loads share semantics.
+pub(crate) fn dashboard_page(
+    raw_query: Option<&str>,
+    now: &str,
+    status: &Value,
+    price_atomic: &str,
+) -> (StatusCode, String) {
+    let (code, fragment) = preview_partial(raw_query, now, price_atomic);
+    let gpu_raw = raw_form_value(raw_query, "gpu", "H100");
+    let hours_raw = raw_form_value(raw_query, "hours", "168");
+    let variant_raw = raw_form_value(raw_query, "variant", "SXM");
+    let billing_raw = raw_form_value(raw_query, "billing", "on-demand");
+
+    let form = format!(
+        r##"<form class="panel console-form" method="get" action="/dashboard" data-preview-form>
+  <div class="form-head"><div><span class="eyebrow">Redacted preview console</span><h2>Shape your quote request</h2></div><span class="badge mono">GET /dashboard</span></div>
+  <div class="form-grid">
+    <label class="field"><span>GPU model</span><select name="gpu"><option value="H100" {gpu_sel}>H100</option></select><small>Fixed to sourced GPU model H100</small></label>
+    <label class="field"><span>Variant</span><select name="variant"><option value="SXM" {sxm_sel}>SXM</option><option value="PCIe" {pcie_sel}>PCIe</option></select><small>Only matching variants rank together</small></label>
+    <label class="field"><span>Hours</span><input class="mono" type="number" name="hours" min="1" max="8760" step="1" required value="{hours}"><small>Integer 1..=8760, default 168</small></label>
+    <label class="field"><span>Billing mode</span><select name="billing"><option value="on-demand" {billing_sel}>on-demand</option></select><small>on-demand only; spot/reserved are not sourced yet → HTTP 400</small></label>
+  </div>
+  <div class="form-actions">
+    <button type="submit" class="btn btn-primary">Run redacted preview</button>
+    <span class="muted form-note">Works without JavaScript. Free preview never exposes exact prices or source URLs.</span>
+  </div>
+</form>"##,
+        gpu_sel = selected(&gpu_raw, "H100"),
+        sxm_sel = selected(&variant_raw, "SXM"),
+        pcie_sel = selected(&variant_raw, "PCIe"),
+        hours = esc(&hours_raw),
+        billing_sel = selected(&billing_raw, "on-demand"),
+    );
+
+    let content = format!(
+        r##"<section class="page-head">
+  <span class="eyebrow">Dashboard</span>
+  <h1>Inspect the shape. Keep the price sealed.</h1>
+  <p class="lead">The free preview validates the exact request shape used by paid <code>/api/quote</code> and returns redacted placeholder rows. Provider ranking, exact prices, source URLs, and passages stay hidden until x402 settlement.</p>
+</section>
+{form}
+<div id="preview-result" class="preview-result" aria-live="polite">{fragment}</div>
+<section class="section-block" aria-labelledby="dash-status-title">
+  <div class="section-heading"><div><span class="eyebrow">Runtime configuration</span><h2 id="dash-status-title">Provider &amp; perk status</h2></div><a class="text-link" href="/perks">Full status &amp; evidence</a></div>
+  <div class="status-chip-grid">{chips}</div>
+  <p class="muted small-note">Statuses come from <code>combined_status_json()</code> environment presence only. They do not prove credits, live RPC health, or active third-party perks.</p>
+</section>"##,
+        form = form,
+        fragment = fragment,
+        chips = render_status_summary(status),
+    );
+
+    (
+        code,
+        layout(
+            "Dashboard — RackCite preview console",
+            "/dashboard",
+            "Run a free redacted H100 quote preview, inspect validation, and open an unpaid x402 402 challenge.",
+            "dashboard-page",
+            &content,
+        ),
+    )
+}
+
+pub(crate) fn preview_partial(
+    raw_query: Option<&str>,
+    now: &str,
+    price_atomic: &str,
+) -> (StatusCode, String) {
+    let params = match parse_quote_params(raw_query) {
+        Ok(p) => p,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    r##"<section class="panel error-panel" role="alert">
+  <div class="error-icon mono" aria-hidden="true">400</div>
+  <div><span class="eyebrow">invalid_parameters</span><h2>We couldn’t validate those quote parameters</h2><p class="error-message">{message}</p><p class="muted">Use <code>gpu=H100</code>, <code>hours</code> between 1 and 8760, <code>variant=SXM</code> or <code>PCIe</code>, and <code>billing=on-demand</code>. Spot and reserved rates are not sourced yet and are rejected before any payment challenge.</p></div>
+</section>"##,
+                    message = esc(&message)
+                ),
+            );
+        }
+    };
+
+    let preview = preview_json(now, &params);
+    let rows = preview
+        .get("quotes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut row_html = String::new();
+    for row in &rows {
+        row_html.push_str(&format!(
+            r##"<tr>
+  <td data-label="Sample slot"><strong>{provider}</strong><span class="block-note">Not ranked</span></td>
+  <td data-label="Variant / billing"><span class="mono">{variant} · {billing}</span></td>
+  <td data-label="$/h"><span class="redacted-pill">Redacted</span></td>
+  <td data-label="Total {hours}h"><span class="redacted-pill">Redacted</span></td>
+  <td data-label="Source URL"><span class="muted">Omitted (<code>null</code>)</span></td>
+  <td data-label="sourcePassage"><span class="mono small-mono">null · redacted</span></td>
+  <td data-label="checkedAt" class="mono small-mono">{checked}</td>
+  <td data-label="snapshotHash">{hash}</td>
+</tr>"##,
+            provider = esc(str_at(row, "provider")),
+            variant = esc(str_at(&preview, "variant")),
+            billing = esc(str_at(&preview, "billing")),
+            hours = params.hours,
+            checked = esc(str_at(row, "checkedAt")),
+            hash = hash_html(str_at(row, "snapshotHash")),
+        ));
+    }
+
+    let query = quote_query(&params);
+    let quote_href = format!("/api/quote?{query}");
+    let preview_href = format!("/api/preview?{query}");
+    let generated_at = str_at(&preview, "generatedAt");
+    let notes = preview
+        .get("notes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|n| format!("<li>{}</li>", esc(n)))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
+    let html = format!(
+        r##"<div class="preview-stack">
+  <section class="panel preview-panel" aria-labelledby="preview-heading">
+    <div class="preview-head">
+      <div><span class="eyebrow eyebrow-lime">Free preview · HTTP 200</span><h2 id="preview-heading">Redacted request shape validated</h2></div>
+      <span class="badge mono">{gpu} · {variant} · {hours}h · {billing}</span>
+    </div>
+    <div class="honesty-note"><strong>Prices and ranking are intentionally hidden.</strong> These two sample slots are not a cheapest-to-priciest ordering; <code>cheapestProvider</code> and <code>savingsVsMostExpensiveUsd</code> are <code>null</code>. Redacted hashes use <code>priceCents = 0</code> and empty source placeholders — they do not commit to a hidden price.</div>
+    <div class="table-panel flush-table">
+      <table class="data-table preview-table">
+        <thead><tr><th>Sample slot</th><th>Variant / billing</th><th>$/h</th><th>Total {hours}h</th><th>Source URL</th><th>sourcePassage</th><th>checkedAt</th><th>snapshotHash</th></tr></thead>
+        <tbody>{row_html}</tbody>
+      </table>
+    </div>
+    <div class="preview-meta mono">generatedAt: {generated}<br>sourcePassageKind: redacted · snapshotHashAlgorithm: sha256</div>
+    <details class="evidence-details"><summary>Preview notes</summary><ul class="passage-list plain-list">{notes}</ul></details>
+  </section>
+
+  <aside class="paid-panel panel" aria-labelledby="paid-title">
+    <div class="paid-main">
+      <span class="eyebrow">Unlock exact sourced prices</span>
+      <h3 id="paid-title">Paid comparison via x402</h3>
+      <p>Get live/current sourced comparable rows, exact passages, verifiable hashes, and a settlement receipt. This page never connects a wallet or initiates payment.</p>
+      <div class="paid-terms">
+        <div><span>Price</span><strong class="mono lime-text">0.02 USDC</strong></div>
+        <div><span>Atomic amount</span><strong class="mono">{price_atomic} atomic</strong></div>
+        <div><span>Network</span><strong class="mono">eip155:143</strong> <span class="monad-badge">Monad</span></div>
+      </div>
+    </div>
+    <div class="paid-actions">
+      <a class="btn btn-primary" href="{quote_href_esc}" target="_blank" rel="noopener noreferrer">Open unpaid 402 challenge (JSON)</a>
+      <p class="muted small-note">Opening the link is an unpaid GET and returns HTTP 402 + <code>PAYMENT-REQUIRED</code>. An x402-capable agent client then signs <code>PAYMENT-SIGNATURE</code> and retries.</p>
+      <div class="link-row">
+        <a class="text-link" href="/api/replay">Exact free replay (<code>/api/replay</code>)</a>
+        <a class="text-link mono" href="{preview_href_esc}">Preview JSON</a>
+      </div>
+    </div>
+  </aside>
+</div>"##,
+        gpu = esc(&params.gpu),
+        variant = esc(&params.variant),
+        hours = params.hours,
+        billing = esc(&params.billing),
+        row_html = row_html,
+        generated = esc(generated_at),
+        notes = notes,
+        price_atomic = esc(price_atomic),
+        quote_href_esc = esc(&quote_href),
+        preview_href_esc = esc(&preview_href),
+    );
+    (StatusCode::OK, html)
+}
+
+pub(crate) fn receipts_page(receipts: &[Receipt], _price_atomic: &str) -> String {
+    let settled_count = receipts.iter().filter(|r| r.status == "settled").count();
+    let attempt_count = receipts.len() - settled_count;
+
+    let empty_mainnet = if settled_count == 0 {
+        "<div class=\"empty-state mainnet-empty\"><strong>No mainnet receipts yet</strong><p>The mainnet receipt store has no settled payments recorded. Settlement attempts, when present, are shown separately below with their exact lifecycle status and are never labelled as settled payments.</p></div>".to_string()
+    } else {
+        String::new()
+    };
+
+    let mut rows = String::new();
+    for r in receipts {
+        let tx_cell = if r.tx_hash.is_empty() {
+            "<span class=\"muted\">Not assigned yet</span>".to_string()
+        } else {
+            format!("<span class=\"mono wrap-anywhere\">{}</span>", esc(&r.tx_hash))
+        };
+        rows.push_str(&format!(
+            r##"<tr>
+  <td data-label="Status">{status}</td>
+  <td data-label="ID" class="mono small-mono wrap-anywhere">{id}</td>
+  <td data-label="txHash">{tx}</td>
+  <td data-label="Payer">{payer}</td>
+  <td data-label="Amount" class="mono">{amount}</td>
+  <td data-label="Network" class="mono">{network}</td>
+  <td data-label="settledAt" class="mono small-mono wrap-anywhere">{settled_at}</td>
+  <td data-label="Resource" class="mono small-mono wrap-anywhere">{resource}</td>
+</tr>"##,
+            status = status_pill(&r.status),
+            id = esc(&r.id),
+            tx = tx_cell,
+            payer = optional_mono(r.payer.as_deref(), 0),
+            amount = esc(&r.amount),
+            network = esc(&r.network),
+            settled_at = esc(&r.settled_at),
+            resource = esc(&r.resource),
+        ));
+    }
+
+    let ledger = if rows.is_empty() {
+        "<div class=\"panel muted-panel empty-panel\"><p class=\"muted\">Receipt store returned an empty list. No settled or attempted mainnet records are available to display.</p></div>".to_string()
+    } else {
+        format!(
+            "<div class=\"panel table-panel\"><table class=\"data-table receipts-table\"><thead><tr><th>Status</th><th>ID</th><th>txHash</th><th>Payer</th><th>Amount (atomic)</th><th>Network</th><th>settledAt</th><th>Resource</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        )
+    };
+
+    let content = format!(
+        r##"<section class="page-head">
+  <span class="eyebrow">Public settlement ledger</span>
+  <h1>Mainnet receipts &amp; reconciliation attempts</h1>
+  <p class="lead">Persisted records from the RackCite receipt store, shown verbatim with their lifecycle status. Rows are never upgraded to “settled” unless the facilitator reported success.</p>
+  <div class="cta-row">
+    <a class="btn btn-secondary" href="/api/receipts">Always JSON: /api/receipts</a>
+    <a class="btn btn-ghost" href="/receipts?format=json">Raw /receipts JSON</a>
+  </div>
+</section>
+
+<section class="metric-strip">
+  <div class="panel mini-stat"><span>Settled mainnet receipts</span><strong class="mono">{settled_count}</strong></div>
+  <div class="panel mini-stat"><span>Attempt / pending records</span><strong class="mono">{attempt_count}</strong></div>
+  <div class="panel mini-stat"><span>Total store records</span><strong class="mono">{total_count}</strong></div>
+</section>
+
+{empty_mainnet}
+{ledger}
+
+<section class="panel testnet-card" aria-labelledby="testnet-proof-title">
+  <div class="testnet-badge-row"><span class="badge badge-violet">TESTNET-ONLY</span><span class="mono muted">Monad testnet · eip155:10143 · 0.02 USDC</span></div>
+  <h2 id="testnet-proof-title">End-to-end x402 settlement proof (testnet)</h2>
+  <p class="testnet-warning"><strong>This is not a mainnet payment.</strong> One x402 exact testnet settlement of 0.02 USDC proved the paid flow end to end. No mainnet payment or mainnet settlement is claimed by this card.</p>
+  <dl class="proof-dl">
+    <div><dt>Testnet transaction hash</dt><dd class="mono wrap-anywhere">{tx}</dd></div>
+    <div><dt>Receipt ID</dt><dd class="mono wrap-anywhere">{receipt_id}</dd></div>
+    <div><dt>Network</dt><dd class="mono">Monad testnet (eip155:10143)</dd></div>
+    <div><dt>Amount</dt><dd class="mono">0.02 USDC</dd></div>
+  </dl>
+  <p class="muted small-note"><a class="text-link" href="{explorer}" target="_blank" rel="noopener noreferrer">explorer (external testnet link) ↗</a> — external explorer opened in a new tab; this page does not claim independent chain verification on load.</p>
+</section>"##,
+        settled_count = settled_count,
+        attempt_count = attempt_count,
+        total_count = receipts.len(),
+        empty_mainnet = empty_mainnet,
+        ledger = ledger,
+        tx = TESTNET_TX,
+        receipt_id = TESTNET_RECEIPT_ID,
+        explorer = TESTNET_EXPLORER_URL,
+    );
+
+    layout(
+        "Receipts — RackCite settlement ledger",
+        "/receipts",
+        "Mainnet x402 settlement receipts and attempts, plus a clearly labelled Monad testnet-only proof.",
+        "receipts-page",
+        &content,
+    )
+}
+
+pub(crate) fn receipts_error_page() -> String {
+    layout(
+        "Receipts unavailable — RackCite",
+        "/receipts",
+        "The receipts store could not be read.",
+        "receipts-page",
+        "<section class=\"panel error-panel\" role=\"alert\"><div class=\"error-icon mono\">500</div><div><span class=\"eyebrow\">receipts_unavailable</span><h1>Receipts store unavailable</h1><p class=\"muted\">RackCite could not read the receipts store. No receipt or payment status is inferred from this error. JSON clients also receive HTTP 500 <code>receipts_unavailable</code> from <a href=\"/api/receipts\">/api/receipts</a>.</p></div></section>",
+    )
+}
+
+pub(crate) fn perks_page(status: &Value, accuracy: &Value) -> String {
+    let specs = [
+        ("Fortytwo", "fortytwo", "FORTYTWO_API_KEY", "Pass 1 — structured pricing extractor. Extracts provider, GPU, variant, hourly price, unit, billing, and a verbatim sourceSpan. Independent of Z.ai; never a fallback for Z.ai."),
+        ("Z.ai", "zai", "ZAI_API_KEY", "Pass 2 — verbatim exception and caveat transcriber. Receives only the original source text, never pass-1 output. Independent of Fortytwo."),
+        ("QuickNode", "quicknode", "QUICKNODE_RPC_URL", "Monad RPC access. Uses the public Monad RPC fallback when no dedicated endpoint variable is present."),
+        ("Chainstack", "chainstack", "CHAINSTACK_RPC_URL", "Optional Monad RPC provider perk. Core quote comparison does not depend on it."),
+        ("Alchemy", "alchemy", "ALCHEMY_RPC_URL", "Monad RPC access. Uses a public Monad RPC fallback when no dedicated endpoint variable is present."),
+    ];
+
+    let mut cards = String::new();
+    for (title, key, default_env, role) in specs {
+        let entry = &status[key];
+        let state_str = str_at(entry, "status");
+        let env_name = match str_at(entry, "env") {
+            "" => default_env,
+            v => v,
+        };
+        cards.push_str(&format!(
+            r##"<article class="panel perk-card">
+  <div class="perk-head"><h2>{title}</h2>{pill}</div>
+  <p class="perk-role">{role}</p>
+  <dl class="perk-meta"><div><dt>Environment variable</dt><dd><code>{env}</code></dd></div></dl>
+</article>"##,
+            title = esc(title),
+            pill = status_pill(if state_str.is_empty() { "unknown" } else { state_str }),
+            role = esc(role),
+            env = esc(env_name),
+        ));
+    }
+
+    let analytics = &status["analytics"];
+    let analytics_status = str_at(analytics, "status");
+    cards.push_str(&format!(
+        r##"<article class="panel perk-card">
+  <div class="perk-head"><h2>PostHog analytics</h2>{pill}</div>
+  <p class="perk-role">Optional server-side product analytics. When the API key is absent, capture is a no-op. Events use a fixed service distinct_id and do not include user PII or secret values.</p>
+  <dl class="perk-meta"><div><dt>Environment variable</dt><dd><code>{env}</code></dd></div><div><dt>Optional host variable</dt><dd><code>POSTHOG_HOST</code></dd></div></dl>
+</article>"##,
+        pill = status_pill(if analytics_status.is_empty() { "pending-key" } else { analytics_status }),
+        env = esc(match str_at(analytics, "env") { "" => "POSTHOG_API_KEY", v => v }),
+    ));
+
+    let gw = &status["researchGateway"];
+    let gw_status = if gw["configured"].as_bool() == Some(true) {
+        "configured"
+    } else {
+        "pending-key"
+    };
+    let interval = gw
+        .get("refreshIntervalSecs")
+        .and_then(Value::as_u64)
+        .map(|n| format!("{n} seconds"))
+        .unwrap_or_else(|| "not reported".to_string());
+    let last_updated = gw["lastUpdatedAt"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(esc)
+        .unwrap_or_else(|| "Never updated (null)".to_string());
+    let snapshot_rows = gw.get("snapshotFileRows").and_then(Value::as_u64).unwrap_or(0);
+    let attempts = gw.get("attempts").and_then(Value::as_array);
+    let attempts_html = match attempts {
+        Some(list) if !list.is_empty() => {
+            let mut items = String::new();
+            for attempt in list {
+                let ok = attempt["ok"].as_bool() == Some(true);
+                let evidence = match attempt["evidenceId"].as_str() {
+                    Some(ev) => format!(
+                        "<span class=\"mono wrap-anywhere\" title=\"{full}\">{short}</span>",
+                        full = esc(ev),
+                        short = esc(short_prefix(ev, 16))
+                    ),
+                    None => "<span class=\"mono muted\">null</span>".to_string(),
+                };
+                let error_html = match attempt["error"].as_str() {
+                    Some(err) if !err.is_empty() => format!(
+                        "<div class=\"attempt-error mono wrap-anywhere\">{err}</div>",
+                        err = esc(err)
+                    ),
+                    _ => String::new(),
+                };
+                items.push_str(&format!(
+                    "<li><div class=\"attempt-head\"><strong>{provider}</strong>{pill}<span class=\"mono muted\">{checked}</span></div><div class=\"attempt-ids\"><span>evidenceId: {evidence}</span></div>{error_html}</li>",
+                    provider = esc(str_at(attempt, "provider")),
+                    pill = if ok { status_pill("ok") } else { status_pill("error") },
+                    checked = esc(str_at(attempt, "checkedAt")),
+                    evidence = evidence,
+                    error_html = error_html,
+                ));
+            }
+            format!("<ul class=\"attempt-list\">{items}</ul>")
+        }
+        _ => "<p class=\"muted\">No gateway refresh attempts recorded yet.</p>".to_string(),
+    };
+
+    let baseline = &accuracy["baseline"];
+    let metrics = &baseline["metrics"];
+    let fortytwo_model = &accuracy["model"]["fortytwo"];
+    let zai_model = &accuracy["model"]["zai"];
+
+    let content = format!(
+        r##"<section class="page-head">
+  <span class="eyebrow">Integrations &amp; perks</span>
+  <h1>Honest configuration status. Zero perk theatre.</h1>
+  <p class="lead">Pills below are taken from <code>combined_status_json()</code> (the payload behind <code>/status</code>). They report environment variable presence or public RPC fallback — never secret values.</p>
+  <div class="honesty-banner"><strong>No credits or active perks are claimed.</strong> A <code>configured</code> pill only means a corresponding environment variable is non-empty on this server. It does not prove credits, balance, quota, live RPC health, or that a provider perk is active. <code>pending-approval</code>, <code>pending-key</code>, and <code>public-fallback</code> are likewise configuration labels, not live probes.</div>
+</section>
+
+<section class="perk-grid" aria-label="Perk status cards">
+  {cards}
+</section>
+
+<section class="panel gateway-card" aria-labelledby="gw-title">
+  <div class="perk-head"><div><span class="eyebrow">Research gateway</span><h2 id="gw-title">Snapshot refresh evidence</h2></div>{gw_pill}</div>
+  <p class="muted">The <code>{gw_pill_text}</code> label above is derived directly from <code>researchGateway.configured</code> in <code>combined_status_json()</code> (false → <code>pending-key</code> because no gateway API key/key file is present). Only environment variable names are listed.</p>
+  <dl class="perk-meta gateway-meta">
+    <div><dt>Key environment variables</dt><dd><code>RESEARCH_GATEWAY_KEY</code> / <code>RESEARCH_GATEWAY_KEY_FILE</code></dd></div>
+    <div><dt>Interval variable</dt><dd><code>SNAPSHOT_REFRESH_INTERVAL_SECS</code></dd></div>
+    <div><dt>Gateway refresh interval</dt><dd class="mono">{interval}</dd></div>
+    <div><dt>lastUpdatedAt</dt><dd class="mono">{last_updated}</dd></div>
+    <div><dt>Stored snapshot rows</dt><dd class="mono">{snapshot_rows}</dd></div>
+  </dl>
+  <h3>Latest attempts per provider</h3>
+  {attempts_html}
+</section>
+
+<section class="panel accuracy-card" aria-labelledby="acc-title">
+  <div class="perk-head"><div><span class="eyebrow">Accuracy honesty</span><h2 id="acc-title">Baseline parser ≠ model accuracy</h2></div><a class="text-link" href="/api/accuracy">/api/accuracy</a></div>
+  <p>The reported metrics come from <code>accuracy_report()</code> on a deterministic string parser over human-transcribed template lines: <code>{method}</code> on {cases} cases, overall field accuracy <code>{overall}</code>, case exact match <code>{exact}</code>. They are <strong>not</strong> Fortytwo or Z.ai model accuracy.</p>
+  <div class="accuracy-flags mono">
+    <span>isModelAccuracy: <b>{is_model}</b></span>
+    <span>Fortytwo: status={f_status}, modelAccuracy=null</span>
+    <span>Z.ai: status={z_status}, modelAccuracy=null</span>
+  </div>
+  <p class="muted small-note">Model accuracy stays <code>null</code> until real model outputs are scored. Without keys, pass status is <code>pending-approval</code> (a configured key only changes the label to <code>configured</code> until outputs are measured). Inference passes are not wired into quote pricing.</p>
+</section>"##,
+        cards = cards,
+        gw_pill = status_pill(gw_status),
+        gw_pill_text = gw_status,
+        interval = esc(&interval),
+        last_updated = last_updated,
+        snapshot_rows = snapshot_rows,
+        attempts_html = attempts_html,
+        method = esc(str_at(baseline, "method")),
+        cases = metrics.get("caseCount").and_then(Value::as_u64).unwrap_or(0),
+        overall = esc(&metrics["overallFieldAccuracy"].to_string()),
+        exact = esc(&metrics["caseExactMatchRate"].to_string()),
+        is_model = baseline["isModelAccuracy"].as_bool().unwrap_or(false),
+        f_status = esc(str_at(fortytwo_model, "status")),
+        z_status = esc(str_at(zai_model, "status")),
+    );
+
+    layout(
+        "Perks & integrations — RackCite",
+        "/perks",
+        "Honest environment-presence status for RPC, inference, analytics, and research-gateway integrations.",
+        "perks-page",
+        &content,
+    )
+}
+
+pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
+    let endpoints = [
+        ("GET", "/", "Free", "text/html", "Premium landing page with replay verdict, comparable/rejected tables, gateway evidence, and 402 explainer."),
+        ("GET", "/dashboard", "Free", "text/html", "Redacted preview console form and server-rendered preview (HTTP 400 with rendered error panel on invalid parameters)."),
+        ("GET", "/partials/preview", "Free", "text/html fragment", "Preview result fragment for progressive enhancement; HTTP 200 on valid params, HTTP 400 with error fragment on invalid params."),
+        ("GET", "/receipts", "Free", "text/html or application/json", "Content-negotiated receipts page or unchanged {receipts:[...]} JSON; ?format=html / ?format=json override Accept."),
+        ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),
+        ("GET", "/perks", "Free", "text/html", "Integration, RPC, inference, analytics, and research-gateway status cards with honest pills and evidence ids."),
+        ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
+        ("GET", "/openapi.json", "Free", "application/json", "OpenAPI 3.1 machine-readable specification."),
+        ("GET", "/api/preview", "Free", "application/json", "Redacted sample JSON: sourcePassage null, pricePerHourUsd/totalUsd/sourceUrl null, redacted SHA-256 hashes."),
+        ("GET", "/api/replay", "Free", "application/json", "Deterministic 168h H100 SXM on-demand example snapshot checked 2026-12-24 with exact passages, hashes, rejectedQuotes, and proof links."),
+        ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED. Settled responses include receipt and PAYMENT-RESPONSE."),
+        ("GET", "/status", "Free", "application/json", "combined_status_json(): perk keys plus inference, analytics, and researchGateway (env presence only)."),
+        ("GET", "/api/accuracy", "Free", "application/json", "Live accuracy_report(): deterministic baseline metrics and model status with modelAccuracy null until measured."),
+        ("GET", "/health", "Free", "application/json", "Liveness check {\"ok\":true,\"service\":\"rackcite\"}."),
+        ("POST", "/admin/refresh-snapshot", "Admin token", "application/json", "Manual fail-soft refresh of Lambda SXM and Vast.ai typical rows; x-admin-token or Authorization: Bearer."),
+        ("GET", "/assets/logo-mark.png", "Free", "image/png", "Embedded nav mark asset with public cache headers."),
+        ("GET", "/assets/logo-owner.png", "Free", "image/png", "Embedded full logo asset with public cache headers."),
+        ("GET", "/assets/banner.jpg", "Free", "image/jpeg", "Embedded banner image used in the landing card and og:image."),
+    ];
+    let endpoint_rows: String = endpoints
+        .iter()
+        .map(|(method, path, access, format, desc)| {
+            format!(
+                "<tr><td data-label=\"Method\" class=\"mono\">{method}</td><td data-label=\"Path\" class=\"mono wrap-anywhere\"><code>{path}</code></td><td data-label=\"Access\">{access}</td><td data-label=\"Response\">{format}</td><td data-label=\"Description\">{desc}</td></tr>",
+                method = esc(method),
+                path = esc(path),
+                access = esc(access),
+                format = esc(format),
+                desc = esc(desc),
+            )
+        })
+        .collect();
+
+    let error_rows = [
+        ("400", "invalid_parameters", "Query validation failed on /api/preview, /api/quote, /dashboard, or /partials/preview (bad gpu/hours/variant/billing or duplicate parameter). Quote rejects before 402 payment."),
+        ("400", "invalid_payment_signature", "/api/quote PAYMENT-SIGNATURE header was missing/oversized for decoding, not valid base64, not JSON, or not an object."),
+        ("402", "Payment required (body field error)", "Unpaid or denied /api/quote. Carries base64 PAYMENT-REQUIRED header and matching JSON body (x402Version 2, scheme exact, network eip155:143, amount 20000). Facilitator verify/settle failure also fails closed with 402 and no quote data."),
+        ("401", "unauthorized", "POST /admin/refresh-snapshot called with missing or wrong x-admin-token / Bearer token."),
+        ("503", "admin_not_configured", "POST /admin/refresh-snapshot called when SNAPSHOT_ADMIN_TOKEN is not configured on the server."),
+        ("404", "not_found", "Unknown route; JSON body {error:\"not_found\", message:\"Route not found\"}."),
+        ("500", "receipts_unavailable", "Receipt store could not be read on /receipts or /api/receipts (JSON returns this code; HTML Accept renders a 500 error page)."),
+    ]
+    .into_iter()
+    .map(|(code, name, desc)| format!(
+        "<tr><td data-label=\"Status\" class=\"mono\">{code}</td><td data-label=\"Error code\"><code>{name}</code></td><td data-label=\"Meaning\">{desc}</td></tr>",
+        code = code, name = esc(name), desc = desc
+    ))
+    .collect::<String>();
+
+    let metrics = &accuracy["baseline"]["metrics"];
+    let baseline = &accuracy["baseline"];
+
+    let content = format!(
+        r##"<section class="page-head docs-hero">
+  <span class="eyebrow">Documentation</span>
+  <h1>RackCite API &amp; agent guide</h1>
+  <p class="lead">Sourced comparable H100 rental quotes paid per request via x402 on Monad mainnet. Machine-readable OpenAPI 3.1: <a class="text-link" href="/openapi.json">/openapi.json</a>.</p>
+  <div class="cta-row"><a class="btn btn-primary" href="/api/replay">Free /api/replay</a><a class="btn btn-secondary" href="/dashboard">Dashboard</a></div>
+</section>
+
+<section class="section-block" id="x402-flow" aria-labelledby="flow-title">
+  <div class="section-heading"><div><span class="eyebrow">Payment protocol</span><h2 id="flow-title">x402 v2 exact flow</h2></div><span class="monad-badge mono">Monad eip155:143</span></div>
+  <div class="prose-panel panel">
+    <p>Paid endpoint: <code>GET /api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</code>. Price is <strong>0.02 USDC</strong> (<code>{price_atomic}</code> atomic units, 6 decimals) on Monad mainnet <code>eip155:143</code>, scheme <code>exact</code>. USDC asset <code>0x754704Bc059F8C67012fEd69BC8A327a5aafb603</code>, EIP-712 domain <code>name: "USDC"</code>, <code>version: "2"</code>, maxTimeoutSeconds 300.</p>
+    <ol class="doc-steps">
+      <li><strong>Unpaid request:</strong> receive HTTP <code>402</code> with base64 <code>PAYMENT-REQUIRED</code> header and a matching JSON body containing <code>x402Version: 2</code> and <code>accepts</code> requirements.</li>
+      <li><strong>Sign:</strong> build and sign the EIP-712 USDC payment payload with an x402 client, then retry with header <code>PAYMENT-SIGNATURE: base64(JSON.stringify(paymentPayload))</code>.</li>
+      <li><strong>Verify and settle:</strong> RackCite posts <code>x402Version: 2</code>, <code>paymentPayload</code>, and <code>paymentRequirements</code> to the facilitator <code>/verify</code> and <code>/settle</code> endpoints. It fails closed: any verify/settle failure or non-success returns another <code>402</code> and never returns paid quotes.</li>
+      <li><strong>Settled response:</strong> returns the comparison JSON plus a <code>receipt</code> object, and the base64 <code>PAYMENT-RESPONSE</code> header carries the facilitator settle result. Before settling, a <code>settlement_attempted</code> record is persisted so ambiguous timeouts can be reconciled.</li>
+    </ol>
+  </div>
+</section>
+
+<section class="section-block" id="endpoints" aria-labelledby="endpoints-title">
+  <div class="section-heading"><div><span class="eyebrow">All routes</span><h2 id="endpoints-title">Endpoint reference</h2></div></div>
+  <div class="panel table-panel"><table class="data-table docs-table"><thead><tr><th>Method</th><th>Path</th><th>Access</th><th>Response</th><th>Description</th></tr></thead><tbody>{endpoint_rows}</tbody></table></div>
+</section>
+
+<section class="section-block" id="curl" aria-labelledby="curl-title">
+  <div class="section-heading"><div><span class="eyebrow">Terminal</span><h2 id="curl-title">curl examples</h2></div></div>
+  <div class="curl-grid">
+    {curl_preview}
+    {curl_replay}
+    {curl_402}
+    {curl_receipts}
+    {curl_status}
+    {curl_accuracy}
+  </div>
+</section>
+
+<section class="section-block" id="parameters" aria-labelledby="params-title">
+  <div class="section-heading"><div><span class="eyebrow">Request validation</span><h2 id="params-title">Parameters &amp; validation</h2></div></div>
+  <div class="panel table-panel"><table class="data-table"><thead><tr><th>Parameter</th><th>Allowed values</th><th>Default</th><th>Validation rules</th></tr></thead><tbody>
+    <tr><td data-label="Parameter"><code>gpu</code></td><td data-label="Allowed values">H100 (case-insensitive)</td><td data-label="Default"><code>H100</code></td><td data-label="Validation rules">Anything other than H100 → 400 <code>invalid_parameters</code>. Normalized to <code>H100</code>.</td></tr>
+    <tr><td data-label="Parameter"><code>hours</code></td><td data-label="Allowed values">Integer 1..=8760</td><td data-label="Default"><code>168</code></td><td data-label="Validation rules">ASCII digits only, non-empty, 1 through 8760 inclusive; 0, negatives, decimals, 9000, and non-numbers → 400.</td></tr>
+    <tr><td data-label="Parameter"><code>variant</code></td><td data-label="Allowed values">SXM, PCIe (case-insensitive)</td><td data-label="Default"><code>SXM</code></td><td data-label="Validation rules">Normalized to <code>SXM</code> or <code>PCIe</code>; other values (including NVL on the HTTP API) → 400.</td></tr>
+    <tr><td data-label="Parameter"><code>billing</code></td><td data-label="Allowed values">on-demand</td><td data-label="Default"><code>on-demand</code></td><td data-label="Validation rules">Spot/reserved quotes are not sourced comparably yet, so spot/reserved/other values → 400 before payment. Never charge for an empty comparison.</td></tr>
+  </tbody></table></div>
+  <p class="muted">Duplicate occurrences of any recognized parameter (<code>gpu</code>, <code>hours</code>, <code>variant</code>, <code>billing</code>) return 400. Unknown query parameters are ignored. <code>/dashboard</code> and <code>/partials/preview</code> apply identical validation and both return HTTP 400 with a rendered friendly error panel/fragment when invalid (rather than a 200 page containing an error).</p>
+</section>
+
+<section class="section-block" id="errors" aria-labelledby="errors-title">
+  <div class="section-heading"><div><span class="eyebrow">Failure modes</span><h2 id="errors-title">Error codes</h2></div></div>
+  <div class="panel table-panel"><table class="data-table"><thead><tr><th>Status</th><th>Error code</th><th>Meaning</th></tr></thead><tbody>{error_rows}</tbody></table></div>
+</section>
+
+<section class="section-block" id="comparability" aria-labelledby="comp-title">
+  <div class="section-heading"><div><span class="eyebrow">Ranking rules</span><h2 id="comp-title">Comparable-only ranking, passages &amp; snapshotHash</h2></div></div>
+  <div class="prose-panel panel">
+    <p><strong>Comparable-only rule:</strong> only rows for the requested GPU with matching <code>variant</code> and <code>billing</code> and a finite positive price enter <code>quotes</code>, sorted by total price, hourly price, then provider. Matching-GPU rows that fail variant, billing, or price checks appear in <code>rejectedQuotes</code> with <code>comparable: false</code> and a <code>rejectionReasons</code> string array, and are explained in <code>notes</code>. They are never ranked or mixed into <code>quotes</code>, even when cheaper. Rows for other GPU models are ignored and counted in <code>notes</code>.</p>
+    <p>Every accepted and rejected comparison row carries <code>sourcePassage</code>, <code>sourcePassageKind</code> (<code>provider-page</code>, <code>live-api-field</code>, <code>curated-snapshot</code>, or <code>redacted</code> in previews), <code>snapshotHash</code>, and <code>snapshotHashAlgorithm: "sha256"</code>. Provider-page rows carry verbatim provider text; live-api-field rows carry exact GraphQL field references; curated rows lacking a stored passage receive a clearly labelled synthesized summary with kind <code>curated-snapshot</code>.</p>
+    <p>Canonical hash input (UTF-8, <code>|</code>-separated in exact order, where <code>priceCents</code> is rounded integer cents):</p>
+    <pre class="canonical-pre"><code>provider|gpu|variant|billing|priceCents|sourceUrl|checkedAt|sourceType|sourcePassageKind|sourcePassage</code></pre>
+    <p><code>priceCents</code> is <code>round(pricePerHourUsd * 100)</code>. Recompute lowercase hex SHA-256 over those exact bytes to verify a row. Gateway-refreshed rows use <code>sourceType: "gateway-evidence"</code> and include <code>evidenceId</code> and <code>requestId</code> when supplied. In <code>/api/preview</code> redacted rows, <code>priceCents</code> in the hash is fixed to <code>0</code> with empty URL and passage placeholders — no real price is hashed or leaked.</p>
+  </div>
+</section>
+
+<section class="section-block" id="freshness" aria-labelledby="fresh-title">
+  <div class="section-heading"><div><span class="eyebrow">Data provenance</span><h2 id="fresh-title">Freshness &amp; snapshot semantics</h2></div></div>
+  <div class="prose-panel panel">
+    <p><code>/api/replay</code> is fixed and deterministic: generatedAt <code>2026-12-24T00:00:00Z</code>, checked 2026-12-24, 168 hours of H100 SXM on-demand. It makes no network calls and is explicitly <strong>not a live quote</strong>.</p>
+    <p>Paid comparisons attempt live RunPod public GraphQL pricing with a 5-second timeout; on failure they fall back to the curated RunPod rows in <code>data/quotes.json</code> (checked 2026-12-24). Lambda SXM and Vast.ai typical rows can be refreshed via the research gateway; refreshed rows overlay curated rows on provider + variant + billing. Their <code>checkedAt</code> is the gateway content <code>fetched_at</code> timestamp (when content was pulled), and <code>/status</code> exposes <code>researchGateway.refreshIntervalSecs</code>, <code>lastUpdatedAt</code>, and latest <code>attempts</code>. Failed refreshes are fail-soft and keep previous rows. Totals cover GPU time only and exclude storage, egress, and taxes.</p>
+    <p>Live links: replay <a class="text-link" href="https://rackcite.sieralabs.com/api/replay">https://rackcite.sieralabs.com/api/replay</a>, unpaid mainnet quote challenge <a class="text-link mono wrap-anywhere" href="https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand">https://rackcite.sieralabs.com/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand</a> (unpaid GET returns HTTP 402 x402 on Monad mainnet eip155:143 for 0.02 USDC; no mainnet payment claimed), receipts <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a>.</p>
+  </div>
+</section>
+
+<section class="section-block" id="receipts-negotiation" aria-labelledby="receipts-doc-title">
+  <div class="section-heading"><div><span class="eyebrow">Content negotiation</span><h2 id="receipts-doc-title">Receipts: HTML vs JSON</h2></div></div>
+  <div class="prose-panel panel">
+    <ul>
+      <li><code>GET /receipts</code> returns HTML only when the <code>Accept</code> header contains <code>text/html</code> AND does <strong>not</strong> contain <code>application/json</code>. Otherwise it returns the unchanged JSON object <code>{{"receipts": [...]}}</code> (curl’s default <code>Accept: */*</code> gets JSON).</li>
+      <li><code>/receipts?format=json</code> forces JSON and <code>/receipts?format=html</code> forces HTML regardless of <code>Accept</code>.</li>
+      <li><code>GET /api/receipts</code> always returns JSON (<code>{{"receipts": [...]}}</code>) and ignores content negotiation.</li>
+      <li>Each <code>Receipt</code> has <code>id</code>, <code>txHash</code> (empty string until assigned), <code>payer</code> (string or null), <code>amount</code> (atomic units string), <code>network</code>, <code>asset</code>, <code>resource</code>, <code>settledAt</code>, and <code>status</code>. Status values include <code>settled</code>, <code>settlement_attempted</code>, <code>settlement_unknown:&lt;attemptId&gt;</code>, and <code>settlement_pending:&lt;attemptId&gt;</code> for reconciliation.</li>
+      <li>Receipts storage is file-backed (<code>RECEIPTS_FILE</code>) and single-writer. Read failures return HTTP 500 <code>receipts_unavailable</code>.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="section-block" id="accuracy-honesty" aria-labelledby="acc-doc-title">
+  <div class="section-heading"><div><span class="eyebrow">Measurement integrity</span><h2 id="acc-doc-title">Accuracy honesty</h2></div></div>
+  <div class="prose-panel panel">
+    <p><code>/api/accuracy</code> scores a <strong>deterministic string parser</strong> (<code>{method}</code>) against {cases} human-transcribed template cases. Current baseline overall field accuracy is <code>{overall}</code>, case exact match <code>{exact}</code>, and <code>isModelAccuracy: {is_model}</code>. These fixed-template scores do not measure LLM quality.</p>
+    <p>Two independent model passes exist in <code>src/inference.rs</code>: Fortytwo (extractor, <code>FORTYTWO_API_KEY</code>) and Z.ai (exception transcriber, <code>ZAI_API_KEY</code>). Pass 2 never sees pass 1 output and neither is a fallback for the other. Model fields currently report <code>status: "pending-approval"</code> when a key is unset (<code>configured</code> when a key exists) and <strong><code>modelAccuracy</code> stays <code>null</code></strong> until real model outputs are scored. Model accuracy is never fabricated, and inference passes are not wired into <code>/api/quote</code> prices.</p>
+  </div>
+</section>
+
+<section class="section-block" id="perks-honesty" aria-labelledby="perks-doc-title">
+  <div class="section-heading"><div><span class="eyebrow">Configuration status</span><h2 id="perks-doc-title">Perks status honesty</h2></div></div>
+  <div class="prose-panel panel">
+    <p><code>/status</code> and <code>/perks</code> report environment variable presence only. Status labels: <code>configured</code> (variable present), <code>public-fallback</code> (QuickNode/Alchemy unset; public RPC used), <code>pending-approval</code> (Chainstack/Fortytwo/Z.ai key or URL unset), and <code>pending-key</code> (PostHog or unconfigured research gateway key missing). Status endpoints never return env values, API keys, or admin tokens. They do not probe live endpoints and do not prove third-party approval, credits, balances, or active perks.</p>
+  </div>
+</section>
+
+<section class="panel testnet-card" id="testnet-proof" aria-labelledby="doc-testnet-title">
+  <div class="testnet-badge-row"><span class="badge badge-violet">TESTNET-ONLY PROOF</span><span class="mono">eip155:10143 · 0.02 USDC</span></div>
+  <h2 id="doc-testnet-title">Testnet settlement proof — not mainnet</h2>
+  <p>Testnet only (Monad testnet <code>eip155:10143</code>): one x402 exact settle of <strong>0.02 USDC</strong> proved the paid flow end to end — tx hash <code class="wrap-anywhere">{tx}</code>, receipt <code class="wrap-anywhere">{receipt_id}</code>. <strong>This is not a mainnet payment.</strong></p>
+  <p class="muted"><a class="text-link" href="{explorer}" target="_blank" rel="noopener noreferrer">explorer (external testnet link) ↗</a> · Mainnet receipts URL: <a class="text-link" href="https://rackcite.sieralabs.com/receipts">https://rackcite.sieralabs.com/receipts</a> (see also <a class="text-link" href="/receipts">/receipts</a>). No mainnet payment or settlement is claimed on this page.</p>
+</section>"##,
+        price_atomic = esc(price_atomic),
+        endpoint_rows = endpoint_rows,
+        curl_preview = code_block("Free redacted preview", "curl -s 'https://rackcite.sieralabs.com/api/preview?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
+        curl_replay = code_block("Free deterministic replay (/api/replay)", "curl -s https://rackcite.sieralabs.com/api/replay"),
+        curl_402 = code_block("Unpaid quote → 402 + PAYMENT-REQUIRED", "curl -i -s 'https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand'\n\n# Paid retry with an x402 client-signed payload:\n# curl -i -s -H \"PAYMENT-SIGNATURE: $PAYMENT_SIGNATURE\" 'https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
+        curl_receipts = code_block("Receipts JSON (curl Accept gets JSON)", "curl -s https://rackcite.sieralabs.com/receipts\ncurl -s https://rackcite.sieralabs.com/api/receipts\n# Force HTML / JSON explicitly:\ncurl -s 'https://rackcite.sieralabs.com/receipts?format=html'"),
+        curl_status = code_block("Perk & gateway status", "curl -s https://rackcite.sieralabs.com/status"),
+        curl_accuracy = code_block("Accuracy report", "curl -s https://rackcite.sieralabs.com/api/accuracy"),
+        error_rows = error_rows,
+        method = esc(str_at(baseline, "method")),
+        cases = metrics.get("caseCount").and_then(Value::as_u64).unwrap_or(0),
+        overall = esc(&metrics["overallFieldAccuracy"].to_string()),
+        exact = esc(&metrics["caseExactMatchRate"].to_string()),
+        is_model = baseline["isModelAccuracy"].as_bool().unwrap_or(false),
+        tx = TESTNET_TX,
+        receipt_id = TESTNET_RECEIPT_ID,
+        explorer = TESTNET_EXPLORER_URL,
+    );
+
+    layout(
+        "API Documentation — RackCite",
+        "/docs",
+        "RackCite x402 v2 payment flow, endpoint reference, validation, snapshot hashes, receipts negotiation, and honest accuracy/perk semantics.",
+        "docs-page",
+        &content,
+    )
+}
+
+const CSS: &str = r#"
+:root {
+  color-scheme: dark;
+  --bg: #050607;
+  --panel: #0D0F12;
+  --panel-raised: #12151B;
+  --line: rgba(255, 255, 255, .09);
+  --line-strong: rgba(255, 255, 255, .17);
+  --text: #F3F5F8;
+  --muted: #9CA5B3;
+  --dim: #707988;
+  --lime: #A3E635;
+  --lime-soft: rgba(163, 230, 53, .10);
+  --lime-line: rgba(163, 230, 53, .28);
+  --violet: #836EF9;
+  --violet-soft: rgba(131, 110, 249, .15);
+  --danger: #FCA5A5;
+  --amber: #FBBF24;
+  --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --radius: 16px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--bg); overflow-x: clip; scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background:
+    radial-gradient(900px 480px at 78% -8%, rgba(131, 110, 249, .10), transparent 65%),
+    radial-gradient(780px 460px at 12% 0%, rgba(163, 230, 53, .07), transparent 62%),
+    var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.6;
+  max-width: 100%;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+img { max-width: 100%; height: auto; display: block; }
+a { color: inherit; text-decoration: none; }
+p a, li a, dd a { color: var(--lime); text-decoration: underline; text-underline-offset: 3px; }
+a.text-link, a.btn, .nav-links a, .brand { text-decoration: none; }
+a.text-link:hover, .nav-links a:hover { color: var(--lime); }
+h1, h2, h3 { margin: 0 0 .5em; font-weight: 700; letter-spacing: -.025em; line-height: 1.12; }
+h1 { font-size: clamp(2.15rem, 5vw, 4.15rem); letter-spacing: -.045em; max-width: 15ch; }
+.page-head h1 { font-size: clamp(2rem, 4.3vw, 3.35rem); max-width: 19ch; }
+h2 { font-size: clamp(1.35rem, 2.4vw, 1.85rem); }
+h3 { font-size: 1.05rem; }
+p { margin: 0 0 1em; }
+code, pre, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+code { font-size: .9em; color: #D8DEE9; }
+p code, li code, td code, dd code { background: rgba(255,255,255,.05); border: 1px solid var(--line); border-radius: 5px; padding: .08em .35em; }
+pre code { background: none; border: 0; padding: 0; color: #DCE4EE; font-size: .85rem; }
+pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.wrap-anywhere { overflow-wrap: anywhere; word-break: break-word; }
+.muted { color: var(--muted); }
+.small-note { font-size: .84rem; }
+.lime-text, .lime { color: var(--lime); }
+.container { width: min(1180px, calc(100% - 40px)); margin-inline: auto; }
+.main-stack { display: grid; gap: 48px; padding-block: 34px 72px; }
+.main-stack > *, .section-block, .panel { min-width: 0; }
+.skip-link { position: absolute; left: -9999px; top: 0; background: var(--lime); color: #090B0E; padding: 10px 16px; font-weight: 700; z-index: 100; }
+.skip-link:focus { left: 12px; top: 12px; }
+:focus-visible { outline: 2px solid var(--lime); outline-offset: 3px; border-radius: 6px; }
+
+.site-header { position: sticky; top: 0; z-index: 40; background: rgba(5, 6, 7, .86); backdrop-filter: blur(16px); border-bottom: 1px solid var(--line); }
+.nav-inner { min-height: 72px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding-block: 8px; }
+.brand { display: inline-flex; align-items: center; gap: 11px; min-height: 44px; font-weight: 750; letter-spacing: -.02em; font-size: 1.1rem; flex-shrink: 0; }
+.logo-tile { width: 42px; height: 42px; border-radius: 11px; background: #fff; display: grid; place-items: center; box-shadow: 0 0 0 1px rgba(255,255,255,.14); flex-shrink: 0; }
+.logo-tile img { width: 30px; height: 27px; object-fit: contain; }
+.nav-links { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
+.nav-links a { min-height: 44px; display: inline-flex; align-items: center; padding: 0 13px; border-radius: 9px; color: var(--muted); font-size: .92rem; transition: color .16s ease, background .16s ease; }
+.nav-links a:hover, .nav-links a[aria-current="page"] { color: var(--text); background: rgba(255,255,255,.05); }
+.btn { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 18px; border-radius: 10px; font-weight: 650; font-size: .92rem; border: 1px solid transparent; cursor: pointer; transition: transform .16s ease, background .16s ease, border-color .16s ease; font-family: var(--sans); text-align: center; }
+.btn:hover { transform: translateY(-1px); }
+.btn-primary { background: var(--lime); color: #0B1006; }
+.btn-primary:hover { background: #B6F09C; }
+.btn-secondary { background: var(--panel-raised); color: var(--text); border-color: var(--line-strong); }
+.btn-secondary:hover { border-color: rgba(163,230,53,.45); }
+.btn-ghost { background: transparent; color: var(--text); border-color: var(--line); }
+.btn-ghost:hover { background: rgba(255,255,255,.04); border-color: var(--line-strong); }
+.btn-compact { padding: 8px 13px; font-size: .84rem; flex-shrink: 0; }
+.nav-cta { min-height: 42px; padding-block: 7px; }
+
+.hero { padding-top: 18px; }
+.eyebrow-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 22px; }
+.eyebrow { display: inline-block; font-family: var(--mono); font-size: .72rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; }
+.eyebrow-lime { color: var(--lime); }
+.monad-badge { display: inline-flex; align-items: center; gap: 6px; background: var(--violet-soft); color: #C4B8FF; border: 1px solid rgba(131,110,249,.36); padding: 4px 10px; border-radius: 999px; font-size: .75rem; font-weight: 600; }
+.hero h1 { max-width: 17ch; margin-bottom: 24px; }
+.hero-wedge { font-size: clamp(1.04rem, 1.8vw, 1.24rem); line-height: 1.58; color: #D2D8E2; max-width: 880px; margin-bottom: 28px; }
+.cta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.hero-microcopy { color: var(--muted); font-size: .86rem; margin-top: 18px; max-width: 760px; }
+
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
+.verdict-card { border-color: var(--lime-line); background: linear-gradient(135deg, rgba(163,230,53,.075), rgba(13,15,18,.96) 48%), var(--panel); animation: rise .45s ease-out both; }
+.verdict-top, .section-heading, .preview-head, .perk-head, .form-head, .evidence-head, .testnet-badge-row { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 14px; }
+.verdict-top h2 { margin-bottom: 0; font-size: clamp(1.3rem, 2.4vw, 1.85rem); }
+.badge { display: inline-flex; align-items: center; border: 1px solid var(--line-strong); border-radius: 999px; padding: 4px 11px; font-size: .75rem; color: #CBD3DF; background: rgba(255,255,255,.035); }
+.badge-lime { color: var(--lime); border-color: var(--lime-line); background: var(--lime-soft); }
+.badge-violet { color: #CFC5FF; border-color: rgba(131,110,249,.42); background: var(--violet-soft); letter-spacing: .08em; font-weight: 700; }
+.mini-badge { display: inline-flex; font-size: .68rem; color: var(--lime); background: var(--lime-soft); border: 1px solid var(--lime-line); padding: 2px 7px; border-radius: 6px; margin-top: 6px; width: fit-content; }
+.snapshot-label { margin-top: 12px; color: var(--muted); font-family: var(--mono); font-size: .8rem; }
+.verdict-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-block: 20px; }
+.metric { background: rgba(5,6,7,.58); border: 1px solid var(--line); border-radius: 12px; padding: 18px; display: flex; flex-direction: column; min-width: 0; }
+.metric-label { color: var(--muted); font-size: .8rem; margin-bottom: 6px; }
+.metric-value { font-size: clamp(1.7rem, 3.4vw, 2.45rem); line-height: 1.15; letter-spacing: -.03em; }
+.metric-value small, .price-cell small, .evidence-price small { font-size: .42em; color: var(--muted); font-weight: 500; margin-left: 3px; }
+.metric-sub { color: var(--muted); font-size: .78rem; margin-top: 8px; overflow-wrap: anywhere; }
+.verdict-verbatim { font-size: 1.02rem; color: #E4E9F1; max-width: 900px; }
+.verdict-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+
+.section-block { display: grid; gap: 16px; }
+.section-heading { align-items: flex-end; }
+.section-heading h2 { margin-bottom: 0; }
+.section-note { margin: 0; color: var(--muted); font-family: var(--mono); font-size: .82rem; }
+.muted-section { opacity: .92; }
+.muted-panel { background: #0A0C0F; }
+.table-panel { padding: 0; overflow: hidden; }
+.flush-table { background: rgba(5,6,7,.4); border: 1px solid var(--line); border-radius: 12px; }
+.data-table { width: 100%; border-collapse: collapse; text-align: left; table-layout: auto; }
+.data-table th { font-family: var(--mono); font-weight: 600; font-size: .7rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); background: rgba(255,255,255,.025); padding: 13px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.data-table td { padding: 15px 14px; border-bottom: 1px solid var(--line); vertical-align: middle; font-size: .88rem; min-width: 0; }
+.data-table tbody tr:last-child td { border-bottom: 0; }
+.data-table tbody tr { transition: background .15s ease; }
+.data-table tbody tr:hover { background: rgba(255,255,255,.025); }
+.data-table .winner-row { background: rgba(163,230,53,.045); }
+.data-table .winner-row:hover { background: rgba(163,230,53,.075); }
+.provider-cell { display: flex; flex-direction: column; align-items: flex-start; }
+.price-cell { color: var(--lime); font-weight: 700; font-size: 1.28rem !important; white-space: nowrap; }
+.small-mono { font-size: .78rem !important; overflow-wrap: anywhere; word-break: break-word; }
+.hash { font-size: .8rem; color: #C6CEDB; overflow-wrap: anywhere; }
+.table-link { display: inline-flex; align-items: center; min-height: 44px; color: #D5DCE8; text-decoration: underline; text-decoration-color: rgba(255,255,255,.22); text-underline-offset: 4px; }
+.table-link:hover { color: var(--lime); }
+.rejected-table td { color: #B5BCC8; }
+.rejected-table .price-cell, .rejected-table td:nth-child(4) { color: #AEB7C4; }
+.reason-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.reason-list code { color: #E4B7B7; background: rgba(252,165,165,.06); border-color: rgba(252,165,165,.16); overflow-wrap: anywhere; }
+.text-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--lime); font-weight: 600; font-size: .88rem; }
+.text-link:hover { text-decoration: underline; text-underline-offset: 4px; }
+
+.evidence-details { border: 1px solid var(--line); border-radius: 12px; background: rgba(13,15,18,.65); padding: 0 18px; }
+.evidence-details summary { min-height: 48px; display: flex; align-items: center; cursor: pointer; font-weight: 600; font-size: .88rem; color: #CBD3DF; }
+.passage-list { list-style: none; margin: 0 0 18px; padding: 0; display: grid; gap: 12px; }
+.passage-list li { border-top: 1px solid var(--line); padding-top: 12px; }
+.passage-list .badge { margin-left: 8px; }
+.passage-text { margin: 6px 0; color: #D8DEE8; }
+.plain-list { display: block; margin-top: 4px; }
+.plain-list li { margin-bottom: 6px; }
+.block-hash { display: block; color: var(--muted); overflow-wrap: anywhere; word-break: break-all; font-size: .74rem; }
+
+.empty-state { border: 1px dashed var(--line-strong); border-radius: 14px; padding: 24px; background: rgba(13,15,18,.7); }
+.empty-state strong { font-size: 1.05rem; display: block; margin-bottom: 6px; }
+.empty-state p { margin: 0; color: var(--muted); }
+.evidence-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 14px; }
+.evidence-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; min-width: 0; }
+.evidence-card .badge { font-size: .68rem; }
+.evidence-price { font-size: 2rem; font-weight: 700; color: var(--lime); margin: 14px 0 4px; letter-spacing: -.03em; }
+.evidence-caveat { color: #D3DAE5; font-size: .88rem; }
+.mini-meta { margin: 14px 0 6px; display: grid; gap: 8px; font-size: .78rem; }
+.mini-meta div { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.mini-meta dt { color: var(--muted); }
+.mini-meta dd { margin: 0; overflow-wrap: anywhere; text-align: right; }
+
+.proof-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
+.proof-item { padding: 20px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.proof-item:last-child { border-right: 0; }
+.proof-label { font-family: var(--mono); font-size: .7rem; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); }
+.proof-item strong { font-size: 1.12rem; }
+.proof-item small { color: var(--muted); }
+.split-feature { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); gap: 18px; align-items: stretch; }
+.banner-card { padding: 10px; display: flex; flex-direction: column; gap: 10px; margin: 0; }
+.banner-card img { border-radius: 11px; border: 1px solid rgba(255,255,255,.12); background: #fff; width: 100%; height: auto; display: block; }
+.banner-card figcaption { padding: 4px 8px 6px; color: var(--muted); font-size: .82rem; }
+.curl-card { display: flex; flex-direction: column; gap: 12px; }
+.code-block { border: 1px solid var(--line); border-radius: 11px; background: #07090C; overflow: hidden; min-width: 0; }
+.code-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: .75rem; color: var(--muted); background: rgba(255,255,255,.025); }
+.code-block pre { padding: 14px; }
+.copy-btn { min-height: 44px; margin: -6px 0; padding: 4px 12px; border-radius: 8px; border: 1px solid var(--line-strong); background: rgba(255,255,255,.05); color: var(--text); font: inherit; cursor: pointer; }
+.copy-btn:hover { border-color: var(--lime); color: var(--lime); }
+.js-only { display: none !important; }
+html.js .js-only { display: inline-flex !important; }
+
+.steps-grid { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.step-card { position: relative; }
+.step-num { color: var(--lime); font-size: .82rem; display: block; margin-bottom: 18px; }
+.step-card p { color: var(--muted); font-size: .88rem; margin: 0; }
+
+.page-head { padding-top: 8px; }
+.lead { color: #C6CEDB; font-size: 1.08rem; max-width: 860px; }
+.console-form { display: grid; gap: 20px; }
+.form-head h2 { margin-bottom: 0; }
+.form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.field { display: flex; flex-direction: column; gap: 7px; min-width: 0; font-weight: 600; font-size: .88rem; }
+.field select, .field input { width: 100%; min-height: 46px; background: #07090C; border: 1px solid var(--line-strong); color: var(--text); border-radius: 9px; padding: 9px 12px; font-size: .95rem; font-family: var(--sans); }
+.field input.mono { font-family: var(--mono); }
+.field select:focus, .field input:focus { border-color: var(--lime); }
+.field small { color: var(--muted); font-weight: 400; font-size: .76rem; line-height: 1.4; }
+.form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.form-note { font-size: .84rem; }
+.preview-stack { display: grid; gap: 18px; }
+.preview-head h2 { margin-bottom: 0; }
+.preview-panel { display: grid; gap: 16px; }
+.honesty-note { background: rgba(163,230,53,.055); border: 1px solid var(--lime-line); border-radius: 11px; padding: 14px 16px; color: #DCE5D4; font-size: .88rem; }
+.redacted-pill { display: inline-flex; align-items: center; min-height: 30px; padding: 3px 10px; border-radius: 7px; background: repeating-linear-gradient(-45deg, rgba(255,255,255,.08), rgba(255,255,255,.08) 5px, rgba(255,255,255,.13) 5px, rgba(255,255,255,.13) 10px); border: 1px solid var(--line-strong); font-size: .76rem; font-weight: 700; letter-spacing: .06em; color: #D7DEE9; }
+.block-note { display: block; font-size: .74rem; color: var(--muted); margin-top: 4px; }
+.preview-meta { color: var(--muted); font-size: .76rem; overflow-wrap: anywhere; }
+.paid-panel { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); gap: 24px; border-color: var(--lime-line); background: linear-gradient(120deg, rgba(163,230,53,.07), transparent 60%), var(--panel); }
+.paid-panel h3 { font-size: 1.5rem; }
+.paid-terms { display: flex; flex-wrap: wrap; gap: 20px; margin-top: 16px; }
+.paid-terms div { display: flex; flex-direction: column; gap: 3px; }
+.paid-terms span:first-child { color: var(--muted); font-size: .76rem; }
+.paid-terms strong { font-size: 1.02rem; }
+.paid-actions { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; }
+.paid-actions .btn { width: 100%; }
+.link-row { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.status-chip-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.status-chip { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 12px 14px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); }
+.chip-env { display: block; font-size: .7rem; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+
+.status-pill { display: inline-flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; padding: 4px 10px; border-radius: 999px; font-family: var(--mono); font-size: .72rem; font-weight: 600; border: 1px solid var(--line-strong); background: rgba(255,255,255,.04); color: #D4DBE6; white-space: nowrap; overflow-wrap: anywhere; }
+.status-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+.status-positive { color: var(--lime); border-color: var(--lime-line); background: var(--lime-soft); }
+.status-pending { color: #FCD34D; border-color: rgba(252,211,77,.25); background: rgba(252,211,77,.07); }
+.status-fallback { color: #AFC8FF; border-color: rgba(175,200,255,.25); background: rgba(175,200,255,.07); }
+.status-warn { color: #FDBA74; border-color: rgba(253,186,116,.25); background: rgba(253,186,116,.07); }
+.status-danger { color: var(--danger); border-color: rgba(252,165,165,.28); background: rgba(252,165,165,.07); }
+
+.error-panel { display: flex; align-items: flex-start; gap: 18px; border-color: rgba(252,165,165,.35); background: linear-gradient(120deg, rgba(252,165,165,.07), transparent 55%), var(--panel); }
+.error-icon { flex-shrink: 0; padding: 8px 11px; border-radius: 10px; background: rgba(252,165,165,.11); color: var(--danger); font-weight: 700; }
+.error-panel h2, .error-panel h1 { font-size: 1.5rem; }
+.error-message { color: #FFE4E4; font-size: 1.04rem; font-weight: 600; }
+
+.metric-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.mini-stat { display: flex; flex-direction: column; gap: 4px; }
+.mini-stat span { color: var(--muted); font-size: .82rem; }
+.mini-stat strong { font-size: 2rem; color: var(--lime); }
+.mainnet-empty strong { font-size: 1.25rem; }
+.testnet-card { border-color: rgba(131,110,249,.38); background: linear-gradient(135deg, rgba(131,110,249,.10), transparent 55%), var(--panel); }
+.testnet-warning { color: #DED8FF; font-size: 1rem; margin-top: 12px; }
+.testnet-card h2 { margin-top: 14px; }
+.proof-dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
+.proof-dl div { background: rgba(5,6,7,.55); border: 1px solid var(--line); padding: 12px 14px; border-radius: 10px; min-width: 0; }
+.proof-dl dt { color: var(--muted); font-size: .76rem; margin-bottom: 4px; }
+.proof-dl dd { margin: 0; font-size: .84rem; }
+
+.perk-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.perk-card { display: flex; flex-direction: column; gap: 12px; }
+.perk-card h2 { font-size: 1.2rem; margin: 0; }
+.perk-role { color: #C8D0DC; font-size: .9rem; margin: 0; flex: 1; }
+.perk-meta { margin: 0; display: grid; gap: 9px; }
+.perk-meta div { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--line); padding-top: 10px; }
+.perk-meta dt { color: var(--muted); font-size: .8rem; }
+.perk-meta dd { margin: 0; overflow-wrap: anywhere; }
+.honesty-banner { border: 1px solid rgba(131,110,249,.32); background: rgba(131,110,249,.08); border-radius: 12px; padding: 16px 18px; color: #DCD7F7; font-size: .9rem; margin-top: 18px; }
+.gateway-card h3 { margin-top: 22px; }
+.attempt-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 10px; }
+.attempt-list li { border: 1px solid var(--line); background: rgba(5,6,7,.45); border-radius: 10px; padding: 12px 14px; }
+.attempt-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.attempt-ids { font-size: .8rem; margin-top: 6px; }
+.attempt-error { color: #F7C6C6; font-size: .75rem; margin-top: 6px; }
+.accuracy-flags { display: flex; flex-direction: column; gap: 6px; background: rgba(5,6,7,.55); padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); font-size: .8rem; margin-bottom: 12px; }
+
+.docs-hero h1 { max-width: none; }
+.prose-panel p, .prose-panel li { color: #CBD3DF; }
+.prose-panel ul, .doc-steps { padding-left: 22px; display: grid; gap: 10px; margin-bottom: 0; }
+.doc-steps { margin-top: 12px; }
+.canonical-pre { background: #07090C; border: 1px solid var(--line); padding: 16px; border-radius: 10px; margin-bottom: 16px; }
+.curl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.docs-table td:nth-child(5) { min-width: 240px; }
+
+.mobile-verdict { display: none; }
+.site-footer { border-top: 1px solid var(--line); padding-block: 28px 36px; background: #040506; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 20px; }
+.footer-brand { display: flex; align-items: center; gap: 14px; max-width: 640px; }
+.footer-brand p { margin: 3px 0 0; font-size: .8rem; }
+.footer-logo-tile { width: 58px; height: 58px; background: #fff; border-radius: 12px; padding: 5px; flex-shrink: 0; display: grid; place-items: center; }
+.footer-logo-tile img { width: 48px; height: 48px; object-fit: contain; border-radius: 6px; }
+.footer-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.footer-links a { min-height: 44px; display: inline-flex; align-items: center; color: var(--muted); font-size: .82rem; }
+.footer-links a:hover { color: var(--lime); }
+
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+.hero { animation: rise .4s ease-out both; }
+
+@media (max-width: 980px) {
+  .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .steps-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .perk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .split-feature, .paid-panel { grid-template-columns: minmax(0, 1fr); }
+  .proof-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .proof-item:nth-child(2) { border-right: 0; }
+  .proof-item:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+  .status-chip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 760px) {
+  .container { width: min(100% - 24px, 1180px); }
+  .main-stack { padding-block: 22px 56px; gap: 36px; }
+  body.landing-page { padding-bottom: 104px; }
+  .nav-inner { justify-content: flex-start; gap: 4px 12px; }
+  .brand { margin-right: auto; }
+  .nav-links { order: 3; width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  .nav-links a { justify-content: center; padding: 0 4px; font-size: .86rem; background: rgba(255,255,255,.03); }
+  .nav-cta { min-height: 44px; padding-inline: 12px; }
+  .panel { padding: 18px; border-radius: 13px; }
+  .table-panel { padding: 0; border: 0; background: transparent; overflow: visible; }
+  .flush-table { border: 0; background: transparent; }
+  .data-table, .data-table tbody, .data-table tr, .data-table td { display: block; width: 100%; }
+  .data-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+  .data-table tbody { display: grid; gap: 12px; }
+  .data-table tr { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 8px 14px; }
+  .data-table .winner-row { border-color: var(--lime-line); background: rgba(163,230,53,.05); }
+  .data-table td { display: flex; justify-content: space-between; align-items: center; gap: 12px; text-align: right; padding: 10px 0; border-bottom: 1px solid var(--line); min-width: 0; font-size: .88rem; }
+  .data-table td:last-child { border-bottom: 0; }
+  .data-table td::before { content: attr(data-label); flex: 0 0 36%; max-width: 40%; text-align: left; color: var(--muted); font-family: var(--mono); font-size: .68rem; text-transform: uppercase; letter-spacing: .06em; font-weight: 500; }
+  .data-table td > * { min-width: 0; }
+  .provider-cell { align-items: flex-end; }
+  .price-cell { white-space: normal; }
+  .reason-list { text-align: left; padding-left: 16px; max-width: 60%; }
+  .table-link { justify-content: flex-end; }
+  .verdict-metrics, .metric-strip, .proof-dl, .form-grid, .perk-grid, .curl-grid, .status-chip-grid { grid-template-columns: minmax(0, 1fr); }
+  .proof-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .proof-item { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 14px; }
+  .proof-item:nth-child(2n) { border-right: 0; }
+  .proof-item:nth-last-child(-n+2) { border-bottom: 0; }
+  .steps-grid { grid-template-columns: minmax(0, 1fr); }
+  .docs-table td:nth-child(5) { min-width: 0; }
+  .error-panel { flex-direction: column; gap: 10px; }
+  .mobile-verdict {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    z-index: 50;
+    background: rgba(13,15,18,.96);
+    backdrop-filter: blur(14px);
+    border: 1px solid var(--lime-line);
+    box-shadow: 0 14px 40px rgba(0,0,0,.55);
+    border-radius: 14px;
+    padding: 10px 12px;
+  }
+  .mobile-verdict-copy { display: flex; flex-direction: column; line-height: 1.3; min-width: 0; }
+  .mobile-verdict-copy > span { font-size: .65rem; color: var(--muted); font-family: var(--mono); }
+  .mobile-verdict-copy strong { font-size: .9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mobile-verdict-copy small { font-size: .72rem; color: #C8D2DF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
+
+@media (max-width: 760px) { .landing-page .main-stack { padding-bottom: 118px; } }
+@media (max-width: 430px) {
+  .btn { padding-inline: 14px; }
+  .cta-row .btn { width: 100%; }
+  .verdict-actions .btn { width: 100%; }
+  .proof-strip { grid-template-columns: minmax(0, 1fr); }
+  .proof-item, .proof-item:nth-child(2n) { border-right: 0; border-bottom: 1px solid var(--line); }
+  .proof-item:last-child { border-bottom: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+"#;
+
+const JS: &str = r#"
+document.documentElement.classList.add('js');
+(function () {
+  document.querySelectorAll('.copy-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var block = btn.closest('.code-block');
+      var pre = block && block.querySelector('pre');
+      if (!pre) return;
+      var text = pre.innerText;
+      var done = function () {
+        var previous = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(function () { btn.textContent = previous || 'Copy'; }, 1400);
+      };
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(done).catch(function () {});
+      } else {
+        var area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        try { document.execCommand('copy'); done(); } catch (_) {}
+        document.body.removeChild(area);
+      }
+    });
+  });
+
+  document.querySelectorAll('form[data-preview-form]').forEach(function (form) {
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var target = document.getElementById('preview-result');
+      var submit = form.querySelector('button[type="submit"]');
+      if (!target) { form.submit(); return; }
+      var query = new URLSearchParams(new FormData(form)).toString();
+      target.setAttribute('aria-busy', 'true');
+      if (submit) submit.setAttribute('aria-disabled', 'true');
+      fetch('/partials/preview?' + query, {
+        headers: { 'Accept': 'text/html', 'X-Requested-With': 'fetch' },
+        credentials: 'same-origin'
+      }).then(function (res) {
+        return res.text().then(function (html) { return { ok: true, html: html }; });
+      }).then(function (result) {
+        target.innerHTML = result.html;
+        if (window.history && history.replaceState) {
+          history.replaceState(null, '', '/dashboard?' + query);
+        }
+      }).catch(function () {
+        window.location.assign('/dashboard?' + query);
+      }).finally(function () {
+        target.setAttribute('aria-busy', 'false');
+        if (submit) submit.removeAttribute('aria-disabled');
+      });
+    });
+  });
+})();
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixed_now() -> &'static str {
+        "2026-12-24T12:00:00Z"
+    }
+
+    #[test]
+    fn esc_escapes_html_and_attributes() {
+        assert_eq!(
+            esc(r#"<script>"x" & 'y'</script>"#),
+            "&lt;script&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/script&gt;"
+        );
+        assert_eq!(esc("Plain — PCIe"), "Plain — PCIe");
+        let malicious_hours = raw_form_value(Some("hours=%22%3E%3Csvg%3E"), "hours", "168");
+        assert!(esc(&malicious_hours).contains("&quot;&gt;&lt;svg&gt;"));
+    }
+
+    #[test]
+    fn landing_has_wedge_verdict_rejected_and_evidence_states() {
+        let replay = crate::compare::replay_example();
+        let html = landing_page(&replay, &[], "20000");
+        assert!(html.contains("Before an agent rents an H100, RackCite tells it which comparable quote is cheapest right now — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad."));
+        assert!(html.contains("Example snapshot · checked 2026-12-24 · not a live quote"));
+        assert!(html.contains("Hyperstack"));
+        assert!(html.contains("$3.84"));
+        assert!(html.contains("$645.12"));
+        assert!(html.contains("$92.40"));
+        assert!(html.contains("RunPod Secure"));
+        assert!(html.contains("$737.52"));
+        assert!(html.contains("variant PCIe != SXM"));
+        assert!(html.contains("billing reserved != on-demand"));
+        assert!(html.contains("rejectionReasons"));
+        assert!(html.contains("No gateway snapshot rows stored yet"));
+        assert!(html.contains("property=\"og:image\""));
+        assert!(html.contains("data-label=\"$/h\""));
+        let verdict_pos = html.find("verdict-card").unwrap();
+        let table_pos = html.find("id=\"compare-title\"").unwrap();
+        assert!(verdict_pos < table_pos);
+
+        let full_hash = replay["quotes"][0]["snapshotHash"].as_str().unwrap();
+        assert!(html.contains(&full_hash[..12]));
+        assert!(html.contains(&format!("title=\"{full_hash}\"")));
+
+        let populated = vec![
+            QuoteRow {
+                provider: "Lambda".to_string(),
+                gpu: "H100".to_string(),
+                variant: "SXM".to_string(),
+                billing: "on-demand".to_string(),
+                price_per_hour_usd: 4.11,
+                source_url: "https://lambda.com/pricing".to_string(),
+                checked_at: "2026-12-24T10:00:00Z".to_string(),
+                source_type: "gateway-evidence".to_string(),
+                source_passage: String::new(),
+                source_passage_kind: "provider-page".to_string(),
+                evidence_id: Some("ev_lambda_fixture_123".to_string()),
+                request_id: None,
+            },
+            QuoteRow {
+                provider: "Vast.ai".to_string(),
+                gpu: "H100".to_string(),
+                variant: "SXM".to_string(),
+                billing: "on-demand".to_string(),
+                price_per_hour_usd: 2.67,
+                source_url: "https://aliteq.com/vast-ai-pricing".to_string(),
+                checked_at: "2026-12-24T10:00:00Z".to_string(),
+                source_type: "gateway-evidence".to_string(),
+                source_passage: String::new(),
+                source_passage_kind: "provider-page".to_string(),
+                evidence_id: Some("ev_vast_fixture_456".to_string()),
+                request_id: None,
+            },
+        ];
+        let with_evidence = landing_page(&replay, &populated, "20000");
+        assert!(with_evidence.contains("per-GPU price from the HGX H100 node row"));
+        assert!(with_evidence.contains("typical marketplace rate"));
+        assert!(with_evidence.contains("$4.11"));
+        assert!(with_evidence.contains("$2.67"));
+        assert!(with_evidence.contains("ev_lambda_fi"));
+    }
+
+    #[test]
+    fn dashboard_partial_is_redacted_and_handles_invalid_params() {
+        let (code, partial) = preview_partial(None, fixed_now(), "20000");
+        assert_eq!(code, StatusCode::OK);
+        assert!(!partial.contains("3.84"));
+        assert!(!partial.contains("4.39"));
+        assert!(partial.contains("Redacted"));
+        assert!(partial.contains("href=\"/api/replay\""));
+        assert!(partial.contains("/api/quote?gpu=H100&amp;hours=168&amp;variant=SXM&amp;billing=on-demand"));
+        assert!(partial.contains("0.02 USDC"));
+        assert!(partial.contains("20000 atomic"));
+        assert!(partial.contains("eip155:143"));
+
+        let (code, pcie) = preview_partial(
+            Some("gpu=H100&hours=24&variant=PCIe&billing=on-demand"),
+            fixed_now(),
+            "20000",
+        );
+        assert_eq!(code, StatusCode::OK);
+        assert!(pcie.contains("hours=24&amp;variant=PCIe"));
+        assert!(!pcie.contains("3.84"));
+
+        let (code, bad_partial) = preview_partial(Some("hours=0"), fixed_now(), "20000");
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(bad_partial.contains("Parameter &#39;hours&#39; must be an integer between 1 and 8760"));
+
+        let status = json!({});
+        let (dash_code, dash_html) =
+            dashboard_page(Some("billing=spot"), fixed_now(), &status, "20000");
+        assert_eq!(dash_code, StatusCode::BAD_REQUEST);
+        assert!(dash_html.contains("spot/reserved quotes are not sourced yet"));
+
+        let xss_raw = Some("hours=%3Cscript%3Ealert(1)%3C/script%3E");
+        let (_, xss_html) = dashboard_page(xss_raw, fixed_now(), &status, "20000");
+        assert!(!xss_html.contains("<script>alert(1)</script>"));
+        assert!(xss_html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn perks_page_uses_fixture_status_strings_and_no_values() {
+        let fixture = json!({
+            "fortytwo": {"status": "pending-approval", "env": "FORTYTWO_API_KEY", "secret": "SHOULD_NOT_APPEAR"},
+            "zai": {"status": "configured", "env": "ZAI_API_KEY"},
+            "quicknode": {"status": "public-fallback", "env": "QUICKNODE_RPC_URL"},
+            "chainstack": {"status": "pending-approval", "env": "CHAINSTACK_RPC_URL"},
+            "alchemy": {"status": "public-fallback", "env": "ALCHEMY_RPC_URL"},
+            "analytics": {"status": "pending-key", "env": "POSTHOG_API_KEY"},
+            "researchGateway": {
+                "configured": false,
+                "refreshIntervalSecs": 21600,
+                "lastUpdatedAt": "2026-12-24T11:00:00Z",
+                "snapshotFileRows": 1,
+                "attempts": [{
+                    "provider": "Lambda", "ok": true, "evidenceId": "ev_fixture_perks_999",
+                    "checkedAt": "2026-12-24T10:59:00Z", "sourceUrl": "https://lambda.com/pricing"
+                }]
+            }
+        });
+        let accuracy = crate::inference::accuracy_report_with_keys(None, None);
+        let html = perks_page(&fixture, &accuracy);
+        assert!(html.contains("pending-approval"));
+        assert!(html.contains("public-fallback"));
+        assert!(html.contains("pending-key"));
+        assert!(html.contains("configured"));
+        assert!(html.contains("21600 seconds"));
+        assert!(html.contains("2026-12-24T11:00:00Z"));
+        assert!(html.contains("ev_fixture_perks"));
+        assert!(html.contains("No credits or active perks are claimed."));
+        assert!(html.contains("modelAccuracy"));
+        assert!(!html.contains("SHOULD_NOT_APPEAR"));
+    }
+
+    #[test]
+    fn docs_and_receipts_html_are_complete_and_honest() {
+        let accuracy = crate::inference::accuracy_report_with_keys(None, None);
+        let docs = docs_page(&accuracy, "20000");
+        for expected in [
+            TESTNET_TX,
+            "This is not a mainnet payment.",
+            "https://rackcite.sieralabs.com/receipts",
+            "/api/replay",
+            "priceCents",
+            "/partials/preview",
+            "/api/receipts",
+            "/perks",
+            "invalid_payment_signature",
+            "receipts_unavailable",
+            "isModelAccuracy",
+        ] {
+            assert!(docs.contains(expected), "docs missing {expected}");
+        }
+        assert!(docs.contains("pending-approval"));
+
+        let page = receipts_page(&[], "20000");
+        assert!(page.contains("No mainnet receipts yet"));
+        assert!(page.contains("TESTNET-ONLY"));
+        assert!(page.contains("This is not a mainnet payment."));
+        assert!(page.contains(TESTNET_EXPLORER_URL));
+    }
+}
