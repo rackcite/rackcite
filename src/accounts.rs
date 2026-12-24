@@ -824,15 +824,6 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    pub fn is_blocked(&self, key: &str, now: i64, max_failures: usize, window_secs: i64) -> bool {
-        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(times) = map.get(key) else {
-            return false;
-        };
-        let recent = times.iter().filter(|&&t| now - t < window_secs).count();
-        recent >= max_failures
-    }
-
     /// Atomically checks the limit and records an attempt under one lock.
     /// Returns true when allowed, false when blocked.
     pub fn try_record(
@@ -855,18 +846,6 @@ impl RateLimiter {
         }
         entry.push_back(now);
         true
-    }
-
-    pub fn record_failure(&self, key: &str, now: i64, window_secs: i64) {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > 10_000 {
-            map.retain(|_, ts| ts.back().map(|t| now - t < window_secs * 4).unwrap_or(false));
-        }
-        let entry = map.entry(key.to_string()).or_default();
-        while entry.front().map(|&t| now - t >= window_secs).unwrap_or(false) {
-            entry.pop_front();
-        }
-        entry.push_back(now);
     }
 
     pub fn clear(&self, key: &str) {
@@ -923,19 +902,18 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abcd"));
         let rl = RateLimiter::default();
         for i in 0..10 {
-            assert!(!rl.is_blocked("k", 1000 + i, 10, 900));
-            rl.record_failure("k", 1000 + i, 900);
+            assert!(rl.try_record("k", 1000 + i, 10, 900));
         }
-        assert!(rl.is_blocked("k", 1015, 10, 900));
-        assert!(!rl.is_blocked("other", 1015, 10, 900));
+        assert!(!rl.try_record("k", 1015, 10, 900));
+        assert!(rl.try_record("other", 1015, 10, 900));
         rl.clear("k");
-        assert!(!rl.is_blocked("k", 1015, 10, 900));
-        // Window expiry: failures older than window drop out.
+        assert!(rl.try_record("k", 1015, 10, 900));
+        // Window expiry: attempts older than window drop out.
         for i in 0..10 {
-            rl.record_failure("w", 1000 + i, 900);
+            assert!(rl.try_record("w", 1000 + i, 10, 900));
         }
-        assert!(rl.is_blocked("w", 1015, 10, 900));
-        assert!(!rl.is_blocked("w", 1910, 10, 900));
+        assert!(!rl.try_record("w", 1015, 10, 900));
+        assert!(rl.try_record("w", 1910, 10, 900));
     }
 
     #[tokio::test]

@@ -1241,7 +1241,7 @@ async fn login_post(
     let now = accounts::now_unix();
     let rl_key = format!("login:{}|{}", accounts::normalize_email(email_raw), client_ip(&headers, remote));
 
-    if state.login_limiter.is_blocked(&rl_key, now, 10, 900) {
+    if !state.login_limiter.try_record(&rl_key, now, 10, 900) {
         let html = ui::auth_form_page(&ui::AuthFormSpec {
             is_signup: false,
             csrf_token: &csrf_token,
@@ -1304,7 +1304,6 @@ async fn login_post(
             }
         }
         None => {
-            state.login_limiter.record_failure(&rl_key, now, 900);
             let html = ui::auth_form_page(&ui::AuthFormSpec {
                 is_signup: false,
                 csrf_token: &csrf_token,
@@ -3131,7 +3130,12 @@ mod tests {
         let client_ip_key = "signup-ip:203.0.113.50";
 
         // One successful signup must not clear prior attempts on the same IP key.
-        srv.state.signup_limiter.record_failure(client_ip_key, accounts::now_unix(), 3600);
+        assert!(srv.state.signup_limiter.try_record(
+            client_ip_key,
+            accounts::now_unix(),
+            SIGNUP_RATE_MAX,
+            SIGNUP_RATE_WINDOW_SECS
+        ));
         let get = client
             .get(format!("{}/signup", srv.base))
             .header("x-forwarded-for", "203.0.113.50")
@@ -3155,10 +3159,8 @@ mod tests {
             .unwrap();
         assert_eq!(post.status(), 303);
         // Both the pre-existing attempt and the successful signup are counted:
-        // total is 2 now (it would be 0 if success had cleared the key).
-        assert!(srv.state.signup_limiter.is_blocked(client_ip_key, accounts::now_unix(), 2, 3600));
-        assert!(!srv.state.signup_limiter.is_blocked(client_ip_key, accounts::now_unix(), 3, 3600));
-
+        // the remaining budget is SIGNUP_RATE_MAX - 2 (it would be SIGNUP_RATE_MAX - 1
+        // or the full MAX if success had cleared the key).
         // Fill the rest of the window budget directly so the next request hits the limit.
         for _ in 0..(SIGNUP_RATE_MAX - 2) {
             assert!(srv.state.signup_limiter.try_record(client_ip_key, accounts::now_unix(), SIGNUP_RATE_MAX, SIGNUP_RATE_WINDOW_SECS));
