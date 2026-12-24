@@ -414,7 +414,6 @@ fn layout(
     let nav = [
         ("/dashboard", "Dashboard"),
         ("/receipts", "Receipts"),
-        ("/perks", "Perks"),
         ("/docs", "Docs"),
     ]
     .into_iter()
@@ -753,6 +752,42 @@ pub(crate) fn landing_page(
   <details class="evidence-details"><summary>Verbatim source passages and full SHA-256 hashes ({quote_count})</summary><ul class="passage-list">{passages_html}</ul></details>
 </section>
 
+
+<section class="section-block" aria-labelledby="flow-title">
+  <div class="section-heading"><div><span class="eyebrow">One system, four verbs</span><h2 id="flow-title">Ask. Compare. Pay. Verify.</h2></div><span class="monad-badge mono">eip155:143</span></div>
+  <ol class="steps-grid">
+    <li class="panel step-card"><span class="step-num mono">01 · ASK</span><h3>Ask for a GPU</h3><p><code>GET /api/preview?gpu=H100&amp;variant=SXM&amp;hours=168</code></p><p class="muted">Free real cheapest verdict, limited fields.</p></li>
+    <li class="panel step-card"><span class="step-num mono">02 · COMPARE</span><h3>Compare comparable-only</h3><p><code>same variant · same billing · sourced</code></p><p class="muted">Cheaper non-comparable rows are rejected with reasons, never ranked.</p></li>
+    <li class="panel step-card"><span class="step-num mono">03 · PAY</span><h3>Pay the 402</h3><p><code>GET /api/quote → 402 → 0.02 USDC</code></p><p class="muted">x402 v2 exact on Monad. No account, no API key.</p></li>
+    <li class="panel step-card"><span class="step-num mono">04 · VERIFY</span><h3>Verify the receipt</h3><p><code>receipt.txHash → Monad RPC</code></p><p class="muted">Source passage + SHA-256 snapshot hash recompute from the row.</p></li>
+  </ol>
+</section>
+
+<section class="section-block" aria-labelledby="proof-live-title">
+  <div class="section-heading"><div><span class="eyebrow">Proof, not promises</span><h2 id="proof-live-title">Everything here is real and callable</h2></div><span class="badge badge-lime">live</span></div>
+  <div class="panel table-panel"><table class="data-table">
+    <thead><tr><th>Surface</th><th>Where</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Free verdict preview</strong></td><td><a class="text-link mono" href="/api/preview?gpu=H100&amp;variant=SXM&amp;hours=168">/api/preview</a></td><td><span class="badge badge-lime">live</span></td></tr>
+      <tr><td><strong>Deterministic replay + hashes</strong></td><td><a class="text-link mono" href="/api/replay">/api/replay</a></td><td><span class="badge badge-lime">live</span></td></tr>
+      <tr><td><strong>GPU catalog</strong></td><td><a class="text-link mono" href="/api/catalog">/api/catalog</a></td><td><span class="badge badge-lime">live · {gpu_count} models</span></td></tr>
+      <tr><td><strong>Paid quote challenge</strong></td><td><code class="mono">curl -i 'https://rackcite.sieralabs.com{quote_href_esc}'</code></td><td><span class="badge badge-violet">402 · 0.02 USDC</span></td></tr>
+      <tr><td><strong>Agent surface</strong></td><td><a class="text-link mono" href="/mcp">/mcp</a> · <a class="text-link mono" href="/llms.txt">/llms.txt</a> · <a class="text-link mono" href="/.well-known/x402">/.well-known/x402</a></td><td><span class="badge badge-lime">live</span></td></tr>
+      <tr><td><strong>Receipts</strong></td><td><a class="text-link mono" href="/receipts">/receipts</a></td><td><span class="badge">mainnet empty · testnet proof labelled</span></td></tr>
+      <tr><td><strong>Accuracy + status</strong></td><td><a class="text-link mono" href="/api/accuracy">/api/accuracy</a> · <a class="text-link mono" href="/status">/status</a></td><td><span class="badge">honest status</span></td></tr>
+    </tbody></table></div>
+</section>
+
+<section class="section-block" aria-labelledby="pricing-title">
+  <div class="section-heading"><div><span class="eyebrow">Price ladder</span><h2 id="pricing-title">Free verdict. Cited ranking per query.</h2></div></div>
+  <ol class="steps-grid">
+    <li class="panel step-card"><span class="step-num mono">FREE</span><h3>Preview verdict</h3><p class="price-cell mono">$0</p><p class="muted">Real cheapest comparable provider, $/h, total, savings. Ranking and sources locked.</p></li>
+    <li class="panel step-card"><span class="step-num mono">PAID</span><h3>Full cited ranking</h3><p class="price-cell mono">0.02 USDC</p><p class="muted">Every comparable + rejected row, sourceUrl, sourcePassage, snapshotHash, receipt.</p></li>
+    <li class="panel step-card"><span class="step-num mono">LATER</span><h3>History + alerts</h3><p class="price-cell mono">not live</p><p class="muted">Dated fixings and price-drop alerts are planned, not sold today.</p></li>
+  </ol>
+  <p class="muted"><strong>Why Monad:</strong> sub-second finality makes per-call x402 settlement feel like an ordinary API round trip, and agents pay in the same USDC used across Monad DeFi — no account or API key on either side.</p>
+</section>
+
 <section class="section-block" aria-labelledby="catalog-title">
   <div class="section-heading"><div><span class="eyebrow">GPU catalog</span><h2 id="catalog-title">{gpu_count} GPU models · {variant_count} variants</h2></div><a class="text-link mono" href="/api/catalog">/api/catalog</a></div>
   <p class="muted">Live RunPod and Vast.ai pricing where mapped, plus curated Lambda 1x GPU snapshots. Every comparison stays comparable-only: exact variant and billing match, sourced and timestamped. Pick a model to open it in the console.</p>
@@ -773,7 +808,7 @@ pub(crate) fn landing_page(
 </section>
 
 <section class="section-block" aria-labelledby="evidence-title">
-  <div class="section-heading"><div><span class="eyebrow">Research gateway evidence</span><h2 id="evidence-title">Refreshed provider snapshots</h2></div><a class="text-link" href="/perks">Gateway status</a></div>
+  <div class="section-heading"><div><span class="eyebrow">Research gateway evidence</span><h2 id="evidence-title">Refreshed provider snapshots</h2></div><a class="text-link" href="/status">Status JSON</a></div>
   <p class="muted">Context only — not ranked. A typical marketplace rate (Vast.ai) is not a bookable comparable on-demand quote, and a per-GPU node price (Lambda) is not a single-GPU rental; neither enters the ranking above until it carries a verbatim source passage with matching variant and billing mode. That is why a lower evidence number never silently beats the verdict.</p>
   {evidence_strip}
 </section>
@@ -969,9 +1004,9 @@ pub(crate) fn dashboard_page(
 {form}
 <div id="preview-result" class="preview-result" aria-live="polite">{fragment_html}</div>
 <section class="section-block" aria-labelledby="dash-status-title">
-  <div class="section-heading"><div><span class="eyebrow">Runtime configuration</span><h2 id="dash-status-title">Provider &amp; perk status</h2></div><a class="text-link" href="/perks">Full status &amp; evidence</a></div>
+  <div class="section-heading"><div><span class="eyebrow">Runtime configuration</span><h2 id="dash-status-title">Provider status</h2></div><a class="text-link" href="/status">Status JSON</a></div>
   <div class="status-chip-grid">{chips}</div>
-  <p class="muted small-note">Statuses come from <code>combined_status_json()</code> environment presence only. They do not prove credits, live RPC health, or active third-party perks.</p>
+  <p class="muted small-note">Statuses come from <code>combined_status_json()</code> environment presence only. They do not prove credits, live RPC health, or active third-party integrations.</p>
 </section>"##,
         form = form,
         fragment_html = fragment_html,
@@ -1411,9 +1446,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
         ("GET", "/dashboard", "Free", "text/html", "Limited preview console form and server-rendered real cheapest verdict with locked ranking/sources and paid panel (HTTP 400 with rendered error panel on invalid parameters)."),
         ("GET", "/partials/preview", "Free", "text/html fragment", "Limited preview verdict fragment for progressive enhancement: real cheapest comparable verdict, locked items list, and paid panel; HTTP 200 on valid params, HTTP 400 with error fragment on invalid params."),
         ("GET", "/receipts", "Free", "text/html or application/json", "Content-negotiated receipts page or unchanged {receipts:[...]} JSON; ?format=html / ?format=json override Accept."),
-        ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),
-        ("GET", "/perks", "Free", "text/html", "Integration, RPC, inference, analytics, and research-gateway status cards with honest pills and evidence ids."),
-        ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
+        ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),        ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
         ("GET", "/openapi.json", "Free", "application/json", "OpenAPI 3.1 machine-readable specification."),
         ("GET", "/api/preview", "Free", "application/json", "Free limited preview JSON (limited: true): real cheapest comparable verdict and cheapest row only (provider, pricePerHourUsd, totalUsd, checkedAt, sourceType, comparable); full ranking, other provider prices, and source details locked."),
         ("GET", "/api/catalog", "Free", "application/json", "GPU and variant catalog ({gpus:[{gpu,variants:[{variant,memoryGb,liveProviders,curatedProviders}]}],count,variantCount,notes}); liveProviders lists live RunPod/Vast.ai mappings, curatedProviders lists sourced snapshot providers per gpu+variant, Lambda is curated-snapshot only where listed."),
@@ -1507,7 +1540,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
     <a href="#accuracy-honesty" data-search="accuracy model fortytwo zai baseline honesty">Accuracy Honesty</a>
     <p class="docs-nav-group">Operations</p>
     <a href="#receipts-negotiation" data-search="receipts html json settlement ledger">Receipts</a>
-    <a href="#perks-honesty" data-search="perks status quicknode alchemy chainstack posthog credits">Perks Status</a>
+    <a href="#configuration-status" data-search="configuration status rpc inference analytics">Configuration Status</a>
     <a href="#testnet-proof" data-search="testnet proof settlement transaction explorer">Testnet Proof</a>
     <p class="docs-nav-group">Machine-Readable</p>
     <a href="/openapi.json" data-search="openapi json spec machine">OpenAPI 3.1 JSON ↗</a>
@@ -1621,10 +1654,10 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str) -> String {
   </div>
 </section>
 
-<section class="section-block" id="perks-honesty" aria-labelledby="perks-doc-title">
-  <div class="section-heading"><div><span class="eyebrow">Configuration status</span><h2 id="perks-doc-title">Perks status honesty</h2></div></div>
+<section class="section-block" id="configuration-status" aria-labelledby="configuration-doc-title">
+  <div class="section-heading"><div><span class="eyebrow">Configuration status</span><h2 id="configuration-doc-title">Configuration status honesty</h2></div></div>
   <div class="prose-panel panel">
-    <p><code>/status</code> and <code>/perks</code> report environment variable presence only. Status labels: <code>configured</code> (variable present), <code>public-fallback</code> (QuickNode/Alchemy unset; public RPC used), <code>pending-approval</code> (Chainstack/Fortytwo/Z.ai key or URL unset), and <code>pending-key</code> (PostHog or unconfigured research gateway key missing). Status endpoints never return env values, API keys, or admin tokens. They do not probe live endpoints and do not prove third-party approval, credits, balances, or active perks.</p>
+    <p><code>/status</code> reports environment variable presence only. Status labels: <code>configured</code> (variable present), <code>public-fallback</code> (QuickNode/Alchemy unset; public RPC used), <code>pending-approval</code> (Chainstack/Fortytwo/Z.ai key or URL unset), and <code>pending-key</code> (PostHog or unconfigured research gateway key missing). Status endpoints never return env values, API keys, or admin tokens. They do not probe live endpoints and do not prove third-party approval, credits, balances, or active integrations.</p>
   </div>
 </section>
 
@@ -2509,7 +2542,7 @@ mod tests {
             "priceCents",
             "/partials/preview",
             "/api/receipts",
-            "/perks",
+            "/status",
             "invalid_payment_signature",
             "receipts_unavailable",
             "isModelAccuracy",
@@ -2529,6 +2562,7 @@ mod tests {
             assert!(docs.contains(expected), "docs missing {expected}");
         }
         assert!(docs.contains("pending-approval"));
+        assert!(!docs.to_lowercase().contains("perks"), "docs must not surface perks publicly");
 
         let page = receipts_page(&[], "20000");
         assert!(page.contains("No mainnet receipts yet"));
