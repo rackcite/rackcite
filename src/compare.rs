@@ -5,6 +5,27 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::catalog::{self, GpuVariant};
 
+#[cfg(test)]
+pub static LIVE_RUNPOD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub static LIVE_VAST_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub fn reset_live_call_counters() {
+    LIVE_RUNPOD_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    LIVE_VAST_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub fn live_runpod_calls() -> usize {
+    LIVE_RUNPOD_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub fn live_vast_calls() -> usize {
+    LIVE_VAST_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 const RUNPOD_GRAPHQL_URL: &str = "https://api.runpod.io/graphql";
 const RUNPOD_SOURCE_URL: &str = "https://www.runpod.io/pricing";
 const VAST_BUNDLES_URL: &str = "https://console.vast.ai/api/v0/bundles/";
@@ -743,6 +764,8 @@ async fn fetch_live_runpod(
     client: &reqwest::Client,
     entry: &GpuVariant,
 ) -> Result<Vec<QuoteRow>, String> {
+    #[cfg(test)]
+    LIVE_RUNPOD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if entry.runpod_id.is_none() {
         return Err(format!("no live RunPod mapping for {} {}", entry.gpu, entry.variant));
     }
@@ -866,6 +889,8 @@ async fn fetch_live_vast(
     entry: &GpuVariant,
     hours: u64,
 ) -> Result<Option<QuoteRow>, String> {
+    #[cfg(test)]
+    LIVE_VAST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let vast_name = entry
         .vast_name
         .ok_or_else(|| format!("no Vast.ai mapping for {} {}", entry.gpu, entry.variant))?;

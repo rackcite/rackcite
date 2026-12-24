@@ -1866,9 +1866,9 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
         ("POST", "/dashboard/api-keys/revoke", "Session + CSRF + confirm", "text/html", "Revoke own API key (requires confirm=yes); revoked keys rejected with 401 on API endpoints."),
         ("POST", "/dashboard/watchlist", "Session + CSRF", "text/html", "Add watchlist item (catalog gpu + matching variant, target_price > 0 USD/hour)."),
         ("POST", "/dashboard/watchlist/remove", "Session + CSRF", "text/html", "Remove own watchlist item by item_id."),
-        ("GET", "/fixing", "Free", "text/html", "Hash-chained periodic fixing page: dated rows, truncated hash/prevHash, H100 SXM sparkline, honest history-begins note."),
-        ("GET", "/api/fixing", "Free", "application/json", "Latest fixing snapshot plus chainValid, intervalSecs, and history count."),
-        ("GET", "/api/fixing/history", "Free", "application/json", "Dated fixing history ({fixings, count, chainValid, historyBeginsAt}), ?limit= 1..=500 (default 50)."),
+        ("GET", "/fixing", "Free", "text/html", "Hash-chained periodic fixing page: full-catalog dated rows (all 50 variants attempted; absent variants counted), truncated hash/prevHash, H100 SXM sparkline, derived full-catalog-since note, honest history-begins note."),
+        ("GET", "/api/fixing", "Free", "application/json", "Latest fixing snapshot plus chainValid, intervalSecs, history count, and derived scope (firstFullScopeEntryAt, variant counts/coverage)."),
+        ("GET", "/api/fixing/history", "Free", "application/json", "Dated fixing history ({fixings, count, chainValid, historyBeginsAt, scope}) with additive per-entry variantCount/catalogVariantCount/absentVariantCount/fullScope, ?limit= 1..=500 (default 50)."),
         ("GET", "/api/live/feed", "Free", "application/json", "Live market board feed: generatedAt, real cheapest ticker rows (with deltaVsPrevFixingPct vs latest fixing), counters, real-only activity, and fixing summary."),
         ("GET", "/receipts", "Free", "text/html or application/json", "Content-negotiated receipts page or unchanged {receipts:[...]} JSON; ?format=html / ?format=json override Accept."),
         ("GET", "/api/receipts", "Free", "application/json", "Always returns {receipts:[...]} JSON (or 500 receipts_unavailable), regardless of Accept."),        ("GET", "/docs", "Free", "text/html", "This human-readable HTML API and UI documentation."),
@@ -2102,7 +2102,7 @@ pub(crate) fn docs_page(accuracy: &Value, price_atomic: &str, viewer: Option<&Pa
   <div class="prose-panel panel">
     <p><code>GET /api/live/feed</code> returns <code>{{"generatedAt", "ticker", "counters", "activity", "fixing", "fixingAvailable", "fixingError", "fixingSparkline", "notes"}}</code>. <code>fixingAvailable: false</code> plus <code>fixingError</code> marks a storage read failure distinctly from an empty history (<code>fixingAvailable: true</code>, <code>fixing: null</code>). <code>ticker[]</code> lists real cheapest comparable verdicts (provider, hourly price, 168h total, checkedAt, and <code>deltaVsPrevFixingPct</code> versus the latest recorded fixing — <code>null</code> when no prior fixing row exists) for top catalog variants. <code>counters</code> reports catalog model/variant counts (39 / 50) and aggregates comparable quote counts, distinct providers, and rejected counts across those ticker variants. <code>activity[]</code> contains only real events (preview, quote-challenge, settled receipt, recorded fixing) with kind, gpu, variant and time — no email or IP — and is an empty array when none exist. Prices come from the same comparison engine and are never invented.</p>
     <p><strong>Why 15s polling instead of SSE:</strong> browsers behind reverse proxies such as Traefik handle short polling requests with fewer idle-connection timeout and sticky-session pitfalls. Clients poll <code>/api/live/feed</code> every 15 seconds only while the tab is visible and the board is on screen (IntersectionObserver). Server-side compare results are cached up to 60s so polling does not hammer RunPod or Vast.ai. CSS ticker motion pauses on hover/focus, offscreen/hidden tabs, and is disabled under <code>prefers-reduced-motion</code>. The landing hero Three.js scene listens for a <code>rackcite:feed-tick</code> event to briefly pulse lights/LED accents unless reduced motion is enabled.</p>
-    <p><strong>Fixings:</strong> on startup (when none exist or the latest is at least one interval old) and every <code>FIXING_INTERVAL_SECS</code> (default 3600, clamped to minimum 60 seconds), the server snapshots real cheapest comparable rows for top variants into <code>FIXING_FILE</code> (default <code>data/fixing.json</code>, i.e. <code>/app/data/fixing.json</code> in Docker). Entries older than 500 are dropped as a sliding window. Each entry is <code>{{"id", "recordedAt", "rows", "prevHash", "hash"}}</code> with <code>hash = sha256_hex(prevHash + canonicalRows + recordedAt)</code>, where <code>prevHash</code> is the previous entry's hash (64 zeros for genesis) and <code>canonicalRows</code> is rows sorted by gpu/variant/provider joined as <code>gpu|variant|provider|priceCents|totalCents|checkedAt</code> separated by <code>;</code>. <strong>History begins at the first recorded fixing date</strong>; no past fixings are backfilled. <code>GET /api/fixing</code> returns the latest entry plus <code>chainValid</code>, and <code>GET /api/fixing/history?limit=</code> (1..=500, default 50) returns dated rows.</p>
+    <p><strong>Fixings:</strong> on startup (when none exist or the latest is at least one interval old) and every <code>FIXING_INTERVAL_SECS</code> (default 3600, clamped to minimum 60 seconds), the server snapshots the real cheapest comparable row for every catalog variant (all 50 attempted; variants with no comparable quote at fixing time are absent from that entry and are never invented or carried forward) into <code>FIXING_FILE</code> (default <code>data/fixing.json</code>, i.e. <code>/app/data/fixing.json</code> in Docker). Full-catalog fixings began with the first snapshot recorded after the full-catalog release; earlier entries cover only the 6 top variants. The exact first full-catalog entry time is derived from stored entries as <code>scope.firstFullScopeEntryAt</code> on <code>/api/fixing</code> and <code>/api/fixing/history</code> (and shown on <code>/fixing</code>); no history is backfilled. Entries older than 500 are dropped as a sliding window; retained entries still verify internally (each <code>prevHash</code> links to the prior hash). Each entry is <code>{{"id", "recordedAt", "rows", "prevHash", "hash"}}</code> with <code>hash = sha256_hex(prevHash + canonicalRows + recordedAt)</code>, where <code>prevHash</code> is the previous entry's hash (64 zeros for genesis) and <code>canonicalRows</code> is rows sorted by gpu/variant/provider joined as <code>gpu|variant|provider|priceCents|totalCents|checkedAt</code> separated by <code>;</code>. API responses add derived <code>variantCount</code>, <code>catalogVariantCount</code>, <code>absentVariantCount</code>, <code>fullScope</code> per entry and a <code>scope</code> summary without changing stored fields or hashes. <code>GET /api/fixing</code> returns the latest entry plus <code>chainValid</code> and <code>scope</code>, and <code>GET /api/fixing/history?limit=</code> (1..=500, default 50) returns dated rows.</p>
   </div>
 </section>
 
@@ -2843,6 +2843,37 @@ pub(crate) fn fixing_page(
     _live_feed: &Value,
 ) -> String {
     use crate::fixing::MAX_FIXING_ENTRIES;
+    let catalog_variants = crate::catalog::CATALOG.len();
+    let scope = crate::fixing::scope_summary(entries);
+    let first_full_scope = scope
+        .get("firstFullScopeEntryAt")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let entries_before_full = scope
+        .get("entriesBeforeFullScope")
+        .and_then(Value::as_u64)
+        .unwrap_or(entries.len() as u64);
+    let scope_copy = match &first_full_scope {
+        Some(at) if entries_before_full == 0 => format!(
+            "All stored entries use full-catalog scope since {at} (all {catalog_variants} catalog variants attempted per snapshot)."
+        ),
+        Some(at) => format!(
+            "Full-catalog fixings since {at}; earlier {entries_before_full} entries cover the 6 top variants only. No history is backfilled."
+        ),
+        None => format!(
+            "Full-catalog fixings begin with the first snapshot recorded after this release; earlier {entries_before_full} entries cover the 6 top variants only. No history is backfilled."
+        ),
+    };
+    let latest_scope_text = match (
+        scope.get("latestVariantCount").and_then(Value::as_u64),
+        scope.get("latestAbsentVariantCount").and_then(Value::as_u64),
+        scope.get("latestCoveragePct").and_then(Value::as_f64),
+    ) {
+        (Some(priced), Some(absent), Some(pct)) => format!(
+            "Latest entry priced {priced} of {catalog_variants} catalog variants ({pct:.1}% coverage); {absent} absent because no comparable quote existed at fixing time."
+        ),
+        _ => "No fixing snapshot stored yet; scope will be recorded with the first entry.".to_string(),
+    };
     let chain_pill = if entries.is_empty() {
         "<span class=\"badge mono\">no entries yet</span>".to_string()
     } else if chain_valid {
@@ -2878,8 +2909,10 @@ pub(crate) fn fixing_page(
     };
 
     let dated_rows: String = entries.iter().rev().take(50).map(|e| format!(
-        "<tr><td data-label=\"recordedAt\" class=\"mono small-mono wrap-anywhere\">{at}</td><td data-label=\"Variants priced\" class=\"mono\">{n}</td><td data-label=\"hash\">{h}</td><td data-label=\"prevHash\">{ph}</td><td data-label=\"id\" class=\"mono small-mono wrap-anywhere\">{id}</td></tr>",
-        at = esc(&e.recorded_at), n = e.rows.len(), h = hash_html(&e.hash), ph = hash_html(&e.prev_hash), id = esc(&e.id),
+        "<tr><td data-label=\"recordedAt\" class=\"mono small-mono wrap-anywhere\">{at}</td><td data-label=\"Variants priced\" class=\"mono\">{n} / {catalog} ({scope})</td><td data-label=\"hash\">{h}</td><td data-label=\"prevHash\">{ph}</td><td data-label=\"id\" class=\"mono small-mono wrap-anywhere\">{id}</td></tr>",
+        at = esc(&e.recorded_at), n = crate::fixing::entry_variant_count(e), catalog = catalog_variants,
+        scope = if crate::fixing::entry_is_full_scope(e) { "full-catalog" } else { "6 top variants" },
+        h = hash_html(&e.hash), ph = hash_html(&e.prev_hash), id = esc(&e.id),
     )).collect();
     let history_table = if dated_rows.is_empty() {
         "<p class=\"muted\">No dated fixing snapshots are stored yet.</p>".to_string()
@@ -2907,7 +2940,8 @@ pub(crate) fn fixing_page(
         r##"<section class="page-head">
   <span class="eyebrow">Fixing history · SHA-256 chain</span>
   <h1>Hash-chained comparable fixings</h1>
-  <p class="lead">Periodic snapshots of the real cheapest comparable on-demand quote for top GPU variants. Each entry hashes its canonical rows with the previous hash and its recording time. History begins {first_date} — earlier fixings are never backfilled or invented.</p>
+  <p class="lead">Periodic snapshots of the real cheapest comparable on-demand quote for every catalog variant. Each entry hashes its canonical rows with the previous hash and its recording time. Variants with no comparable quote at fixing time are absent from that entry — never invented and never carried forward silently. History begins {first_date} — earlier fixings are never backfilled or invented.</p>
+  <p class="muted small-note">{scope_copy}</p>
   <div class="cta-row"><a class="btn btn-primary" href="/api/fixing">Latest fixing JSON</a><a class="btn btn-secondary" href="/api/fixing/history">History JSON</a><a class="btn btn-ghost" href="/console">Try console</a></div>
 </section>
 
@@ -2915,8 +2949,9 @@ pub(crate) fn fixing_page(
   <div class="panel mini-stat"><span>Latest fixing (UTC)</span><strong class="mono small-mono wrap-anywhere">{latest_time}</strong></div>
   <div class="panel mini-stat"><span>Chain status</span><div>{chain_pill}</div></div>
   <div class="panel mini-stat"><span>Stored entries (cap {max_entries})</span><strong class="mono">{count}</strong></div>
+  <div class="panel mini-stat"><span>Catalog variants</span><strong class="mono">{catalog_variants}</strong></div>
 </section>
-<p class="muted small-note">Snapshot interval: {interval}s (minimum clamp 60s, env <code>FIXING_INTERVAL_SECS</code>). Storage: <code>FIXING_FILE</code> (atomic rename writes, up to {max_entries} entries retained as a sliding window).</p>
+<p class="muted small-note">Snapshot interval: {interval}s (minimum clamp 60s, env <code>FIXING_INTERVAL_SECS</code>). Storage: <code>FIXING_FILE</code> (atomic rename writes, up to {max_entries} entries retained as a sliding window; entries beyond the cap are dropped oldest-first and retained entries still verify internally). {latest_scope_text}</p>
 
 <section class="section-block" aria-labelledby="fix-spark-title">
   <div class="section-heading"><div><span class="eyebrow">H100 SXM trend</span><h2 id="fix-spark-title">Fixing sparkline</h2></div><span class="mono muted">hourly USD</span></div>
@@ -2935,6 +2970,9 @@ pub(crate) fn fixing_page(
   {flat_table}
 </section>"##,
         first_date = esc(&first_date),
+        scope_copy = esc(&scope_copy),
+        catalog_variants = catalog_variants,
+        latest_scope_text = esc(&latest_scope_text),
         latest_time = esc(&latest_time),
         chain_pill = chain_pill,
         max_entries = MAX_FIXING_ENTRIES,

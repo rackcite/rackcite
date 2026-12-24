@@ -1529,7 +1529,7 @@ async fn api_fixing_latest(State(state): State<Arc<AppState>>) -> Response {
     match state.fixings.list().await {
         Ok(entries) => {
             let chain_valid = fixing::verify_chain(&entries);
-            let latest = entries.last().cloned();
+            let latest = entries.last().map(fixing::entry_scope_json);
             let first_at = entries.first().map(|e| e.recorded_at.clone());
             (
                 [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
@@ -1540,7 +1540,8 @@ async fn api_fixing_latest(State(state): State<Arc<AppState>>) -> Response {
                     "historyBeginsAt": first_at,
                     "intervalSecs": fixing::fixing_interval_secs_from_env(),
                     "hashAlgorithm": "sha256",
-                    "note": "Fixing history begins when this server first records a snapshot; earlier market history is never backfilled or invented.",
+                    "scope": fixing::scope_summary(&entries),
+                    "note": "Fixings attempt every catalog variant (50); variants with no comparable quote at fixing time are absent from that entry and never invented or carried forward. Earlier entries cover the 6 top variants. Fixing history begins when this server first records a snapshot; earlier market history is never backfilled or invented. Entries beyond the 500-entry cap are dropped as a sliding window; retained entries still verify internally and each prevHash links to the prior hash.",
                 })),
             )
                 .into_response()
@@ -1566,7 +1567,10 @@ async fn api_fixing_history(
             let chain_valid = fixing::verify_chain(&entries);
             let total = entries.len();
             let start = total.saturating_sub(limit);
-            let slice = &entries[start..];
+            let slice: Vec<Value> = entries[start..]
+                .iter()
+                .map(fixing::entry_scope_json)
+                .collect();
             let first_at = entries.first().map(|e| e.recorded_at.clone());
             (
                 [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
@@ -1576,6 +1580,7 @@ async fn api_fixing_history(
                     "totalEntries": total,
                     "chainValid": chain_valid,
                     "historyBeginsAt": first_at,
+                    "scope": fixing::scope_summary(&entries),
                 })),
             )
                 .into_response()
@@ -1727,7 +1732,7 @@ async fn llms_txt() -> impl IntoResponse {
     (
         [(CONTENT_TYPE, "text/plain; charset=utf-8")],
         format!(
-            "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries). Settled output is the comparison JSON (quotes[], rejectedQuotes[], cheapestProvider, savingsVsMostExpensiveUsd, freshness, freshLiveRowCount, notes) plus a receipt; full schema in /openapi.json (QuoteResponse).\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history: page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n- Contact: {email} · {url}\n",
+            "# RackCite\n\nCheapest comparable GPU rental quote, every row sourced and timestamped. Same variant, same billing mode; non-comparable rows rejected with reasons.\n\n- Public preview console (no login needed): https://rackcite.sieralabs.com/console\n- Free verdict preview API: GET https://rackcite.sieralabs.com/api/preview?gpu=H100&variant=SXM&hours=168 (optional X-API-Key or Bearer rc_... header attributes usage to your account; never bypasses payment)\n- Free replay with passages+hashes: GET https://rackcite.sieralabs.com/api/replay\n- Catalog (39 models / 50 variants): GET https://rackcite.sieralabs.com/api/catalog\n- Pricing (honest tiers; no subscription): https://rackcite.sieralabs.com/pricing (paid verdict 0.02 USDC per call via x402; price-alert waitlist is not live yet)\n- Paid full cited ranking: GET https://rackcite.sieralabs.com/api/quote?gpu=H100&variant=SXM&hours=168&billing=on-demand (x402 v2 exact, 0.02 USDC, two rails: Monad eip155:143 primary, Base eip155:8453 second; unpaid returns HTTP 402 with two accepts entries). Settled output is the comparison JSON (quotes[], rejectedQuotes[], cheapestProvider, savingsVsMostExpensiveUsd, freshness, freshLiveRowCount, notes) plus a receipt; full schema in /openapi.json (QuoteResponse).\n- Live market board JSON (15s polling): GET https://rackcite.sieralabs.com/api/live/feed\n- Fixing history (full catalog: all 50 variants attempted per hourly snapshot; variants with no comparable quote are absent; earlier entries cover 6 top variants and exact first full-catalog entry time is derived as scope.firstFullScopeEntryAt): page https://rackcite.sieralabs.com/fixing, JSON https://rackcite.sieralabs.com/api/fixing and /api/fixing/history?limit=50\n- Verdict accuracy log (starts from zero, hash-chained): page https://rackcite.sieralabs.com/accuracy, JSON https://rackcite.sieralabs.com/api/verdict-accuracy (distinct from /api/accuracy inference accuracy)\n- Account dashboard (login required): https://rackcite.sieralabs.com/dashboard (login /login, signup /signup, POST /logout; CSRF _csrf required on POST forms)\n- SDK clients in repository: clients/typescript (TypeScript client) and clients/python (stdlib-only Python client)\n- MCP (JSON-RPC tools/list, tools/call): POST https://rackcite.sieralabs.com/mcp (tools: gpu_catalog, preview_verdict, replay_example, quote_challenge, rackcite_fixing, rackcite_live)\n- x402 discovery: GET https://rackcite.sieralabs.com/.well-known/x402\n- OpenAPI: GET https://rackcite.sieralabs.com/openapi.json\n- Docs: https://rackcite.sieralabs.com/docs\n- Contact: {email} · {url}\n",
             email = CONTACT_EMAIL,
             url = CONTACT_URL
         ),
@@ -1871,7 +1876,12 @@ async fn mcp(State(state): State<Arc<AppState>>, Json(req): Json<Value>) -> impl
                         Ok(entries) => {
                             let chain_valid = fixing::verify_chain(&entries);
                             let start = entries.len().saturating_sub(limit);
-                            json!({"chainValid": chain_valid, "count": entries.len(), "historyBeginsAt": entries.first().map(|e| e.recorded_at.clone()), "recent": &entries[start..], "latest": entries.last()}).to_string()
+                            let recent: Vec<Value> = entries[start..]
+                                .iter()
+                                .map(fixing::entry_scope_json)
+                                .collect();
+                            let latest = entries.last().map(fixing::entry_scope_json);
+                            json!({"chainValid": chain_valid, "count": entries.len(), "historyBeginsAt": entries.first().map(|e| e.recorded_at.clone()), "recent": recent, "latest": latest, "scope": fixing::scope_summary(&entries)}).to_string()
                         }
                         Err(err) => json!({"error":"fixing_unavailable","message":err}).to_string(),
                     }
@@ -2959,13 +2969,13 @@ fn apply_dashboard_openapi(spec: &mut Value) {
         paths.insert("/dashboard/watchlist".to_string(), csrf_post("Add watchlist item (gpu, variant, target_price > 0 USD/hour)"));
         paths.insert("/dashboard/watchlist/remove".to_string(), csrf_post("Remove own watchlist item by item_id"));
         paths.insert("/fixing".to_string(), json!({
-            "get": { "summary": "Hash-chained fixing history HTML page", "responses": { "200": html_response("Dated fixing rows, hash/prevHash, H100 SXM sparkline, history-begins note") } }
+            "get": { "summary": "Hash-chained fixing history HTML page", "responses": { "200": html_response("Full-catalog dated fixing rows, hash/prevHash, H100 SXM sparkline, derived scope/full-catalog-since note, history-begins note") } }
         }));
         paths.insert("/api/fixing".to_string(), json!({
-            "get": { "summary": "Latest fixing snapshot and SHA-256 chain verification", "responses": { "200": { "description": "{latest, chainValid, count, historyBeginsAt, intervalSecs, hashAlgorithm}" } } }
+            "get": { "summary": "Latest fixing snapshot and SHA-256 chain verification", "responses": { "200": { "description": "{latest, chainValid, count, historyBeginsAt, intervalSecs, hashAlgorithm, scope, note}. Each fixing attempts all 50 catalog variants; variants with no comparable quote are absent. latest/fixings add derived variantCount, catalogVariantCount, absentVariantCount, fullScope. scope carries catalogVariantCount, earlierScopeVariantCount, firstFullScopeEntryAt (derived from stored entries; null until a full-catalog entry exists), entriesBeforeFullScope, latestVariantCount, latestAbsentVariantCount, latestCoveragePct. Stored row/entry fields and hash semantics are unchanged; legacy 6-variant entries verify identically." } } }
         }));
         paths.insert("/api/fixing/history".to_string(), json!({
-            "get": { "summary": "Dated fixing history entries", "parameters": [{"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":500,"default":50}}], "responses": { "200": { "description": "{fixings, count, totalEntries, chainValid, historyBeginsAt}" } } }
+            "get": { "summary": "Dated fixing history entries", "parameters": [{"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":500,"default":50}}], "responses": { "200": { "description": "{fixings, count, totalEntries, chainValid, historyBeginsAt, scope}. Each fixing entry includes derived variantCount, catalogVariantCount, absentVariantCount, fullScope; scope.firstFullScopeEntryAt is derived from stored entries. Entries older than the 500-entry cap are dropped as a sliding window; retained entries still verify internally." } } }
         }));
         paths.insert("/api/live/feed".to_string(), json!({
             "get": { "summary": "Live market board JSON feed (15s client polling)", "description": "generatedAt, ticker[] (real cheapest comparable verdict per top variant with nullable deltaVsPrevFixingPct), counters{catalogModels,catalogVariants,comparableQuotes,providers,rejected}, real-only activity[] (no PII), fixing summary and H100 SXM fixingSparkline. Comparison results cached up to 60s so polling never hammers providers. Clients poll every 15s while visible/on screen rather than SSE so Traefik never holds idle streams.", "responses": { "200": { "description": "Live feed JSON" } } }

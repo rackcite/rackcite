@@ -19,7 +19,8 @@ pub const MAX_FIXING_ENTRIES: usize = 500;
 pub const DEFAULT_FIXING_INTERVAL_SECS: u64 = 3600;
 pub const MIN_FIXING_INTERVAL_SECS: u64 = 60;
 
-/// Top variants used for live ticker and periodic fixings.
+/// Top variants used for the live ticker (homepage/console/dashboard).
+/// Fixing snapshots use the full catalog via `fixing_scope_pairs()`.
 pub const TOP_VARIANTS: &[(&str, &str)] = &[
     ("H100", "SXM"),
     ("H200", "SXM"),
@@ -48,6 +49,105 @@ pub struct FixingEntry {
     pub rows: Vec<FixingRow>,
     pub prev_hash: String,
     pub hash: String,
+    /// Additive metadata for entries recorded with full-catalog scope.
+    /// Legacy entries (before the full-catalog release) omit this field and
+    /// covered only TOP_VARIANTS; omitting it keeps old entries byte-compatible
+    /// and does not change canonical_rows/compute_hash semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_catalog_variants: Option<usize>,
+}
+
+/// Full-catalog fixing scope: every catalog variant, in CATALOG order.
+/// Variants with no comparable quote at fixing time are simply absent from
+/// that entry (never invented, never carried forward silently).
+pub fn fixing_scope_pairs() -> Vec<(String, String)> {
+    crate::catalog::CATALOG
+        .iter()
+        .map(|v| (v.gpu.to_string(), v.variant.to_string()))
+        .collect()
+}
+
+/// Distinct (gpu, variant) pairs present in an entry.
+pub fn entry_variant_count(entry: &FixingEntry) -> usize {
+    let mut pairs: Vec<(&str, &str)> = entry
+        .rows
+        .iter()
+        .map(|r| (r.gpu.as_str(), r.variant.as_str()))
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs.len()
+}
+
+/// Catalog variants absent from an entry (no comparable quote at fixing time).
+pub fn entry_absent_variant_count(entry: &FixingEntry) -> usize {
+    let mut present: Vec<(&str, &str)> = entry
+        .rows
+        .iter()
+        .map(|r| (r.gpu.as_str(), r.variant.as_str()))
+        .collect();
+    present.sort_unstable();
+    present.dedup();
+    crate::catalog::CATALOG
+        .iter()
+        .filter(|v| !present.iter().any(|(g, va)| *g == v.gpu && *va == v.variant))
+        .count()
+}
+
+/// True when the entry was recorded with full-catalog scope. Legacy entries
+/// (no scope field) are recognized by any row outside TOP_VARIANTS.
+pub fn entry_is_full_scope(entry: &FixingEntry) -> bool {
+    if let Some(n) = entry.scope_catalog_variants {
+        return n == crate::catalog::CATALOG.len();
+    }
+    entry.rows.iter().any(|r| {
+        !TOP_VARIANTS
+            .iter()
+            .any(|(g, v)| *g == r.gpu && *v == r.variant)
+    })
+}
+
+/// Serialize an entry with additive scope fields derived from stored rows.
+/// Persisted JSON keeps the original schema (legacy entries unchanged); these
+/// fields exist only in API responses.
+pub fn entry_scope_json(entry: &FixingEntry) -> serde_json::Value {
+    let mut value = serde_json::to_value(entry).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("variantCount".to_string(), serde_json::json!(entry_variant_count(entry)));
+        obj.insert(
+            "catalogVariantCount".to_string(),
+            serde_json::json!(crate::catalog::CATALOG.len()),
+        );
+        obj.insert(
+            "absentVariantCount".to_string(),
+            serde_json::json!(entry_absent_variant_count(entry)),
+        );
+        obj.insert("fullScope".to_string(), serde_json::json!(entry_is_full_scope(entry)));
+    }
+    value
+}
+
+/// Scope summary derived from stored entries at request time. `firstFullScopeEntryAt`
+/// is the recordedAt of the first full-catalog entry (null until one exists), so
+/// copy never hardcodes a guessed date.
+pub fn scope_summary(entries: &[FixingEntry]) -> serde_json::Value {
+    let catalog_variants = crate::catalog::CATALOG.len();
+    let first_full_idx = entries.iter().position(entry_is_full_scope);
+    let latest = entries.last();
+    let latest_variant_count = latest.map(entry_variant_count);
+    let latest_coverage_pct = latest_variant_count.map(|n| {
+        ((n as f64 / catalog_variants as f64) * 10_000.0).round() / 100.0
+    });
+    serde_json::json!({
+        "catalogVariantCount": catalog_variants,
+        "earlierScopeVariantCount": TOP_VARIANTS.len(),
+        "firstFullScopeEntryAt": first_full_idx.map(|i| entries[i].recorded_at.clone()),
+        "entriesBeforeFullScope": first_full_idx.unwrap_or(entries.len()),
+        "latestVariantCount": latest_variant_count,
+        "latestAbsentVariantCount": latest.map(entry_absent_variant_count),
+        "latestCoveragePct": latest_coverage_pct,
+        "note": "Fixings attempt every catalog variant; variants without a comparable quote at fixing time are absent from that entry and are never invented or carried forward. Earlier entries cover only the 6 top variants. History is never backfilled."
+    })
 }
 
 pub fn canonical_rows(rows: &[FixingRow]) -> String {
@@ -130,6 +230,7 @@ pub fn append_fixing_entry(
         rows,
         prev_hash,
         hash,
+        scope_catalog_variants: Some(crate::catalog::CATALOG.len()),
     };
     entries.push(entry.clone());
     if entries.len() > MAX_FIXING_ENTRIES {
@@ -161,12 +262,16 @@ pub fn rfc3339_to_unix(s: &str) -> Option<i64> {
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
-pub fn fixing_interval_secs_from_env() -> u64 {
-    std::env::var("FIXING_INTERVAL_SECS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_FIXING_INTERVAL_SECS)
+pub fn clamp_interval_secs(raw: Option<u64>) -> u64 {
+    raw.unwrap_or(DEFAULT_FIXING_INTERVAL_SECS)
         .max(MIN_FIXING_INTERVAL_SECS)
+}
+
+pub fn fixing_interval_secs_from_env() -> u64 {
+    let raw = std::env::var("FIXING_INTERVAL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    clamp_interval_secs(raw)
 }
 
 #[derive(Clone)]
@@ -399,6 +504,107 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn fixing_scope_is_catalog_derived_and_covers_all_50_variants() {
+        let pairs = fixing_scope_pairs();
+        let expected: Vec<(String, String)> = crate::catalog::CATALOG
+            .iter()
+            .map(|v| (v.gpu.to_string(), v.variant.to_string()))
+            .collect();
+        assert_eq!(pairs, expected);
+        assert_eq!(pairs.len(), 50);
+        assert_eq!(crate::catalog::CATALOG.len(), 50);
+    }
+
+    #[test]
+    fn full_catalog_rows_hash_chain_and_absent_variants_are_counted() {
+        // One row per catalog variant except three deliberately absent ones.
+        let absent = [("GH200", "standard"), ("A10", "standard"), ("A100", "PCIe-40GB")];
+        let rows: Vec<FixingRow> = crate::catalog::CATALOG
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !absent.iter().any(|(g, va)| *g == v.gpu && *va == v.variant))
+            .map(|(i, v)| FixingRow {
+                gpu: v.gpu.to_string(),
+                variant: v.variant.to_string(),
+                provider: "Fixture".into(),
+                price_per_hour_usd: 1.0 + i as f64 * 0.01,
+                total_168h: (1.0 + i as f64 * 0.01) * 168.0,
+                checked_at: "2026-12-25T00:00:00Z".into(),
+            })
+            .collect();
+        assert_eq!(rows.len(), 47);
+        let mut chain = Vec::new();
+        let entry = append_fixing_entry(&mut chain, rows, "2026-12-25T00:00:00Z".into()).unwrap();
+        assert_eq!(entry_variant_count(&entry), 47);
+        assert_eq!(entry_absent_variant_count(&entry), 3);
+        assert!(entry_is_full_scope(&entry));
+        assert_eq!(entry.scope_catalog_variants, Some(50));
+        assert!(verify_chain(&chain));
+        let api = entry_scope_json(&entry);
+        assert_eq!(api["variantCount"], 47);
+        assert_eq!(api["catalogVariantCount"], 50);
+        assert_eq!(api["absentVariantCount"], 3);
+        assert_eq!(api["fullScope"], true);
+        let summary = scope_summary(&chain);
+        assert_eq!(summary["firstFullScopeEntryAt"], "2026-12-25T00:00:00Z");
+        assert_eq!(summary["entriesBeforeFullScope"], 0);
+        assert_eq!(summary["latestVariantCount"], 47);
+        assert_eq!(summary["latestAbsentVariantCount"], 3);
+    }
+
+    const LEGACY_CHAIN_FIXTURE: &str = r#"[
+{"id":"336784f3-6c41-4a98-b293-550df4a6194e","recordedAt":"2026-12-24T17:46:37Z","rows":[{"gpu":"H100","variant":"SXM","provider":"RunPod Community","pricePerHourUsd":2.69,"total168h":451.92,"checkedAt":"2026-12-24T17:46:35Z"},{"gpu":"H200","variant":"SXM","provider":"RunPod Community","pricePerHourUsd":3.59,"total168h":603.12,"checkedAt":"2026-12-24T17:46:35Z"},{"gpu":"B200","variant":"SXM","provider":"RunPod Community","pricePerHourUsd":5.98,"total168h":1004.64,"checkedAt":"2026-12-24T17:46:35Z"},{"gpu":"A100","variant":"PCIe-80GB","provider":"Vast.ai","pricePerHourUsd":0.86,"total168h":143.73,"checkedAt":"2026-12-24T17:46:36Z"},{"gpu":"RTX4090","variant":"standard","provider":"RunPod Community","pricePerHourUsd":0.34,"total168h":57.12,"checkedAt":"2026-12-24T17:46:35Z"},{"gpu":"RTX5090","variant":"standard","provider":"Vast.ai","pricePerHourUsd":0.47,"total168h":78.57,"checkedAt":"2026-12-24T17:46:36Z"}],"prevHash":"0000000000000000000000000000000000000000000000000000000000000000","hash":"e1fa7f096b76d2d35df23ea124538823585bb2ce62a38945fb33ebf5185d7f44"},
+{"id":"b8c61f32-a15b-4c1b-a908-3e98167680ba","recordedAt":"2026-12-24T18:49:15Z","rows":[{"gpu":"H100","variant":"SXM","provider":"Vast.ai","pricePerHourUsd":2.34,"total168h":392.37,"checkedAt":"2026-12-24T18:49:15Z"},{"gpu":"H200","variant":"SXM","provider":"Vast.ai","pricePerHourUsd":3.28,"total168h":550.91,"checkedAt":"2026-12-24T18:49:15Z"},{"gpu":"B200","variant":"SXM","provider":"RunPod Community","pricePerHourUsd":5.98,"total168h":1004.64,"checkedAt":"2026-12-24T18:49:14Z"},{"gpu":"A100","variant":"PCIe-80GB","provider":"Vast.ai","pricePerHourUsd":0.84,"total168h":141.79,"checkedAt":"2026-12-24T18:49:15Z"},{"gpu":"RTX4090","variant":"standard","provider":"Vast.ai","pricePerHourUsd":0.31,"total168h":51.77,"checkedAt":"2026-12-24T18:49:15Z"},{"gpu":"RTX5090","variant":"standard","provider":"Vast.ai","pricePerHourUsd":0.47,"total168h":78.65,"checkedAt":"2026-12-24T18:49:15Z"}],"prevHash":"e1fa7f096b76d2d35df23ea124538823585bb2ce62a38945fb33ebf5185d7f44","hash":"33051b28835dcacc10127b77d724fe93911ce255a3ea9d1ef26197608b990925"}
+]"#;
+
+    #[test]
+    fn legacy_six_variant_chain_fixture_still_verifies_and_serializes_compatibly() {
+        let entries: Vec<FixingEntry> = serde_json::from_str(LEGACY_CHAIN_FIXTURE).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(verify_chain(&entries));
+        assert!(entries.iter().all(|e| e.scope_catalog_variants.is_none()));
+        assert!(entries.iter().all(|e| !entry_is_full_scope(e)));
+        assert_eq!(entry_variant_count(&entries[0]), 6);
+        assert_eq!(entry_absent_variant_count(&entries[0]), 44);
+        // Persisted serialization of legacy entries must not gain new fields.
+        let serialized = serde_json::to_string(&entries[0]).unwrap();
+        assert!(!serialized.contains("scopeCatalogVariants"));
+        assert_eq!(entries[0].hash, "e1fa7f096b76d2d35df23ea124538823585bb2ce62a38945fb33ebf5185d7f44");
+        let summary = scope_summary(&entries);
+        assert!(summary["firstFullScopeEntryAt"].is_null());
+        assert_eq!(summary["entriesBeforeFullScope"], 2);
+        assert_eq!(summary["latestVariantCount"], 6);
+        // Appending a new full-catalog entry after legacy entries keeps chain valid.
+        let mut chain = entries;
+        let mut rows = sample_rows(2.5);
+        rows.push(FixingRow {
+            gpu: "L40".into(),
+            variant: "standard".into(),
+            provider: "Fixture".into(),
+            price_per_hour_usd: 1.0,
+            total_168h: 168.0,
+            checked_at: "2026-12-25T00:00:00Z".into(),
+        });
+        let new_entry = append_fixing_entry(&mut chain, rows, "2026-12-25T00:00:00Z".into()).unwrap();
+        assert!(verify_chain(&chain));
+        assert_eq!(new_entry.prev_hash, "33051b28835dcacc10127b77d724fe93911ce255a3ea9d1ef26197608b990925");
+        let summary = scope_summary(&chain);
+        assert_eq!(summary["firstFullScopeEntryAt"], "2026-12-25T00:00:00Z");
+        assert_eq!(summary["entriesBeforeFullScope"], 2);
+    }
+
+    #[test]
+    fn interval_clamp_unchanged() {
+        assert_eq!(clamp_interval_secs(None), DEFAULT_FIXING_INTERVAL_SECS);
+        assert_eq!(clamp_interval_secs(Some(1)), MIN_FIXING_INTERVAL_SECS);
+        assert_eq!(clamp_interval_secs(Some(59)), MIN_FIXING_INTERVAL_SECS);
+        assert_eq!(clamp_interval_secs(Some(60)), 60);
+        assert_eq!(clamp_interval_secs(Some(7200)), 7200);
+        assert_eq!(DEFAULT_FIXING_INTERVAL_SECS, 3600);
+        assert_eq!(MIN_FIXING_INTERVAL_SECS, 60);
     }
 
     #[tokio::test]

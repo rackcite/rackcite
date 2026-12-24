@@ -159,11 +159,16 @@ identity, memory, and provider mapping IDs.
   merged with persisted settled receipts and recorded fixings when serving the
   feed; empty means genuinely no events.
 - `fixing.rs` records a snapshot on startup and every `FIXING_INTERVAL_SECS`
-  (default 3600, min clamp 60) for top variants that have a real comparable
-  quote; an empty startup snapshot is skipped without preventing history from
-  starting later. Entries are hash-chained (`sha256(prevHash + canonicalRows +
-  recordedAt)`), capped at 500, persisted atomically to `FIXING_FILE`, and
-  verified on every read. History starts at the first recorded snapshot.
+  (default 3600, min clamp 60) for every catalog variant that has a real
+  comparable quote (all 50 attempted; absent variants are never invented or
+  carried forward); an empty startup snapshot is skipped without preventing
+  history from starting later. Entries are hash-chained (`sha256(prevHash +
+  canonicalRows + recordedAt)`), capped at 500 (sliding window; retained entries
+  still verify internally), persisted atomically to `FIXING_FILE`, and verified
+  on every read. Full-catalog scope began with the first snapshot after the
+  full-catalog release; legacy entries cover the 6 top variants and still verify
+  byte-identically. The live ticker keeps the 6 top variants so the homepage
+  does not bloat. History starts at the first recorded snapshot.
 - The browser polls `/api/live/feed` every 15 seconds while visible and on
   screen (IntersectionObserver), instead of SSE, so proxies such as Traefik
   never hold idle streams. Ticker motion pauses on hover/focus, offscreen or
