@@ -1,0 +1,90 @@
+{
+  "currency": "USD",
+  "unit": "per-GPU-hour",
+  "checkedAt": "2026-12-24T00:00:00Z",
+  "notes": "Curated H100 on-demand snapshot checked 2026-12-24 from runpod.io/pricing, vast.ai/pricing and lambda.com/pricing. Used as fallback when the RunPod live API is unavailable and for non-RunPod providers.",
+  "quotes": [
+    {
+      "provider": "RunPod Secure",
+      "gpu": "H100",
+      "variant": "SXM",
+      "billing": "on-demand",
+      "pricePerHourUsd": 4.39,
+      "sourceUrl": "https://www.runpod.io/pricing",
+      "checkedAt": "2026-12-24T00:00:00Z",
+      "sourceType": "curated"
+    },
+    {
+      "provider": "RunPod Community",
+      "gpu": "H100",
+      "variant": "SXM",
+      "billing": "on-demand",
+      "pricePerHourUsd": 2.69,
+      "sourceUrl": "https://www.runpod.io/pricing",
+      "checkedAt": "2026-12-24T00:00:00Z",
+      "sourceType": "curated"
+    },
+    {
+      "provider": "Vast.ai",
+      "gpu": "H100",
+      "variant": "SXM",
+      "billing": "on-demand",
+      "pricePerHourUsd": 2.21,
+      "sourceUrl": "https://vast.ai/pricing",
+      "checkedAt": "2026-12-24T00:00:00Z",
+      "sourceType": "curated",
+      "note": "Marketplace median on-demand rate; listings from $1.73/h depending on host."
+    },
+    {
+      "provider": "Lambda",
+      "gpu": "H100",
+      "variant": "SXM",
+      "billing": "on-demand",
+      "pricePerHourUsd": 4.89,
+      "sourceUrl": "https://lambda.com/pricing",
+      "checkedAt": "2026-12-24T00:00:00Z",
+      "sourceType": "curated"
+    },
+    {
+      "provider": "RunPod Secure",
+      "gpu": "H100",
+      "variant": "PCIe",
+      "billing": "on-demand",
+      "pricePerHourUsd": 2.89,
+      "sourceUrl": "https://www.runpod.io/pricing",
+      "checkedAt": "2026-12-24T00:00:00Z",
+      "sourceType": "curated"
+    },
+    {
+      "provider": "RunPod Community",
+      "gpu": "H100",
+      "variant": "PCIe",
+      "billing": "on-demand",
+      "pricePerHourUsd": 1.99,
+      "sourceUrl": "https://www.runpod.io/pricing",
+      "checkedAt": "2026-12-24T00:00:00Z",
+      "sourceType": "curated"
+    },
+    {
+      "provider": "Vast.ai",
+      "gpu": "H100",
+      "variant": "PCIe",
+      "billing": "on-demand",
+      "pricePerHourUsd": 2.53,
+      "sourceUrl": "https://vast.ai/pricing",
+      "checkedAt": "2026-12-24T00:00:00Z",
+      "sourceType": "curated",
+      "note": "Typical marketplace on-demand rate; varies by host."
+    },
+    {
+      "provider": "Lambda",
+      "gpu": "H100",
+      "variant": "PCIe",
+      "billing": "on-demand",
+      "pricePerHourUsd": 3.79,
+      "sourceUrl": "https://lambda.com/pricing",
+      "checkedAt": "2026-12-24T00:00:00Z",
+      "sourceType": "curated"
+    }
+  ]
+}
