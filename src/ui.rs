@@ -2791,7 +2791,7 @@ pub(crate) fn auth_form_page(spec: &AuthFormSpec) -> String {
     <input type="hidden" name="_csrf" value="{csrf}">
     <input type="hidden" name="next" value="{next}">
     <label class="field"><span>Email address</span><input type="email" name="email" required autocomplete="email" maxlength="254" value="{email}" placeholder="you@example.com"></label>
-    <div class="field"><label class="pw-label" for="auth-password">Password</label><div class="pw-input-row"><input id="auth-password" type="password" name="password" required{min_len_attr} autocomplete="{autocomplete}"><button type="button" class="pw-toggle" data-pw-toggle aria-label="Show password" aria-pressed="false">Show</button></div><small>{pw_help}</small></div>
+    <div class="field"><label class="pw-label" for="auth-password">Password</label><div class="pw-input-row"><input id="auth-password" type="password" name="password" required{min_len_attr} autocomplete="{autocomplete}"><button type="button" class="pw-toggle js-only" data-pw-toggle aria-label="Show password" aria-pressed="false">Show</button></div><small>{pw_help}</small></div>
     <button type="submit" class="btn btn-primary auth-submit">{submit_label}</button>
   </form>
   {switch_html}
@@ -4386,9 +4386,23 @@ document.documentElement.classList.add('js');
       return !msg;
     }
 
+    var gpuChips = Array.prototype.slice.call(document.querySelectorAll('.gpu-chip-grid a.gpu-chip'));
+    function syncChipHours() {
+      if (!hoursInput || !gpuChips.length) return;
+      var h = hoursInput.value;
+      gpuChips.forEach(function (chip) {
+        try {
+          var u = new URL(chip.getAttribute('href'), window.location.origin);
+          if (h && /^\d+$/.test(h)) { u.searchParams.set('hours', h); } else { u.searchParams.delete('hours'); }
+          chip.setAttribute('href', u.pathname + u.search);
+        } catch (_) {}
+      });
+    }
+
     if (hoursInput) {
       hoursInput.addEventListener('input', function () {
         if (hoursInput.getAttribute('aria-invalid') === 'true') validateHours();
+        syncChipHours();
       });
       hoursInput.addEventListener('blur', function () {
         if (hoursInput.value !== '') validateHours();
@@ -4442,6 +4456,7 @@ document.documentElement.classList.add('js');
         if (window.history && history.replaceState) {
           history.replaceState(null, '', actionPath + '?' + query);
         }
+        syncChipHours();
         if (result.status === 400) {
           setStatus('Preview parameters were rejected (HTTP 400) — see the error details below.', true);
         } else if (!result.ok) {
