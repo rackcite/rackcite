@@ -4695,6 +4695,12 @@ document.documentElement.classList.add('js');
 
     function rebuildSparkline(wrap, svgData, unavailable) {
       if (!wrap) return;
+      var pts = svgData && Array.isArray(svgData.points) ? svgData.points.filter(function (p) {
+        return p && typeof p.pricePerHourUsd === 'number' && isFinite(p.pricePerHourUsd);
+      }) : [];
+      var sig = JSON.stringify([!!unavailable, pts.map(function (p) { return [p.recordedAt, p.pricePerHourUsd]; })]);
+      if (wrap.getAttribute('data-sig') === sig) return;
+      wrap.setAttribute('data-sig', sig);
       if (unavailable) {
         var box = document.createElement('div');
         box.className = 'empty-state error-state';
@@ -4707,12 +4713,6 @@ document.documentElement.classList.add('js');
         wrap.replaceChildren(box);
         return;
       }
-      var pts = svgData && Array.isArray(svgData.points) ? svgData.points.filter(function (p) {
-        return p && typeof p.pricePerHourUsd === 'number' && isFinite(p.pricePerHourUsd);
-      }) : [];
-      var sig = JSON.stringify([unavailable, pts.map(function (p) { return [p.recordedAt, p.pricePerHourUsd]; })]);
-      if (wrap.getAttribute('data-sig') === sig) return;
-      wrap.setAttribute('data-sig', sig);
       var ns = 'http://www.w3.org/2000/svg';
       var svg = document.createElementNS(ns, 'svg');
       svg.setAttribute('class', 'sparkline-svg');
