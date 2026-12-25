@@ -1437,8 +1437,8 @@ pub(crate) fn receipts_page(
             "<span class=\"muted\">Not assigned yet</span>".to_string()
         } else {
             format!(
-                "<span class=\"mono wrap-anywhere\">{}</span>",
-                esc(&r.tx_hash)
+                "<span class=\"mono tx-chip wrap-anywhere\" title=\"{full}\">{full}</span>",
+                full = esc(&r.tx_hash)
             )
         };
         rows.push_str(&format!(
@@ -1446,8 +1446,8 @@ pub(crate) fn receipts_page(
   <td data-label="Status">{status}</td>
   <td data-label="ID" class="mono small-mono wrap-anywhere">{id}</td>
   <td data-label="txHash">{tx}</td>
-  <td data-label="Payer">{payer}</td>
-  <td data-label="Amount" class="mono">{amount}</td>
+  <td data-label="Payer" class="payer-cell">{payer}</td>
+  <td data-label="Amount" class="mono amount-cell">{amount}</td>
   <td data-label="Network" class="mono">{network}</td>
   <td data-label="settledAt" class="mono small-mono wrap-anywhere">{settled_at}</td>
   <td data-label="Resource" class="mono small-mono wrap-anywhere">{resource}</td>
@@ -1472,7 +1472,7 @@ pub(crate) fn receipts_page(
     };
 
     let content = format!(
-        r##"<section class="page-head">
+        r##"<section class="page-head ledger-head">
   <span class="eyebrow">Public settlement ledger</span>
   <h1>Mainnet receipts &amp; reconciliation attempts</h1>
   <p class="lead">Persisted records from the RackCite receipt store, shown verbatim with their lifecycle status. Rows are never upgraded to “settled” unless the facilitator reported success.</p>
@@ -1960,7 +1960,7 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
             ));
         }
         format!(
-            "<p class=\"muted small-note\">{note}</p><div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Recorded</th><th>Kind</th><th>Query</th><th>Quoted</th><th>Recheck</th><th>Holds</th><th>Price delta</th><th>Source / freshness</th><th>Hash</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            "<p class=\"muted small-note\">{note}</p><div class=\"panel table-panel records-panel\"><table class=\"data-table\"><thead><tr><th>Recorded</th><th>Kind</th><th>Query</th><th>Quoted</th><th>Recheck</th><th>Holds</th><th>Price delta</th><th>Source / freshness</th><th>Hash</th></tr></thead><tbody>{rows}</tbody></table></div>",
             note = esc(&records_note)
         )
     };
@@ -1973,7 +1973,7 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
   <p class="muted small-note">{scope_copy} This is <strong>verdict accuracy</strong> (did quoted prices stay cheapest at recheck). It is distinct from <a class="text-link" href="/api/accuracy">/api/accuracy</a>, which reports inference parser/model accuracy.</p>
 </section>
 
-<section class="metric-strip receipt-stats" aria-label="Verdict accuracy counters">
+<section class="metric-strip receipt-stats accuracy-stats" aria-label="Verdict accuracy counters">
   <div class="panel mini-stat"><span>Snapshots</span><strong class="mono">{snapshots}</strong></div>
   <div class="panel mini-stat"><span>Rechecks</span><strong class="mono">{rechecks}</strong></div>
   <div class="panel mini-stat"><span>Still holds</span><strong class="mono">{holds}</strong></div>
@@ -1988,7 +1988,7 @@ pub(crate) fn accuracy_page(summary: &Value, viewer: Option<&PageViewer>) -> Str
 
 <section class="section-block" aria-labelledby="va-variant-title">
   <div class="section-heading"><div><span class="eyebrow">Per-variant breakdown</span><h2 id="va-variant-title">By catalog variant</h2></div><span class="badge mono">{scope_variants} variants in scope</span></div>
-  <div class="panel table-panel"><table class="data-table"><thead><tr><th>GPU</th><th>Variant</th><th>Snapshots</th><th>Rechecks (n)</th><th>Holds</th><th>Pending</th><th>Accuracy</th></tr></thead><tbody>{variant_rows}</tbody></table></div>
+  <div class="panel table-panel va-variant-panel"><table class="data-table"><thead><tr><th>GPU</th><th>Variant</th><th>Snapshots</th><th>Rechecks (n)</th><th>Holds</th><th>Pending</th><th>Accuracy</th></tr></thead><tbody>{variant_rows}</tbody></table></div>
 </section>
 
 <section class="section-block" aria-labelledby="va-provider-title">
@@ -2044,7 +2044,7 @@ pub(crate) fn pricing_page(viewer: Option<&PageViewer>) -> String {
         gpu_options.push_str(&format!("<option value=\"{g}\">{g}</option>", g = esc(g)));
     }
     let content = format!(
-        r##"<section class="page-head">
+        r##"<section class="page-head pricing-head">
   <span class="eyebrow">Pricing · honest and pay-per-call</span>
   <h1>Free preview. 0.02 USDC per paid verdict. No subscriptions.</h1>
   <p class="lead">RackCite charges per request via x402 on Monad mainnet (eip155:143, primary rail) or Base mainnet (eip155:8453, second rail). There is no checkout, no recurring plan, and no fake buy button — only the free preview, the x402 paid endpoint, and a price-alert waitlist that is not live yet.</p>
@@ -2065,8 +2065,8 @@ pub(crate) fn pricing_page(viewer: Option<&PageViewer>) -> String {
       </ul>
       <div class="cta-row"><a class="btn btn-primary" href="/console">Open free preview</a><a class="btn btn-ghost" href="/api/preview?gpu=H100&amp;variant=SXM&amp;hours=168">Preview JSON</a></div>
     </div>
-    <div class="panel pricing-card">
-      <span class="badge badge-violet">Paid · x402</span>
+    <div class="panel pricing-card pricing-featured">
+      <div class="pricing-badge-row"><span class="badge badge-violet">Paid · x402</span><span class="mono pricing-top-tag">PER CALL</span></div>
       <h3>Full cited verdict</h3>
       <p class="pricing-price mono">0.02 USDC <small>/ call</small></p>
       <p class="muted">Pay-per-call via x402 v2 exact on Monad mainnet (eip155:143, primary) or Base mainnet (eip155:8453, second rail, same payTo). No subscription, no account required.</p>
@@ -2096,7 +2096,7 @@ pub(crate) fn pricing_page(viewer: Option<&PageViewer>) -> String {
 <section class="section-block" aria-labelledby="pricing-faq-title">
   <div class="section-heading"><div><span class="eyebrow">Details</span><h2 id="pricing-faq-title">What you pay and what you get</h2></div></div>
   <div class="panel">
-    <ul class="plain-list">
+    <ul class="plain-list pricing-faq-list">
       <li><strong>Paid endpoint:</strong> <code>GET /api/quote?gpu=H100&amp;variant=SXM&amp;hours=168&amp;billing=on-demand</code> returns HTTP 402 with x402 v2 payment requirements until paid: two accepts entries, Monad eip155:143 first (primary) and Base eip155:8453 second, both 0.02 USDC (20000 atomic units), same payTo.</li>
       <li><strong>Two rails:</strong> Monad stays the headline rail; Base USDC is accepted alongside it. No settled Base payment is claimed until one is recorded on <a class="text-link" href="/receipts">/receipts</a>.</li>
       <li><strong>No subscription:</strong> there is no recurring billing, no plan checkout, and no stored card. Each paid call settles separately via x402.</li>
@@ -2150,7 +2150,7 @@ pub(crate) fn docs_page(
         ("GET", "/api/replay", "Free", "application/json", "Deterministic 168h H100 SXM on-demand example snapshot checked 2026-12-24 with exact passages, hashes, rejectedQuotes, and proof links."),
         ("GET", "/.well-known/402index-verify.txt", "Free", "text/plain", "402 Index domain-claim verification file: returns the public verification hash as the entire body (env override 402INDEX_VERIFY_HASH)."),
         ("GET", "/api/quote", "0.02 USDC x402", "application/json", "Paid comparison; unpaid GET returns HTTP 402 + PAYMENT-REQUIRED with two accepts entries (Monad eip155:143 first, Base eip155:8453 second, same payTo). Per-network facilitator routing; fail-closed on mismatch/unsupported network/facilitator error; network-scoped replay key (409 payment_replay_detected). Settled responses include receipt with network + txHash, freshness on verdict/rows, and PAYMENT-RESPONSE (network fallback). Atomic replay reservation: settled/in-flight duplicate 409; clean settle failure releases payload; settlement_pending/timeout/5xx allows identical-body reconcile retry that re-submits /settle directly without a second /verify; X-PAYMENT fallback accepted; 402 has Cache-Control no-store. Refuses with HTTP 503 no_fresh_live_rows before settlement when no fresh live-api row exists (not charged)."),
-        ("GET", "/status", "Free", "application/json", "combined_status_json(): perk keys plus inference, analytics, researchGateway (env presence only), and additive providers freshness (per-provider sourceType, row counts, newest/oldest checkedAt, labelled/excluded counts derived at request time from data/quotes.json)."),
+        ("GET", "/status", "Free", "application/json", "combined_status_json(): integration status keys plus inference, analytics, researchGateway (env presence only), and additive providers freshness (per-provider sourceType, row counts, newest/oldest checkedAt, labelled/excluded counts derived at request time from data/quotes.json)."),
         ("GET", "/api/accuracy", "Free", "application/json", "Inference accuracy_report(): deterministic baseline metrics and model status with modelAccuracy null until measured. Distinct from /api/verdict-accuracy."),
         ("GET", "/accuracy", "Free", "text/html", "Verdict-accuracy log page: periodic snapshot and later recheck of the quoted cheapest verdict for all 50 catalog variants at 168h on-demand (legacy H100-only history retained), per-variant and per-provider breakdowns with n, small-sample labels, hash-chained from zero with honest empty state."),
         ("GET", "/api/verdict-accuracy", "Free", "application/json", "Verdict-accuracy log JSON: chainValid, snapshotCount, recheckCount, holdsCount, accuracy (null until first recheck), pendingSnapshotCount, resolvedSnapshotCount, scope, byVariant[], byProvider[], historyBeginsAt, intervalSecs, records[]."),
@@ -2440,7 +2440,7 @@ pub(crate) fn docs_page(
         curl_replay = code_block("Free deterministic replay (/api/replay)", "curl -s https://rackcite.sieralabs.com/api/replay"),
         curl_402 = code_block("Unpaid quote → 402 + PAYMENT-REQUIRED", "curl -i -s 'https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand'\n\n# Paid retry with an x402 client-signed payload:\n# curl -i -s -H \"PAYMENT-SIGNATURE: $PAYMENT_SIGNATURE\" 'https://rackcite.sieralabs.com/api/quote?gpu=H100&hours=168&variant=SXM&billing=on-demand'"),
         curl_receipts = code_block("Receipts JSON (curl Accept gets JSON)", "curl -s https://rackcite.sieralabs.com/receipts\ncurl -s https://rackcite.sieralabs.com/api/receipts\n# Force HTML / JSON explicitly:\ncurl -s 'https://rackcite.sieralabs.com/receipts?format=html'"),
-        curl_status = code_block("Perk & gateway status", "curl -s https://rackcite.sieralabs.com/status"),
+        curl_status = code_block("Integration & gateway status", "curl -s https://rackcite.sieralabs.com/status"),
         curl_accuracy = code_block("Accuracy report", "curl -s https://rackcite.sieralabs.com/api/accuracy"),
         error_rows = error_rows,
         method = esc(str_at(baseline, "method")),
@@ -3275,7 +3275,7 @@ pub(crate) fn fixing_page(
     let latest_table = if latest_rows.is_empty() {
         "<div class=\"empty-state\"><strong>No fixing snapshot stored yet</strong><p>The server records a fixing on startup when no snapshot exists and then on the configured interval. Only real comparable quotes are stored.</p></div>".to_string()
     } else {
-        format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>GPU</th><th>Variant</th><th>Cheapest provider</th><th>$/h</th><th>Total 168h</th><th>checkedAt</th></tr></thead><tbody>{latest_rows}</tbody></table></div>")
+        format!("<div class=\"panel table-panel latest-fixing-panel\"><table class=\"data-table\"><thead><tr><th>GPU</th><th>Variant</th><th>Cheapest provider</th><th>$/h</th><th>Total 168h</th><th>checkedAt</th></tr></thead><tbody>{latest_rows}</tbody></table></div>")
     };
 
     let dated_rows: String = entries.iter().rev().take(50).map(|e| format!(
@@ -3307,7 +3307,7 @@ pub(crate) fn fixing_page(
     };
 
     let content = format!(
-        r##"<section class="page-head">
+        r##"<section class="page-head fixing-head">
   <span class="eyebrow">Fixing history · SHA-256 chain</span>
   <h1>Hash-chained comparable fixings</h1>
   <p class="lead">Periodic snapshots of the real cheapest comparable on-demand quote for every catalog variant. Each entry hashes its canonical rows with the previous hash and its recording time. Variants with no comparable quote at fixing time are absent from that entry — never invented and never carried forward silently. History begins {first_date} — earlier fixings are never backfilled or invented.</p>
@@ -3315,18 +3315,19 @@ pub(crate) fn fixing_page(
   <div class="cta-row"><a class="btn btn-primary" href="/api/fixing">Latest fixing JSON</a><a class="btn btn-secondary" href="/api/fixing/history">History JSON</a><a class="btn btn-ghost" href="/console">Try console</a></div>
 </section>
 
-<section class="metric-strip receipt-stats">
-  <div class="panel mini-stat"><span>Latest fixing (UTC)</span><strong class="mono small-mono wrap-anywhere">{latest_time}</strong></div>
+<div class="dash-usage-block">
+<section class="metric-strip fixing-stats" aria-label="Fixing summary">
+  <div class="panel mini-stat stat-time"><span>Latest fixing (UTC)</span><strong class="mono small-mono wrap-anywhere">{latest_time}</strong></div>
   <div class="panel mini-stat"><span>Chain status</span><div>{chain_pill}</div></div>
   <div class="panel mini-stat"><span>Stored entries (cap {max_entries})</span><strong class="mono">{count}</strong></div>
   <div class="panel mini-stat"><span>Catalog variants</span><strong class="mono">{catalog_variants}</strong></div>
 </section>
 <p class="muted small-note">Snapshot interval: {interval}s (minimum clamp 60s, env <code>FIXING_INTERVAL_SECS</code>). Storage: <code>FIXING_FILE</code> (atomic rename writes, up to {max_entries} entries retained as a sliding window; entries beyond the cap are dropped oldest-first and retained entries still verify internally). {latest_scope_text}</p>
+</div>
 
 <section class="section-block" aria-labelledby="fix-spark-title">
   <div class="section-heading"><div><span class="eyebrow">H100 SXM trend</span><h2 id="fix-spark-title">Fixing sparkline</h2></div><span class="mono muted">hourly USD</span></div>
-  {spark}
-  <p class="muted small-note">{caption}</p>
+  <div class="panel fixing-spark-panel">{spark}<p class="muted small-note">{caption}</p></div>
 </section>
 
 <section class="section-block" aria-labelledby="fix-latest-title">
@@ -3528,13 +3529,13 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .nav-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin-left: auto; }
 .nav-login { min-height: 44px; display: inline-flex; align-items: center; padding: 0 13px; border-radius: var(--r-pill); color: var(--text-soft); font-size: .88rem; font-weight: 600; transition: color .18s ease, background .18s ease; }
 .nav-login:hover { background: rgba(255,255,255,.05); }
-.nav-email { max-width: 180px; min-height: 44px; display: inline-flex; align-items: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: .78rem; color: var(--muted); padding: 0 10px; }
+.nav-email { max-width: 180px; height: 44px; min-height: 44px; display: block; line-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: .78rem; color: var(--muted); padding: 0 10px; }
 .nav-email:hover { color: var(--lime); }
 .nav-logout-form { display: inline-flex; margin: 0; flex-shrink: 0; }
 .nav-logout-btn { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; padding: 0 14px; border-radius: var(--r-pill); border: 1px solid var(--line-strong); background: rgba(255,255,255,.035); color: var(--text-soft); font: 600 .84rem var(--sans); cursor: pointer; transition: border-color .18s ease, color .18s ease; }
 .nav-logout-btn:hover { color: var(--lime); border-color: var(--lime-line); }
 /* Legacy compatibility selectors retained for stable tests and viewer email truncation. */
-.nav-links a.nav-email { display: inline-flex; max-width: 180px; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-links a.nav-email { display: block; line-height: 44px; max-width: 180px; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 1100px) {
   .nav-links a.nav-email { display: none; }
   .nav-actions .nav-email { display: none; }
@@ -3616,7 +3617,7 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .hero-zone { position: relative; }
 .hero { position: relative; display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); gap: clamp(26px, 3.2vw, 48px); align-items: stretch; padding-top: clamp(20px, 3vw, 38px); }
 .hero-copy { display: flex; flex-direction: column; align-items: flex-start; padding-bottom: 72px; }
-.hero h1 { font-size: clamp(2.85rem, 4.6vw, 4.5rem); line-height: 1.01; letter-spacing: -.055em; max-width: 14.5ch; margin: 0 0 20px; font-weight: 790; }
+.hero h1 { font-size: clamp(2.75rem, 4vw, 4.25rem); line-height: 1.03; letter-spacing: -.055em; max-width: 100%; margin: 0 0 20px; font-weight: 790; }
 .hero h1 .lime-text { background: linear-gradient(100deg, #D9F99D 0%, #A3E635 48%, #B8F55A 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .hero-wedge { font-size: clamp(1rem, 1.18vw, 1.09rem); line-height: 1.58; color: var(--text-soft); max-width: 58ch; margin: 0 0 12px; }
 .hero-link-row { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: -4px 0 16px; }
@@ -3649,7 +3650,7 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: bre
 .stage-hud { position: absolute; z-index: 4; top: 18px; left: 20px; right: 20px; display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: .67rem; letter-spacing: .09em; color: var(--muted); pointer-events: none; }
 .stage-live { display: inline-flex; align-items: center; gap: 7px; color: var(--lime); }
 .stage-live i { width: 6px; height: 6px; border-radius: 50%; background: var(--lime); box-shadow: 0 0 10px rgba(163,230,53,.9); }
-.stage-foot { position: absolute; z-index: 4; bottom: 24px; left: 22px; display: flex; flex-direction: column; gap: 3px; font-size: .65rem; letter-spacing: .1em; color: rgba(220,228,240,.55); pointer-events: none; }
+.stage-foot { position: absolute; z-index: 4; bottom: 78px; left: 22px; display: flex; flex-direction: column; gap: 3px; font-size: .65rem; letter-spacing: .1em; color: rgba(220,228,240,.55); pointer-events: none; }
 .hero-canvas { position: absolute; inset: 0; z-index: 2; opacity: 0; transition: opacity .9s ease; }
 .hero-canvas canvas { display: block; width: 100%; height: 100%; }
 .hero-stage.is-live .hero-canvas { opacity: 1; }
@@ -4064,6 +4065,37 @@ html.js .js-only { display: inline-flex !important; }
 .key-chip { display: inline-block; max-width: 100%; padding: 5px 10px; border-radius: 8px; background: rgba(131,110,249,.11); border: 1px solid var(--violet-line); color: #DDD5FF; font-family: var(--mono); font-size: .8rem; overflow-wrap: anywhere; }
 .key-create-form .btn { min-height: 48px; }
 
+/* Ledger, fixing, pricing, accuracy, docs polish */
+.ledger-head h1, .fixing-head h1, .pricing-head h1 { font-size: clamp(2.1rem, 3.55vw, 3.3rem); max-width: 24ch; margin-bottom: 16px; }
+.fixing-head .lead, .ledger-head .lead, .pricing-head .lead { font-size: clamp(1rem, 1.25vw, 1.1rem); }
+.fixing-head > .small-note { margin-bottom: 0; max-width: 84ch; }
+
+.pricing-featured { border-color: rgba(131,110,249,.45); background: radial-gradient(420px 240px at 50% 0%, rgba(131,110,249,.16), transparent 72%), linear-gradient(180deg, rgba(19,22,33,.95), rgba(11,14,20,.97)); box-shadow: var(--shadow-panel), 0 24px 70px -38px rgba(131,110,249,.6); }
+.pricing-featured .pricing-price { color: var(--lime-bright); }
+.pricing-badge-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.pricing-top-tag { font-size: .66rem; letter-spacing: .1em; color: var(--muted); }
+.pricing-faq-list { margin: 0; list-style: none; padding-left: 0; }
+.locked-grid { list-style: none; padding-left: 0; }
+.pricing-faq-list li { margin: 0; padding: 14px 0; border-top: 1px solid var(--line); line-height: 1.7; color: var(--text-soft); }
+.pricing-faq-list li:first-child { border-top: 0; padding-top: 2px; }
+.pricing-faq-list li:last-child { padding-bottom: 2px; }
+.pricing-faq-list code { overflow-wrap: anywhere; word-break: break-word; }
+
+.fixing-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.fixing-stats .mini-stat { padding: 20px 22px; border-radius: var(--r-md); justify-content: flex-start; min-height: 124px; }
+.fixing-stats .mini-stat strong { font-size: 2.2rem; }
+.fixing-stats .mini-stat.stat-time strong { font-size: 1.02rem; line-height: 1.4; letter-spacing: -.02em; color: var(--lime-bright); margin-top: 4px; }
+.fixing-spark-panel { display: grid; gap: 14px; padding: clamp(18px, 2.4vw, 26px); }
+.fixing-spark-panel .sparkline-svg { margin-top: 0; }
+.fixing-spark-panel .small-note { margin: 0; line-height: 1.6; }
+
+.accuracy-stats { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.accuracy-stats .mini-stat strong { font-size: 1.75rem; }
+
+.data-table .hash { display: inline-block; padding: 4px 9px; border-radius: 7px; background: rgba(131,110,249,.10); border: 1px solid rgba(131,110,249,.28); color: #DCD3FF; font-size: .78rem; line-height: 1.3; }
+.tx-chip { display: inline-block; max-width: 230px; padding: 5px 10px; border-radius: 8px; background: rgba(163,230,53,.06); border: 1px solid rgba(163,230,53,.18); color: #D9F99D; font-size: .75rem; line-height: 1.4; overflow-wrap: anywhere; word-break: break-all; }
+.amount-cell { font-weight: 700; color: var(--text); }
+
 /* Footer */
 .mobile-verdict { display: none; }
 .site-footer { border-top: 1px solid var(--line); padding-block: 52px 36px; background: linear-gradient(180deg, rgba(8,10,14,.6), #030405); position: relative; }
@@ -4073,8 +4105,8 @@ html.js .js-only { display: inline-flex !important; }
 .footer-brand p { margin: 6px 0 0; font-size: .88rem; line-height: 1.65; }
 .footer-logo-tile { width: 50px; height: 50px; background: #fff; border-radius: 13px; padding: 6px; flex-shrink: 0; display: grid; place-items: center; box-shadow: 0 0 0 1px rgba(255,255,255,.12); }
 .footer-logo-tile img { width: 38px; height: 31px; object-fit: contain; }
-.footer-links { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 20px; }
-.footer-links a { min-height: 44px; display: inline-flex; align-items: center; color: var(--muted); font-size: .86rem; transition: color .16s ease; }
+.footer-links { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 12px; }
+.footer-links a { min-height: 44px; display: inline-flex; align-items: center; padding-inline: 6px; color: var(--muted); font-size: .86rem; transition: color .16s ease; }
 .footer-links a:hover { color: var(--lime-bright); }
 .footer-bottom { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--line); font-size: .76rem; color: var(--dim); }
 
@@ -4132,7 +4164,7 @@ html.js .js-only { display: inline-flex !important; }
   .nav-links a[aria-current="page"] { background: var(--lime-soft); border-color: var(--lime-line); color: var(--lime-bright); }
   .docs-layout { grid-template-columns: minmax(0, 1fr); gap: 24px; }
   .docs-sidebar { position: static; max-height: none; overflow: visible; min-width: 0; }
-  .docs-nav { display: flex; flex-wrap: nowrap; gap: 8px; max-width: 100%; overflow-x: auto; padding: 8px; scrollbar-width: none; border-radius: var(--r-pill); }
+  .docs-nav { display: flex; flex-wrap: nowrap; gap: 8px; max-width: 100%; overflow-x: auto; padding: 8px; scrollbar-width: none; border-radius: var(--r-pill); -webkit-mask-image: linear-gradient(90deg, #000 90%, transparent 100%); mask-image: linear-gradient(90deg, #000 90%, transparent 100%); }
   .docs-nav::-webkit-scrollbar { display: none; }
   .docs-nav-group, .docs-side-note { display: none; }
   .docs-nav a { flex: 0 0 auto; display: inline-flex; align-items: center; min-height: 44px; border: 1px solid var(--line); border-radius: var(--r-pill); padding: 8px 14px; font-size: .86rem; white-space: nowrap; background: rgba(255,255,255,.03); }
@@ -4152,7 +4184,7 @@ html.js .js-only { display: inline-flex !important; }
   .nav-login { padding-inline: 10px; font-size: .84rem; }
   .hero { padding-top: 12px; gap: 22px; }
   .hero-copy { padding-bottom: 4px; }
-  .hero h1 { font-size: clamp(2.05rem, 9.3vw, 2.6rem); line-height: 1.04; letter-spacing: -.05em; max-width: 100%; margin-bottom: 18px; }
+  .hero h1 { font-size: clamp(1.65rem, 7.4vw, 2.2rem); line-height: 1.06; letter-spacing: -.05em; max-width: 100%; margin-bottom: 18px; }
   .eyebrow-row { margin-bottom: 16px; gap: 8px; }
   .eyebrow { font-size: .63rem; letter-spacing: .1em; }
   .monad-badge { font-size: .7rem; }
@@ -4206,6 +4238,15 @@ html.js .js-only { display: inline-flex !important; }
   .metric-strip.receipt-stats .mini-stat, .metric-strip.account-counters .mini-stat { padding: 14px 10px; gap: 6px; }
   .metric-strip.receipt-stats .mini-stat span, .metric-strip.account-counters .mini-stat span { font-size: .7rem; line-height: 1.35; }
   .metric-strip.receipt-stats .mini-stat strong, .metric-strip.account-counters .mini-stat strong { font-size: 1.55rem; }
+  .metric-strip.fixing-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .metric-strip.fixing-stats .mini-stat { padding: 14px 12px; min-height: 0; gap: 8px; }
+  .fixing-stats .mini-stat strong { font-size: 1.6rem; }
+  .fixing-stats .mini-stat.stat-time strong { font-size: .86rem; }
+  .metric-strip.accuracy-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .metric-strip.accuracy-stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .accuracy-stats .mini-stat strong { font-size: 1.45rem; }
+  .tx-chip { max-width: 62%; text-align: right; }
+  .pricing-page .pricing-featured { order: -1; }
   .chip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .chip-grid .badge { min-height: 44px; font-size: .74rem; padding: 6px 8px; }
   .proof-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -4262,6 +4303,7 @@ html.js .js-only { display: inline-flex !important; }
   .action-cell .revoke-form .btn { width: auto; min-width: 120px; }
   .waitlist-form { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
   .waitlist-form .field { flex: 0 0 auto; width: 100%; }
+  .accuracy-page .va-variant-panel, .accuracy-page .records-panel, .fixing-page .latest-fixing-panel { max-height: 72vh !important; overflow: auto !important; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 16px; background: rgba(11, 14, 20, .72); padding: 10px; scrollbar-width: thin; }
   .mobile-verdict {
     display: flex;
     align-items: center;
@@ -5637,5 +5679,18 @@ mod tests {
         assert!(auth.contains("data-pw-toggle"));
         assert!(auth.contains("name=\"password\""));
         assert!(!auth.contains("href=\"/perks\""));
+    }
+
+    #[test]
+    fn pr3_pricing_paid_tier_featured_and_docs_perks_free() {
+        let pricing = pricing_page(None);
+        assert!(pricing.contains("pricing-card pricing-featured"));
+        assert!(pricing.contains("0.02 USDC"));
+        assert!(!pricing.contains("href=\"/perks\""));
+        let accuracy = crate::inference::accuracy_report_with_keys(None, None);
+        let docs = docs_page(&accuracy, "20000", None);
+        assert!(!docs.to_lowercase().contains("perks"));
+        assert!(!docs.contains("Perk & gateway"));
+        assert!(docs.contains("Integration &amp; gateway status") || docs.contains("Integration & gateway status"));
     }
 }
