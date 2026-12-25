@@ -1147,9 +1147,29 @@ pub(crate) fn console_page(
     };
 
     let (gpu_count, variant_count) = catalog::catalog_count();
+    let featured_gpus = [
+        "H100", "H200", "B200", "A100", "RTX4090", "L40S", "MI300X", "GH200",
+    ];
+    let mut gpu_chips = String::new();
+    for raw_g in featured_gpus {
+        if let Some(canon) = catalog::lookup_gpu(raw_g) {
+            let def_variant = catalog::default_variant(canon).map(|v| v.variant).unwrap_or("SXM");
+            let is_active = canon == selected_gpu;
+            let chip_cls = if is_active { "gpu-chip is-active" } else { "gpu-chip" };
+            let aria = if is_active { " aria-current=\"true\"" } else { "" };
+            gpu_chips.push_str(&format!(
+                "<a class=\"{cls}\" href=\"/console?gpu={gpu}&amp;variant={variant}&amp;hours={hours}\"{aria}><span class=\"gpu-chip-name mono\">{gpu}</span><span class=\"gpu-chip-sub mono\">{variant}</span></a>",
+                cls = chip_cls,
+                gpu = esc(canon),
+                variant = esc(def_variant),
+                hours = esc(&hours_raw),
+                aria = aria,
+            ));
+        }
+    }
     let form = format!(
         r##"<form class="panel console-form" method="get" action="/console" data-preview-form novalidate>
-  <div class="form-head"><div><span class="eyebrow">Public preview console · no login needed</span><h2>Shape your quote request</h2></div><span class="badge mono">GET /console</span></div>
+  <div class="form-head console-form-head"><div><span class="eyebrow">Public preview console · no login needed</span><h2>Quote request</h2></div><div class="term-head-right"><span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="badge mono">GET /console</span></div></div>
   <div class="form-grid">
     <label class="field"><span>GPU model</span><select name="gpu" data-gpu-select>{gpu_options}</select><small>{gpu_count} catalog GPU models; changing GPU loads its default variant and keeps hours and billing</small></label>
     <label class="field"><span>Variant</span><select name="variant">{variant_options}</select><small>Variants for {selected_gpu} (of {variant_count} catalog variants); only matching variants rank together</small></label>
@@ -1175,19 +1195,26 @@ pub(crate) fn console_page(
 
     let live_board = live_board_section(live_feed);
     let content = format!(
-        r##"<section class="page-head">
-  <span class="eyebrow">Public console · free · no login needed</span>
+        r##"<section class="page-head console-head">
+  <div class="eyebrow-row"><span class="eyebrow"><span class="pulse-dot" aria-hidden="true"></span>Public console · free · no login needed</span><span class="badge mono">COMPARABLE-ONLY ENGINE</span></div>
   <h1>Real cheapest verdict. Other prices and sources locked.</h1>
-  <p class="lead">This public preview console works without an account and runs the same comparison engine as paid <code>/api/quote</code>, showing the real cheapest comparable quote for your exact GPU, variant, hours, and billing — hourly rate, total, and savings. Full ranking, other provider prices, source URLs, passages, and hashes stay locked until x402 settlement. Want API keys, a watchlist and quote history? <a class="text-link" href="/dashboard">Open your dashboard</a>.</p>
+  <p class="lead">Same comparison engine as paid <code>/api/quote</code>, free in preview: real cheapest hourly rate, total, and savings for your exact GPU, variant, hours, and on-demand billing. Full ranking, other prices, and source passages stay locked until x402 settlement. <a class="text-link" href="/dashboard">Open dashboard</a></p>
 </section>
-{form}
-<div id="preview-result" class="preview-result" aria-live="polite">{fragment_html}</div>
+<div class="console-workspace">
+  <div class="gpu-strip" role="group" aria-label="Quick GPU selection">
+    <div class="gpu-strip-head"><span class="eyebrow">GPU quick select</span><span class="muted small-note">Preserves hours · {gpu_count} catalog models</span></div>
+    <div class="gpu-chip-grid">{gpu_chips}</div>
+  </div>
+  {form}
+  <div id="preview-result" class="preview-result" aria-live="polite">{fragment_html}</div>
+</div>
 {live_board}
-<section class="section-block" aria-labelledby="dash-status-title">
+<section class="section-block console-status-section" aria-labelledby="dash-status-title">
   <div class="section-heading"><div><span class="eyebrow">Runtime configuration</span><h2 id="dash-status-title">Provider status</h2></div><a class="text-link" href="/status">Status JSON</a></div>
   <div class="status-chip-grid">{chips}</div>
   <p class="muted small-note">Statuses come from <code>combined_status_json()</code> environment presence only. They do not prove credits, live RPC health, or active third-party integrations.</p>
 </section>"##,
+        gpu_chips = gpu_chips,
         form = form,
         fragment_html = fragment_html,
         live_board = live_board,
@@ -1280,7 +1307,7 @@ pub(crate) fn render_preview_result(
     </div>
     <p class="snapshot-label">Comparison result from the real quote engine — only the cheapest comparable row is shown in the free preview.</p>
     <div class="freshness-row">{freshness_html}<span class="muted small-note">SLA: live-api rows fresh for 60 minutes; curated rows labelled with checked date and excluded after 30 days.</span></div>
-    <div class="verdict-metrics">
+    <div class="verdict-metrics preview-metrics">
       <div class="metric"><span class="metric-label">Hourly rate ($/h)</span><strong class="metric-value lime mono">{rate}<small>/h</small></strong><span class="metric-sub">Cheapest provider: {cheapest}</span></div>
       <div class="metric"><span class="metric-label">Total for {hours} hours</span><strong class="metric-value mono">{total}</strong><span class="metric-sub">{variant} · {billing}</span></div>
       <div class="metric"><span class="metric-label">Savings vs most expensive</span><strong class="metric-value lime mono">{savings}</strong><span class="metric-sub">Best minus highest comparable quote total</span></div>
@@ -1358,7 +1385,7 @@ pub(crate) fn render_preview_result(
   <section class="panel preview-panel" aria-labelledby="locked-title">
     <div class="preview-head"><div><span class="eyebrow">Limited by design</span><h3 id="locked-title">What stays locked in the free preview</h3></div><span class="badge mono">locked</span></div>
     <p class="muted">The free preview is limited to the real cheapest comparable verdict above. These items require paid <code>GET /api/quote</code> (0.02 USDC via x402 on <code>eip155:143</code> Monad primary, or <code>eip155:8453</code> Base second rail):</p>
-    <ul class="passage-list plain-list">{locked_items}</ul>
+    <ul class="passage-list plain-list locked-grid">{locked_items}</ul>
   </section>
 
   <aside class="paid-panel panel" aria-labelledby="paid-title">
@@ -2764,10 +2791,15 @@ pub(crate) fn auth_form_page(spec: &AuthFormSpec) -> String {
     <input type="hidden" name="_csrf" value="{csrf}">
     <input type="hidden" name="next" value="{next}">
     <label class="field"><span>Email address</span><input type="email" name="email" required autocomplete="email" maxlength="254" value="{email}" placeholder="you@example.com"></label>
-    <label class="field"><span>Password</span><input type="password" name="password" required{min_len_attr} autocomplete="{autocomplete}"><small>{pw_help}</small></label>
+    <div class="field"><label class="pw-label" for="auth-password">Password</label><div class="pw-input-row"><input id="auth-password" type="password" name="password" required{min_len_attr} autocomplete="{autocomplete}"><button type="button" class="pw-toggle" data-pw-toggle aria-label="Show password" aria-pressed="false">Show</button></div><small>{pw_help}</small></div>
     <button type="submit" class="btn btn-primary auth-submit">{submit_label}</button>
   </form>
   {switch_html}
+  <div class="auth-assurance" aria-label="Account security">
+    <div><strong class="mono">Argon2id</strong><span>Password hashing</span></div>
+    <div><strong class="mono">HttpOnly</strong><span>SameSite=Lax cookie</span></div>
+    <div><strong class="mono">7 days</strong><span>Session lifetime</span></div>
+  </div>
   <p class="muted small-note">Passwords are stored only as Argon2id hashes. Sessions use an HttpOnly SameSite=Lax cookie and last 7 days. Prefer no login? Use the <a class="text-link" href="/console">public preview console</a>.</p>
 </section>
 </div>"##,
@@ -2913,7 +2945,7 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
             )
         };
         key_rows.push_str(&format!(
-            "<tr><td data-label=\"Prefix\" class=\"mono wrap-anywhere\">{prefix}…</td><td data-label=\"Name\" class=\"wrap-anywhere\">{name}</td><td data-label=\"Created\" class=\"mono small-mono wrap-anywhere\">{created}</td><td data-label=\"Last used\" class=\"mono small-mono wrap-anywhere\">{last_used}</td><td data-label=\"Status\">{status_html}</td><td data-label=\"Action\">{action_cell}</td></tr>",
+            "<tr><td data-label=\"Prefix\" class=\"mono wrap-anywhere\"><code class=\"key-chip\">{prefix}…</code></td><td data-label=\"Name\" class=\"wrap-anywhere\">{name}</td><td data-label=\"Created\" class=\"mono small-mono wrap-anywhere\">{created}</td><td data-label=\"Last used\" class=\"mono small-mono wrap-anywhere\">{last_used}</td><td data-label=\"Status\">{status_html}</td><td data-label=\"Action\" class=\"action-cell\">{action_cell}</td></tr>",
             prefix = esc(&k.prefix),
             name = esc(&k.name),
             created = esc(&k.created_at_rfc3339()),
@@ -2933,7 +2965,7 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
         let item = &row.item;
         let current_html = match (row.price_per_hour_usd, row.cheapest_provider.as_deref()) {
             (Some(p), Some(prov)) => format!(
-                "<span class=\"mono\">${p:.2}/h</span> <span class=\"muted\">{}</span>",
+                "<span class=\"wl-current\"><span class=\"mono\">${p:.2}/h</span><span class=\"muted wl-prov\">{}</span></span>",
                 esc(prov)
             ),
             _ => "<span class=\"muted\">No comparable quote right now</span>".to_string(),
@@ -2951,13 +2983,21 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
             }
             None => "—".to_string(),
         };
+        let delta_cls = match row.price_per_hour_usd {
+            Some(p) => {
+                let cents = ((p - item.target_price_usd) * 100.0).round() as i64;
+                if cents < 0 { "delta-up" } else if cents > 0 { "delta-down" } else { "delta-none" }
+            }
+            None => "delta-none",
+        };
+        let delta_chip = format!("<span class=\"delta-chip {cls}\">{delta}</span>", cls = delta_cls, delta = esc(&delta_html));
         wl_rows.push_str(&format!(
-            "<tr><td data-label=\"GPU\" class=\"mono\">{gpu}</td><td data-label=\"Variant\" class=\"mono\">{variant}</td><td data-label=\"Target $/h\" class=\"mono\">${target:.2}</td><td data-label=\"Current cheapest\">{current}</td><td data-label=\"Vs target\">{delta}</td><td data-label=\"Remove\"><form method=\"post\" action=\"/dashboard/watchlist/remove\" class=\"inline-action-form\"><input type=\"hidden\" name=\"_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"item_id\" value=\"{iid}\"><button type=\"submit\" class=\"btn btn-secondary\">Remove</button></form></td></tr>",
+            "<tr><td data-label=\"GPU\" class=\"mono\">{gpu}</td><td data-label=\"Variant\" class=\"mono\">{variant}</td><td data-label=\"Target $/h\" class=\"mono\">${target:.2}</td><td data-label=\"Current cheapest\">{current}</td><td data-label=\"Vs target\">{delta_chip}</td><td data-label=\"Remove\"><form method=\"post\" action=\"/dashboard/watchlist/remove\" class=\"inline-action-form\"><input type=\"hidden\" name=\"_csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"item_id\" value=\"{iid}\"><button type=\"submit\" class=\"btn btn-secondary\">Remove</button></form></td></tr>",
             gpu = esc(&item.gpu),
             variant = esc(&item.variant),
             target = item.target_price_usd,
             current = current_html,
-            delta = esc(&delta_html),
+            delta_chip = delta_chip,
             csrf = esc(&data.csrf_token),
             iid = esc(&item.id),
         ));
@@ -3024,23 +3064,40 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
         format!("<div class=\"panel table-panel\"><table class=\"data-table\"><thead><tr><th>Status</th><th>ID</th><th>txHash</th><th>settledAt</th></tr></thead><tbody>{rcpt_rows}</tbody></table></div>")
     };
 
+    let initial = data
+        .user
+        .email
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "U".to_string());
     let live_board = live_board_section(&data.live_feed);
     let content = format!(
-        r##"<section class="page-head">
-  <span class="eyebrow">Account dashboard · authenticated</span>
-  <h1>Your RackCite account</h1>
-  <p class="lead">Signed in as <strong class="mono">{email}</strong> · member since <span class="mono">{member_date}</span>. Use the <a class="text-link" href="/console">public console</a> for one-off free previews without login.</p>
+        r##"<section class="page-head dash-head">
+  <div class="dash-head-row">
+    <div>
+      <span class="eyebrow">Account dashboard · authenticated</span>
+      <h1>Your RackCite account</h1>
+      <p class="lead">Signed in as <strong class="mono">{email}</strong> · member since <span class="mono">{member_date}</span>. Use the <a class="text-link" href="/console">public console</a> for one-off free previews without login.</p>
+    </div>
+    <div class="dash-head-side">
+      <span class="dash-avatar mono" aria-hidden="true">{initial}</span>
+      <div class="dash-quick-links"><a class="btn btn-secondary" href="/console">Open console</a><a class="btn btn-ghost" href="/docs">API docs</a></div>
+    </div>
+  </div>
 </section>
 
 <div class="dashboard-alerts">{notice_html}{error_html}</div>
 {key_banner}
 
+<div class="dash-usage-block">
 <section class="metric-strip receipt-stats account-counters" aria-label="Account usage counters">
-  <div class="panel mini-stat"><span>Preview runs attributed</span><strong class="mono">{uc_preview}</strong></div>
-  <div class="panel mini-stat"><span>Quote challenges (402) attributed</span><strong class="mono">{uc_chal}</strong></div>
-  <div class="panel mini-stat"><span>Paid quotes settled</span><strong class="mono">{uc_paid}</strong></div>
+  <div class="panel mini-stat"><span>Preview runs attributed</span><strong class="mono">{uc_preview}</strong><small>Free previews</small></div>
+  <div class="panel mini-stat"><span>Quote challenges (402) attributed</span><strong class="mono">{uc_chal}</strong><small>Unpaid 402 calls</small></div>
+  <div class="panel mini-stat"><span>Paid quotes settled</span><strong class="mono">{uc_paid}</strong><small>Settled on-chain</small></div>
 </section>
 <p class="muted small-note">Counters update when you call <code>/api/preview</code>, <code>/partials/preview</code>, or <code>/api/quote</code> with your session cookie or API key, or run the console preview while logged in. Payment is still required via x402 for <code>/api/quote</code>.</p>
+</div>
 
 <section class="section-block" aria-labelledby="keys-title">
   <div class="section-heading"><div><span class="eyebrow">Programmatic access</span><h2 id="keys-title">API keys</h2></div><span class="badge mono">only SHA-256 stored</span></div>
@@ -3086,6 +3143,7 @@ pub(crate) fn account_dashboard_page(data: &AccountPageData) -> String {
 {live_board}"##,
         email = esc(&data.user.email),
         member_date = esc(&member_date),
+        initial = esc(&initial),
         notice_html = notice_html,
         error_html = error_html,
         key_banner = key_banner,
@@ -3934,6 +3992,78 @@ html.js .js-only { display: inline-flex !important; }
 .confirm-check { min-height: 44px; display: inline-flex; align-items: center; gap: 8px; font-size: .84rem; color: var(--muted); cursor: pointer; }
 .confirm-check input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var(--lime); }
 
+/* Console terminal + GPU quick select */
+.console-head { padding-top: 18px; max-width: 960px; }
+.console-head h1 { font-size: clamp(2.15rem, 3.7vw, 3.35rem); max-width: 23ch; margin-bottom: 16px; }
+.console-head .lead { font-size: clamp(1rem, 1.25vw, 1.12rem); margin-bottom: 0; }
+.console-workspace { display: grid; gap: 20px; min-width: 0; }
+.gpu-strip { display: grid; gap: 12px; padding: 18px 22px; border: 1px solid var(--line); border-radius: var(--r-md); background: rgba(11,14,20,.78); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); min-width: 0; }
+.gpu-strip-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
+.gpu-strip-head .eyebrow { margin: 0; color: var(--muted); }
+.gpu-strip-head .small-note { margin: 0; font-size: .76rem; }
+.gpu-chip-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+.gpu-chip { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; min-height: 52px; min-width: 0; padding: 8px 11px; border: 1px solid var(--line); border-radius: var(--r-sm); background: rgba(255,255,255,.025); color: var(--text-soft); text-decoration: none; transition: transform .16s ease, border-color .16s ease, background .16s ease, color .16s ease; }
+.gpu-chip:hover { transform: translateY(-2px); border-color: var(--lime-line); background: rgba(163,230,53,.06); color: var(--text); }
+.gpu-chip.is-active { border-color: var(--lime); background: linear-gradient(145deg, rgba(163,230,53,.16), rgba(163,230,53,.05)); color: var(--lime-bright); box-shadow: 0 0 0 1px rgba(163,230,53,.2), 0 10px 26px -16px rgba(163,230,53,.45); }
+.gpu-chip-name { font-size: .84rem; font-weight: 700; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.gpu-chip-sub { font-size: .65rem; color: var(--muted); }
+.gpu-chip.is-active .gpu-chip-sub { color: rgba(217,249,157,.78); }
+.console-form { border-radius: var(--r-lg); padding: clamp(20px, 2.6vw, 30px); background: linear-gradient(180deg, rgba(17,22,30,.94), rgba(10,13,19,.96)); border-color: rgba(255,255,255,.12); }
+.console-form-head { align-items: center; }
+.term-head-right { display: inline-flex; align-items: center; gap: 12px; }
+.term-dots { display: inline-flex; gap: 5px; }
+.term-dots i { width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,.16); }
+.term-dots i:first-child { background: var(--lime); box-shadow: 0 0 8px rgba(163,230,53,.5); }
+.term-dots i:nth-child(2) { background: var(--violet); }
+.preview-panel { border-radius: var(--r-lg); padding: clamp(22px, 2.8vw, 32px); background: radial-gradient(620px 260px at 4% 0%, rgba(163,230,53,.10), transparent 68%), linear-gradient(180deg, rgba(16,21,29,.95), rgba(9,12,18,.97)); border-color: rgba(163,230,53,.2); box-shadow: var(--shadow-panel), 0 0 60px -34px rgba(163,230,53,.35); }
+.preview-panel h2 { font-size: clamp(1.35rem, 2.4vw, 1.95rem); letter-spacing: -.03em; }
+.preview-metrics { gap: 16px; }
+.preview-panel .metric { background: rgba(4,6,10,.68); border: 1px solid rgba(255,255,255,.09); border-radius: var(--r-md); padding: 22px; transition: border-color .2s ease, transform .2s ease; }
+.preview-panel .metric:hover { border-color: var(--lime-line); transform: translateY(-2px); }
+.preview-panel .metric-value { font-size: clamp(2.1rem, 3.3vw, 3.1rem); }
+.preview-panel .mini-stat { background: rgba(255,255,255,.025); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 16px 18px; }
+.preview-panel .mini-stat strong { font-size: 1.7rem; }
+.preview-panel .mini-meta { background: rgba(4,6,10,.5); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px 16px; }
+.preview-panel .mini-meta div:first-child { border-top: 0; }
+.paid-panel { border-radius: var(--r-lg); }
+
+.locked-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 4px 0 0; }
+.locked-grid li { margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-sm); background: rgba(5,7,10,.55); min-height: 0; }
+.dash-usage-block { display: grid; gap: 14px; min-width: 0; }
+.dash-usage-block > .small-note { margin: 0; line-height: 1.6; }
+.wl-current { display: inline-flex; align-items: baseline; justify-content: flex-end; flex-wrap: wrap; gap: 4px 8px; }
+
+/* Auth */
+.auth-wrap { max-width: 580px; padding-block: 22px 36px; }
+.pw-label { font-weight: 600; font-size: .9rem; color: var(--text); }
+.pw-input-row { position: relative; display: block; }
+.pw-input-row input { padding-right: 78px; }
+.pw-toggle { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); min-width: 62px; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; background: rgba(255,255,255,.04); color: var(--text-soft); font: 600 .8rem var(--mono); cursor: pointer; transition: color .15s ease, border-color .15s ease, background .15s ease; }
+.pw-toggle:hover { color: var(--lime-bright); border-color: var(--lime-line); background: var(--lime-soft); }
+.auth-submit { min-height: 52px; font-size: 1rem; }
+.auth-assurance { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--line); }
+.auth-assurance div { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-sm); background: rgba(5,7,11,.5); min-width: 0; }
+.auth-assurance strong { font-size: .88rem; color: var(--lime-bright); letter-spacing: -.01em; }
+.auth-assurance span { font-size: .7rem; color: var(--muted); line-height: 1.35; }
+.auth-panel .small-note { line-height: 1.65; margin-top: 14px; }
+.auth-panel .small-note a.text-link { display: inline; min-height: 0; min-width: 0; }
+
+/* Dashboard */
+.dash-head { max-width: none; }
+.dash-head-row { display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+.dash-head h1 { margin-bottom: 14px; }
+.dash-head .lead { margin-bottom: 0; font-size: 1rem; }
+.dash-head-side { display: flex; align-items: center; gap: 16px; }
+.dash-avatar { width: 54px; height: 54px; border-radius: 16px; display: grid; place-items: center; font-size: 1.35rem; font-weight: 700; color: #0B0F14; background: linear-gradient(135deg, var(--lime), #D9F99D); box-shadow: 0 0 30px -8px rgba(163,230,53,.55); flex-shrink: 0; }
+.dash-quick-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.account-counters { gap: 18px; }
+.account-counters .mini-stat { padding: 24px 26px; border-radius: var(--r-md); background: radial-gradient(280px 140px at 0% 0%, rgba(163,230,53,.08), transparent 70%), rgba(14,18,25,.9); border-color: rgba(255,255,255,.11); }
+.account-counters .mini-stat:nth-child(2) { background: radial-gradient(280px 140px at 0% 0%, rgba(131,110,249,.12), transparent 70%), rgba(14,18,25,.9); }
+.account-counters .mini-stat strong { font-size: clamp(2.2rem, 3.6vw, 3rem); color: var(--text); }
+.account-counters .mini-stat small { color: var(--muted); font-size: .78rem; font-family: var(--mono); }
+.key-chip { display: inline-block; max-width: 100%; padding: 5px 10px; border-radius: 8px; background: rgba(131,110,249,.11); border: 1px solid var(--violet-line); color: #DDD5FF; font-family: var(--mono); font-size: .8rem; overflow-wrap: anywhere; }
+.key-create-form .btn { min-height: 48px; }
+
 /* Footer */
 .mobile-verdict { display: none; }
 .site-footer { border-top: 1px solid var(--line); padding-block: 52px 36px; background: linear-gradient(180deg, rgba(8,10,14,.6), #030405); position: relative; }
@@ -4106,7 +4236,30 @@ html.js .js-only { display: inline-flex !important; }
   .activity-row { gap: 6px 8px; }
   .activity-row time { flex-basis: 100%; font-size: .72rem !important; }
   .revoke-form .btn, .revoke-form .confirm-check { width: 100%; }
+  .gpu-strip { padding: 14px; border-radius: 16px; }
+  .gpu-chip-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .gpu-chip { align-items: center; padding: 8px 4px; min-height: 54px; text-align: center; }
+  .gpu-chip-name { font-size: .72rem; }
+  .gpu-chip-sub { font-size: .58rem; }
+  .console-head h1 { font-size: clamp(1.85rem, 8.6vw, 2.35rem); max-width: 100%; }
+  .preview-panel .metric { padding: 16px; }
+  .preview-panel .metric-value { font-size: 2.05rem; }
+  .auth-assurance { gap: 7px; }
+  .auth-assurance div { padding: 10px 9px; }
+  .auth-assurance strong { font-size: .8rem; }
+  .auth-assurance span { font-size: .65rem; }
+  .dash-head-side { width: 100%; justify-content: space-between; }
+  .dash-quick-links { flex: 1 1 auto; justify-content: flex-end; }
+  .dash-quick-links .btn { min-height: 44px; padding-inline: 14px; font-size: .85rem; }
+  .account-counters .mini-stat { padding: 14px 10px; }
+  .account-counters .mini-stat small { display: none; }
   .inline-action-form .btn { width: auto; min-width: 96px; }
+  .locked-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .data-table td.action-cell { flex-direction: column; align-items: stretch; text-align: left; gap: 8px; }
+  .data-table td.action-cell::before { flex: none; max-width: 100%; }
+  .action-cell .revoke-form { flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: nowrap; width: 100%; }
+  .action-cell .revoke-form .confirm-check { width: auto; }
+  .action-cell .revoke-form .btn { width: auto; min-width: 120px; }
   .waitlist-form { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
   .waitlist-form .field { flex: 0 0 auto; width: 100%; }
   .mobile-verdict {
@@ -4173,6 +4326,18 @@ document.documentElement.classList.add('js');
         try { document.execCommand('copy'); done(); } catch (_) {}
         document.body.removeChild(area);
       }
+    });
+  });
+
+  document.querySelectorAll('[data-pw-toggle]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var input = btn.parentElement ? btn.parentElement.querySelector('input[name="password"]') : null;
+      if (!input) return;
+      var show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      btn.textContent = show ? 'Hide' : 'Show';
+      btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+      btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
     });
   });
 
@@ -5428,5 +5593,34 @@ mod tests {
         assert!(CSS.contains(".hero-zone > .verdict-card"));
         assert!(CSS.contains(".pricing-featured"));
         assert!(CSS.contains(".waitlist-form { flex-direction: column; flex-wrap: nowrap;"));
+    }
+
+    #[test]
+    fn console_gpu_chips_and_auth_toggle_render_safely() {
+        let feed = json!({"generatedAt": fixed_now(), "ticker": [], "counters": {}, "activity": [], "fixing": null, "fixingSparkline": {"points": []}});
+        let (code, html) = console_page(
+            Some("gpu=H100&hours=168"),
+            &json!({}),
+            (StatusCode::OK, String::new()),
+            None,
+            &feed,
+        );
+        assert_eq!(code, StatusCode::OK);
+        assert!(html.contains("class=\"gpu-chip is-active\""));
+        assert!(html.contains("class=\"gpu-chip\""));
+        assert!(html.contains("gpu-chip-grid"));
+        assert!(!html.contains("href=\"/perks\""));
+
+        let auth = auth_form_page(&AuthFormSpec {
+            is_signup: false,
+            csrf_token: "t",
+            error: None,
+            email_value: "",
+            next: "/dashboard",
+            viewer: None,
+        });
+        assert!(auth.contains("data-pw-toggle"));
+        assert!(auth.contains("name=\"password\""));
+        assert!(!auth.contains("href=\"/perks\""));
     }
 }
