@@ -576,7 +576,7 @@ fn layout_with_viewer(
         c_receipts_s = is_active("/receipts"),
         c_pricing = is_active("/pricing"),
         docs_active_cls = if docs_hub_active { " active" } else { "" },
-        m_home = mobile_cls(""),
+        m_home = mobile_cls("/"),
         m_console = mobile_cls("/console"),
         m_fixing = mobile_cls("/fixing"),
         m_docs = mobile_cls("/docs"),
@@ -915,7 +915,7 @@ pub(crate) fn landing_page(
   <div class="hero-foreground">
     <div class="hero-live-pill">
       <span class="live-dot" aria-hidden="true"></span>
-      <span>{hero_pill_text}</span>
+      <span data-hero-pill-text data-gpu-count="{gpu_count}" data-variant-count="{variant_count}">{hero_pill_text}</span>
     </div>
     <p class="eyebrow eyebrow-ember">GPU rental intelligence for agents</p>
     <h1>
@@ -1129,7 +1129,7 @@ pub(crate) fn landing_page(
 
     layout_with_viewer(
         "RackCite — Cheapest comparable GPU quotes, cited",
-        "",
+        "/",
         "Before an agent rents a GPU, RackCite compares only matching GPU variant and billing quotes — every row sourced, timestamped, and settled via x402 on Monad (eip155:143, primary) or Base (eip155:8453, second rail).",
         "landing-page",
         &content,
@@ -4086,6 +4086,8 @@ html.js .js-only { display: inline-flex !important; }
 .doc-steps { margin-top: 14px; }
 .canonical-pre { background: #06080C; border: 1px solid var(--line-strong); padding: 18px; border-radius: var(--r-sm); margin-bottom: 18px; }
 .curl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.docs-table td:nth-child(2) { min-width: 240px; white-space: nowrap; }
+.docs-table td:nth-child(2) code { white-space: nowrap; }
 .docs-table td:nth-child(5) { min-width: 260px; }
 .docs-main .table-panel { position: relative; }
 
@@ -4349,6 +4351,8 @@ html.js .js-only { display: inline-flex !important; }
   .reason-list { justify-content: flex-end; }
   .reasons-cell .reason-list { width: 100%; justify-content: flex-start; }
   .table-link { justify-content: flex-end; }
+  .docs-table td:nth-child(2) { min-width: 0; white-space: normal; }
+  .docs-table td:nth-child(2) code { white-space: normal; }
   .docs-table td:nth-child(5) { min-width: 0; }
   .verdict-metrics, .metric-strip, .proof-dl, .form-grid, .perk-grid, .curl-grid, .status-chip-grid { grid-template-columns: minmax(0, 1fr); }
   .metric-strip.receipt-stats, .metric-strip.account-counters { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
@@ -4860,9 +4864,10 @@ p a, li a, dd a {
   .nav-inner { padding: 10px 16px; min-height: 60px; flex-wrap: nowrap; }
   .nav-links { display: none !important; }
   .nav-actions { gap: 6px; margin-left: auto; }
-  .nav-actions .data-badge { display: none; }
-  .nav-login { padding: 0 8px; font-size: .82rem; }
-  .nav-cta { padding: 7px 14px; font-size: .8rem; }
+  .nav-actions .data-badge { display: inline-flex; padding: 6px 10px; font-size: .64rem; }
+  .nav-actions .data-badge .live-dot { display: none; }
+  .nav-login { padding: 0 6px; font-size: .8rem; }
+  .nav-cta { padding: 7px 12px; font-size: .78rem; }
   .hero-proof-grid { grid-template-columns: minmax(0, 1fr); }
   .hero-trace-bar { flex-wrap: wrap; border-radius: 18px; padding: 10px 12px; }
   .hero-trace-bar select { flex: 1 1 55%; }
@@ -5094,7 +5099,12 @@ document.documentElement.classList.add('js');
       setOpen(pinned);
     });
     wrap.addEventListener('mouseenter', function () { setOpen(true); });
-    wrap.addEventListener('mouseleave', function () { if (!pinned) setOpen(false); });
+    wrap.addEventListener('mouseleave', function () {
+      if (!pinned && !wrap.contains(document.activeElement)) setOpen(false);
+    });
+    wrap.addEventListener('focusout', function (e) {
+      if (!pinned && (!e.relatedTarget || !wrap.contains(e.relatedTarget))) setOpen(false);
+    });
     document.addEventListener('pointerdown', function (e) {
       if (!wrap.contains(e.target)) { pinned = false; setOpen(false); }
     });
@@ -5644,6 +5654,21 @@ document.documentElement.classList.add('js');
         }
         rebuildActivity(b.querySelector('[data-activity-list]'), feed.activity);
       });
+      var heroPill = document.querySelector('[data-hero-pill-text]');
+      if (heroPill) {
+        var gc = heroPill.getAttribute('data-gpu-count') || '39';
+        var vc = heroPill.getAttribute('data-variant-count') || '50';
+        var hPts = (feed.fixingSparkline && Array.isArray(feed.fixingSparkline.points)) ? feed.fixingSparkline.points.length : 0;
+        if (feed.fixingAvailable === false) {
+          heroPill.textContent = 'LIVE · ' + gc + ' GPU models (' + vc + ' variants) · fixings unavailable · Monad eip155:143';
+        } else if (hPts === 1) {
+          heroPill.textContent = 'LIVE · ' + gc + ' GPU models (' + vc + ' variants) · 1 H100 fixing · Monad eip155:143';
+        } else if (hPts > 1) {
+          heroPill.textContent = 'LIVE · ' + gc + ' GPU models (' + vc + ' variants) · ' + hPts + ' H100 fixings · Monad eip155:143';
+        } else {
+          heroPill.textContent = 'LIVE · ' + gc + ' GPU models (' + vc + ' variants) · Monad eip155:143';
+        }
+      }
       try { window.dispatchEvent(new CustomEvent('rackcite:feed-tick', { detail: { generatedAt: feed.generatedAt || '' } })); } catch (_) {}
     }
 
