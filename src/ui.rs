@@ -21,10 +21,10 @@ pub(crate) const THREE_MODULE_JS: &[u8] = include_bytes!("../assets/three.module
 /// Landing hero WebGL scene (abstract GPU rack). Lazy dynamic import, static
 /// single frame under prefers-reduced-motion, CSS fallback on any failure.
 const HERO_JS: &str = r##"
-// Hero orbital compute-lattice backdrop (The House aesthetic): warm ember + cream wireframe spheres.
+// Hero GPU Tensor-Die Lattice & NVLink Interconnect Pulses (distinct from spheres/racks).
 (() => {
   'use strict';
-  const EMBER = 0xFF9640, CREAM = 0xD8CCBA, SAGE = 0x8FBF8F;
+  const CYAN = 0x22D3EE, ICE = 0x38BDF8, EMERALD = 0x34D399, STEEL = 0x334155, DIE_BG = 0x0B1220;
   function boot() {
     try {
       const target = document.getElementById('hero-canvas');
@@ -36,7 +36,7 @@ const HERO_JS: &str = r##"
       const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
       const fineQuery = window.matchMedia('(pointer: fine)');
       const schedule = window.requestIdleCallback
-        ? (cb) => window.requestIdleCallback(cb, { timeout: 1500 })
+        ? (cb) => window.requestIdleCallback(cb, { timeout: 1400 })
         : (cb) => window.setTimeout(cb, 100);
       schedule(() => {
         import('/assets/three.module.min.js?v=0.170.0')
@@ -58,60 +58,106 @@ const HERO_JS: &str = r##"
     } catch (_) { return; }
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(42, 2, 0.1, 80);
-    camera.position.set(0, 0.4, 15.5);
+    scene.fog = new THREE.FogExp2(0x070a0f, 0.042);
+    const camera = new THREE.PerspectiveCamera(42, 2, 0.1, 90);
+    camera.position.set(0, 6.4, 15.8);
+    camera.lookAt(0, -0.6, -1.5);
 
     const root = new THREE.Group();
     scene.add(root);
 
-    // Two subtle wireframe geodesic nodes flanking the hero headline (left & right, just like The House).
-    const makeNode = (x, y, z, r, color, opacity) => {
+    // Subtle perspective GPU wafer / SM tensor core floor grid
+    const floorGrid = new THREE.GridHelper(34, 34, CYAN, STEEL);
+    floorGrid.position.y = -3.1;
+    floorGrid.material.transparent = true;
+    floorGrid.material.opacity = 0.22;
+    floorGrid.material.depthWrite = false;
+    root.add(floorGrid);
+
+    // Two low-profile architectural wireframe HBM/GPU blade clusters flanking the sides
+    const dieGeo = new THREE.BoxGeometry(0.95, 0.14, 0.95);
+    const dieEdges = new THREE.EdgesGeometry(dieGeo);
+    const edgeMatCyan = new THREE.LineBasicMaterial({ color: CYAN, transparent: true, opacity: 0.42 });
+    const edgeMatSteel = new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.34 });
+    const capMat = new THREE.MeshBasicMaterial({ color: DIE_BG, transparent: true, opacity: 0.55 });
+    const coreMatCyan = new THREE.MeshBasicMaterial({ color: CYAN, transparent: true, opacity: 0.45 });
+    const coreMatEmerald = new THREE.MeshBasicMaterial({ color: EMERALD, transparent: true, opacity: 0.55 });
+
+    const dieTiles = [];
+    const buildCluster = (ox, oz) => {
       const g = new THREE.Group();
-      const geo = new THREE.IcosahedronGeometry(r, 2);
-      const wire = new THREE.LineSegments(
-        new THREE.WireframeGeometry(geo),
-        new THREE.LineBasicMaterial({ color, transparent: true, opacity })
-      );
-      g.add(wire);
-      const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(r * 1.48, 0.016, 6, 96),
-        new THREE.MeshBasicMaterial({ color: EMBER, transparent: true, opacity: opacity * 0.72 })
-      );
-      ring.rotation.set(1.18, 0.35, 0.15);
-      g.add(ring);
-      const ring2 = new THREE.Mesh(
-        new THREE.TorusGeometry(r * 1.82, 0.012, 6, 96),
-        new THREE.MeshBasicMaterial({ color: CREAM, transparent: true, opacity: opacity * 0.35 })
-      );
-      ring2.rotation.set(-0.85, 0.48, 0.4);
-      g.add(ring2);
-      g.position.set(x, y, z);
+      for (let ix = -2; ix <= 2; ix++) {
+        for (let iz = -2; iz <= 2; iz++) {
+          const dist = Math.hypot(ix, iz);
+          if (dist > 2.65) continue;
+          const tile = new THREE.Group();
+          const mesh = new THREE.Mesh(dieGeo, capMat);
+          const wire = new THREE.LineSegments(dieEdges, (ix + iz) % 2 === 0 ? edgeMatCyan : edgeMatSteel);
+          tile.add(mesh, wire);
+          if ((ix === 0 && iz === 0) || (Math.abs(ix) === 1 && Math.abs(iz) === 1)) {
+            const led = new THREE.Mesh(
+              new THREE.BoxGeometry(0.24, 0.03, 0.24),
+              (ix + iz === 0) ? coreMatEmerald : coreMatCyan
+            );
+            led.position.y = 0.085;
+            tile.add(led);
+          }
+          const baseY = -2.85 + Math.max(0, 2.2 - dist) * 0.16;
+          tile.position.set(ox + ix * 1.12, baseY, oz + iz * 1.12);
+          g.add(tile);
+          dieTiles.push({ tile, baseY, phase: ix * 0.7 + iz * 0.9 + ox * 0.2, dist });
+        }
+      }
       return g;
     };
 
-    const leftNode = makeNode(-6.8, -0.55, -1.6, 1.55, EMBER, 0.34);
-    const rightNode = makeNode(6.8, -0.45, -1.2, 1.72, EMBER, 0.32);
-    root.add(leftNode, rightNode);
+    const leftCluster = buildCluster(-8.6, -1.6);
+    const rightCluster = buildCluster(8.6, -1.6);
+    root.add(leftCluster, rightCluster);
 
-    // Subtle constellation particle field connecting the compute floor.
+    // Subtle horizontal fiber-optic / NVLink data traces with travelling packets
+    const busLines = [];
+    const packets = [];
+    const packetGeo = new THREE.BoxGeometry(0.55, 0.04, 0.06);
+    const trackYs = [-2.55, -2.15, -1.65, -2.8];
+    const trackZs = [-2.8, -0.9, -4.4, 0.8];
+    for (let i = 0; i < 4; i++) {
+      const pts = [new THREE.Vector3(-15, trackYs[i], trackZs[i]), new THREE.Vector3(15, trackYs[i], trackZs[i])];
+      const lGeo = new THREE.BufferGeometry().setFromPoints(pts);
+      const lMat = new THREE.LineBasicMaterial({ color: i % 2 === 0 ? ICE : STEEL, transparent: true, opacity: i % 2 === 0 ? 0.24 : 0.2 });
+      const line = new THREE.Line(lGeo, lMat);
+      root.add(line);
+      busLines.push(line);
+
+      const pMat = new THREE.MeshBasicMaterial({
+        color: i % 3 === 0 ? EMERALD : CYAN,
+        transparent: true, opacity: 0.85
+      });
+      const pkt = new THREE.Mesh(packetGeo, pMat);
+      pkt.position.set(-14 + i * 7, trackYs[i], trackZs[i]);
+      root.add(pkt);
+      packets.push({ mesh: pkt, speed: 3.4 + i * 0.85, dir: i % 2 === 0 ? 1 : -1 });
+    }
+
+    // Minimal ambient precision dust
     const small = (window.innerWidth || 1200) < 760;
-    const count = small ? 90 : 180;
+    const count = small ? 60 : 120;
     const pos = new Float32Array(count * 3), col = new Float32Array(count * 3);
-    const cEmber = new THREE.Color(EMBER), cCream = new THREE.Color(CREAM), cSage = new THREE.Color(SAGE);
+    const cC = new THREE.Color(CYAN), cE = new THREE.Color(EMERALD), cS = new THREE.Color(0x94a3b8);
     for (let i = 0; i < count; i++) {
-      pos[i * 3] = (Math.random() - 0.5) * 24;
-      pos[i * 3 + 1] = (Math.random() - 0.5) * 8.5;
-      pos[i * 3 + 2] = -2.5 - Math.random() * 5;
-      const c = i % 5 === 0 ? cSage : (i % 2 === 0 ? cEmber : cCream);
+      pos[i * 3] = (Math.random() - 0.5) * 28;
+      pos[i * 3 + 1] = (Math.random() - 0.35) * 8;
+      pos[i * 3 + 2] = -1.5 - Math.random() * 9;
+      const c = i % 6 === 0 ? cE : (i % 2 === 0 ? cC : cS);
       col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
     }
     const pGeo = new THREE.BufferGeometry();
     pGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     pGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    const pts = new THREE.Points(pGeo, new THREE.PointsMaterial({
-      size: 0.065, vertexColors: true, transparent: true, opacity: 0.48, depthWrite: false
+    const stars = new THREE.Points(pGeo, new THREE.PointsMaterial({
+      size: 0.06, vertexColors: true, transparent: true, opacity: 0.45, depthWrite: false
     }));
-    root.add(pts);
+    root.add(stars);
 
     const sizeToStage = () => {
       try {
@@ -122,23 +168,30 @@ const HERO_JS: &str = r##"
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         const wide = w >= 900;
-        leftNode.position.x = wide ? -6.8 : -3.4;
-        rightNode.position.x = wide ? 6.8 : 3.4;
+        leftCluster.position.x = wide ? 0 : 3.2;
+        rightCluster.position.x = wide ? 0 : -3.2;
       } catch (_) {}
     };
 
     let curX = 0, curY = 0, tgtX = 0, tgtY = 0;
     const draw = (t, dt) => {
       if (!reducedMotion && onFinePointer) {
-        const k = Math.min(1, dt * 3.5);
+        const k = Math.min(1, dt * 3.0);
         curX += (tgtX - curX) * k; curY += (tgtY - curY) * k;
-        root.rotation.set(curY * 0.06, curX * 0.08, 0);
+        root.rotation.y = curX * 0.06;
+        camera.position.y = 6.4 - curY * 0.45;
+        camera.lookAt(0, -0.6, -1.5);
       }
-      leftNode.rotation.y = t * 0.14;
-      leftNode.rotation.x = Math.sin(t * 0.22) * 0.18;
-      rightNode.rotation.y = -t * 0.12;
-      rightNode.rotation.z = Math.cos(t * 0.19) * 0.14;
-      pts.rotation.y = t * 0.015;
+      for (const item of dieTiles) {
+        const wave = Math.sin(t * 1.4 + item.phase) * 0.14;
+        item.tile.position.y = item.baseY + wave;
+      }
+      for (const p of packets) {
+        p.mesh.position.x += p.dir * p.speed * dt;
+        if (p.mesh.position.x > 15) p.mesh.position.x = -15;
+        if (p.mesh.position.x < -15) p.mesh.position.x = 15;
+      }
+      stars.rotation.y = t * 0.01;
       renderer.render(scene, camera);
     };
 
@@ -400,7 +453,7 @@ fn layout_with_viewer(
 
     format!(
         r##"<!doctype html>
-<html lang="en" style="background-color:#120e0b;color:#f7f1e8;color-scheme:dark;">
+<html lang="en" style="background-color:#070a0f;color:#f4f7fb;color-scheme:dark;">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -410,7 +463,7 @@ fn layout_with_viewer(
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rackcite.sieralabs.com/assets/banner.jpg">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#120e0b">
+<meta name="theme-color" content="#070a0f">
 <link rel="icon" type="image/png" href="/assets/logo-mark.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -418,7 +471,7 @@ fn layout_with_viewer(
 <title>{title}</title>
 <style>{css}</style>
 </head>
-<body class="{body_class}" style="background-color:#120e0b;color:#f7f1e8;">
+<body class="{body_class}" style="background-color:#070a0f;color:#f4f7fb;">
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header">
   <div class="nav-inner">
@@ -613,7 +666,7 @@ pub(crate) fn landing_page(
   <span class="hero-proof-scan" aria-hidden="true"></span>
   <div class="hero-proof-head">
     <span class="hero-proof-badge">
-      <span class="hero-proof-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="hero-gpu-leds" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
       VERIFIED COMPARABLE QUOTE · {gpu} {variant} · {billing}
     </span>
     <a href="/api/replay" class="hero-proof-link">Inspect replay JSON ↗</a>
@@ -851,9 +904,11 @@ pub(crate) fn landing_page(
     <div class="hero-chip hero-chip-a mono">H100 · SXM</div>
     <div class="hero-canvas" id="hero-canvas"></div>
     <svg class="hero-radar-fallback" viewBox="0 0 1280 560" preserveAspectRatio="xMidYMid slice" fill="none">
-      <circle cx="220" cy="290" r="150" stroke="rgba(255,150,64,0.14)" stroke-dasharray="5 9"/>
-      <circle cx="1060" cy="290" r="168" stroke="rgba(255,150,64,0.14)" stroke-dasharray="5 9"/>
-      <circle cx="640" cy="290" r="280" stroke="rgba(247,241,232,0.05)" stroke-dasharray="3 10"/>
+      <path d="M0 440 L1280 440 M0 480 L1280 480 M0 390 L1280 390" stroke="rgba(34,211,238,0.09)"/>
+      <path d="M220 320 L380 390 L220 460 L60 390 Z" stroke="rgba(34,211,238,0.18)"/>
+      <path d="M1060 320 L1220 390 L1060 460 L900 390 Z" stroke="rgba(52,211,153,0.16)"/>
+      <rect x="170" y="370" width="24" height="24" rx="4" stroke="rgba(34,211,238,0.22)"/>
+      <rect x="1086" y="370" width="24" height="24" rx="4" stroke="rgba(52,211,153,0.22)"/>
     </svg>
   </div>
   <div class="hero-vignette" aria-hidden="true"></div>
@@ -2525,7 +2580,7 @@ fn sparkline_svg(points: &[(String, f64)], label: &str) -> String {
         body.push_str("<text x=\"16\" y=\"74\" fill=\"#9CA5B3\" font-size=\"13\" font-family=\"monospace\">No fixing points yet — recorded on server schedule</text>");
     } else if points.len() == 1 {
         body.push_str(&format!(
-            "<circle cx=\"280\" cy=\"70\" r=\"5\" fill=\"#FF9640\" /><text x=\"292\" y=\"74\" fill=\"#D8CCBA\" font-size=\"12\" font-family=\"monospace\">${:.2}/h (1 point)</text>",
+            "<circle cx=\"280\" cy=\"70\" r=\"5\" fill=\"#22D3EE\" /><text x=\"292\" y=\"74\" fill=\"#C8D4E3\" font-size=\"12\" font-family=\"monospace\">${:.2}/h (1 point)</text>",
             points[0].1
         ));
     } else {
@@ -2559,7 +2614,7 @@ fn sparkline_svg(points: &[(String, f64)], label: &str) -> String {
         let gid = format!("sparkGrad{gid:x}");
         let area_pts = format!("14,126 {} 546,126", coords.join(" "));
         body.push_str(&format!(
-            "<defs><linearGradient id=\"{gid}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#FF9640\" stop-opacity=\".28\"/><stop offset=\"100%\" stop-color=\"#FF9640\" stop-opacity=\"0\"/></linearGradient></defs><line x1=\"14\" x2=\"546\" y1=\"70\" y2=\"70\" stroke=\"rgba(247,241,232,.08)\" stroke-dasharray=\"3 5\"/><polygon points=\"{area}\" fill=\"url(#{gid})\"/><polyline points=\"{pts}\" fill=\"none\" stroke=\"#FF9640\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><circle cx=\"{lx}\" cy=\"{ly}\" r=\"4.5\" fill=\"#8FBF8F\" /><text x=\"{lx2}\" y=\"14\" fill=\"#B5A697\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${max_p:.2}/h</text><text x=\"{lx2}\" y=\"134\" fill=\"#B5A697\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${min_p:.2}/h</text>",
+            "<defs><linearGradient id=\"{gid}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#22D3EE\" stop-opacity=\".26\"/><stop offset=\"100%\" stop-color=\"#22D3EE\" stop-opacity=\"0\"/></linearGradient></defs><line x1=\"14\" x2=\"546\" y1=\"70\" y2=\"70\" stroke=\"rgba(148,163,184,.12)\" stroke-dasharray=\"3 5\"/><polygon points=\"{area}\" fill=\"url(#{gid})\"/><polyline points=\"{pts}\" fill=\"none\" stroke=\"#22D3EE\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><circle cx=\"{lx}\" cy=\"{ly}\" r=\"4.5\" fill=\"#34D399\" /><text x=\"{lx2}\" y=\"14\" fill=\"#8C9CB0\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${max_p:.2}/h</text><text x=\"{lx2}\" y=\"134\" fill=\"#8C9CB0\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${min_p:.2}/h</text>",
             gid = gid,
             area = area_pts,
             pts = coords.join(" "),
@@ -3408,50 +3463,50 @@ pub(crate) fn fixing_page(
 const CSS: &str = r#"
 :root {
   color-scheme: dark;
-  /* Tier-1 Warm Obsidian Charcoal & Ember Palette (The House design system) */
-  --char-950: #120e0b;
-  --char-900: #171310;
-  --char-850: #1d1814;
-  --char-800: #241e19;
-  --char-750: #2b241e;
-  --cream-50: #f7f1e8;
-  --cream-300: #d8ccba;
-  --cream-500: #b5a697;
-  --cream-700: #a2937f;
-  --ember-500: #ff9640;
-  --ember-400: #ffb366;
-  --ember-300: #ffc894;
-  --ember-600: #f07e1f;
-  --sage-500: #8fbf8f;
-  --sage-soft: rgba(143, 191, 143, .14);
-  --sage-line: rgba(143, 191, 143, .36);
-  --clay-500: #d97a6c;
-  --blue: #91c9e8;
+  /* RackCite Tier-1 GPU Compute Palette: Deep Carbon Titanium + Thermal Cyan + Emerald */
+  --char-950: #070a0f;
+  --char-900: #0c1119;
+  --char-850: #111824;
+  --char-800: #161f2e;
+  --char-750: #1c2738;
+  --cream-50: #f4f7fb;
+  --cream-300: #c8d4e3;
+  --cream-500: #8c9cb0;
+  --cream-700: #6b7d94;
+  --ember-500: #22d3ee;
+  --ember-400: #38bdf8;
+  --ember-300: #7dd3fc;
+  --ember-600: #0891b2;
+  --sage-500: #34d399;
+  --sage-soft: rgba(52, 211, 153, .13);
+  --sage-line: rgba(52, 211, 153, .38);
+  --clay-500: #f87171;
+  --blue: #60a5fa;
 
   /* Mapped to existing RackCite semantic tokens */
-  --bg: #120e0b;
-  --bg-deep: #0d0a07;
-  --bg-raised: #171310;
-  --panel: rgba(23, 19, 16, .92);
-  --panel-solid: #171310;
-  --panel-raised: #1d1814;
-  --glass: rgba(15, 11, 8, .94);
-  --line: rgba(247, 241, 232, .085);
-  --line-strong: rgba(241, 218, 201, .18);
-  --text: #f7f1e8;
-  --text-soft: #d8ccba;
-  --muted: #b5a697;
-  --dim: #a2937f;
-  --lime: #ff9640;
-  --lime-bright: #ffb366;
-  --lime-soft: rgba(255, 150, 64, .13);
-  --lime-line: rgba(255, 150, 64, .42);
-  --violet: #b8a8e0;
-  --violet-soft: rgba(184, 168, 224, .13);
-  --violet-line: rgba(184, 168, 224, .34);
-  --danger: #d97a6c;
-  --danger-soft: rgba(217, 122, 108, .13);
-  --amber: #ffc894;
+  --bg: #070a0f;
+  --bg-deep: #04070b;
+  --bg-raised: #0c1119;
+  --panel: rgba(12, 17, 25, .92);
+  --panel-solid: #0c1119;
+  --panel-raised: #111824;
+  --glass: rgba(8, 12, 19, .95);
+  --line: rgba(148, 163, 184, .13);
+  --line-strong: rgba(148, 163, 184, .24);
+  --text: #f4f7fb;
+  --text-soft: #c8d4e3;
+  --muted: #8c9cb0;
+  --dim: #6b7d94;
+  --lime: #22d3ee;
+  --lime-bright: #38bdf8;
+  --lime-soft: rgba(34, 211, 238, .12);
+  --lime-line: rgba(34, 211, 238, .42);
+  --violet: #a78bfa;
+  --violet-soft: rgba(139, 92, 246, .13);
+  --violet-line: rgba(167, 139, 250, .35);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, .12);
+  --amber: #fbbf24;
   --disp: "Bricolage Grotesque", Inter, ui-sans-serif, system-ui, sans-serif;
   --sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
@@ -4404,25 +4459,25 @@ html.js .js-only { display: inline-flex !important; }
 
 /* ==================== TIER-1 (THE HOUSE) LAYER ==================== */
 body {
-  background-color: #120e0b;
+  background-color: #070a0f;
   background-image:
-    radial-gradient(980px 520px at 50% -110px, rgba(255, 150, 64, .13), transparent 68%),
-    radial-gradient(640px 400px at 88% 220px, rgba(143, 191, 143, .05), transparent 64%);
+    radial-gradient(1000px 520px at 50% -120px, rgba(34, 211, 238, .14), transparent 66%),
+    radial-gradient(700px 420px at 85% 240px, rgba(52, 211, 153, .05), transparent 64%);
   color: var(--cream-50);
   font-family: var(--sans);
 }
 body::before {
   background-image:
-    linear-gradient(rgba(247, 241, 232, .016) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(247, 241, 232, .016) 1px, transparent 1px);
-  background-size: 56px 56px;
+    radial-gradient(rgba(148, 163, 184, .09) 1px, transparent 1px),
+    none;
+  background-size: 28px 28px;
 }
 h1, h2, h3, .brand-name, .hero-proof-value, .metric-value {
   font-family: var(--disp);
 }
 p a, li a, dd a {
   color: var(--ember-400);
-  text-decoration-color: rgba(255, 150, 64, .42);
+  text-decoration-color: rgba(34, 211, 238, .45);
 }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
@@ -4435,20 +4490,20 @@ p a, li a, dd a {
 .badge-sage { color: var(--sage-500); border-color: var(--sage-line); background: var(--sage-soft); }
 .text-link-inline {
   color: var(--cream-50); font-weight: 600; text-decoration: underline;
-  text-decoration-color: rgba(255,150,64,.48); text-underline-offset: 3px;
+  text-decoration-color: rgba(34,211,238,.48); text-underline-offset: 3px;
 }
 .text-link-inline:hover { color: var(--ember-300); }
 
 /* Primary button warm ember gradient + dark espresso ink */
 .btn-primary {
   background: linear-gradient(180deg, var(--ember-500) 0%, var(--ember-600) 100%);
-  color: #160d06;
-  box-shadow: 0 8px 28px rgba(255, 150, 64, .26);
+  color: #04131a;
+  box-shadow: 0 8px 28px rgba(34, 211, 238, .28);
 }
 .btn-primary:hover {
-  background: linear-gradient(180deg, #ffaa63 0%, var(--ember-500) 100%);
-  color: #160d06;
-  box-shadow: 0 12px 32px rgba(255, 150, 64, .34);
+  background: linear-gradient(180deg, #67e8f9 0%, #22d3ee 100%);
+  color: #04131a;
+  box-shadow: 0 12px 32px rgba(34, 211, 238, .38);
 }
 .btn-secondary {
   background: rgba(29, 24, 20, .9);
@@ -4457,7 +4512,7 @@ p a, li a, dd a {
 }
 .btn-secondary:hover {
   border-color: var(--ember-500);
-  background: rgba(255, 150, 64, .1);
+  background: rgba(34, 211, 238, .11);
   color: var(--ember-300);
 }
 .btn-ghost {
@@ -4470,14 +4525,14 @@ p a, li a, dd a {
   background: rgba(247, 241, 232, .04);
   color: var(--cream-50);
 }
-.skip-link { background: var(--ember-500); color: #160d06; }
+.skip-link { background: var(--ember-500); color: #04131a; }
 :focus-visible { outline-color: var(--ember-500); }
-::selection { background: rgba(255, 150, 64, .28); color: #fff; }
+::selection { background: rgba(34, 211, 238, .35); color: #fff; }
 
 /* Full-width sticky glass header (The House) */
 .site-header {
   position: sticky; top: 0; z-index: 50; width: 100%;
-  background: rgba(15, 11, 8, .96);
+  background: rgba(7, 10, 15, .96);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   border-bottom: 1px solid var(--line);
@@ -4492,8 +4547,8 @@ p a, li a, dd a {
 }
 .logo-tile {
   width: 34px; height: 34px; border-radius: 9px;
-  background: #f7f1e8; border: 1px solid rgba(255, 150, 64, .32);
-  box-shadow: 0 0 18px rgba(255, 150, 64, .18);
+  background: #f4f7fb; border: 1px solid rgba(34, 211, 238, .42);
+  box-shadow: 0 0 18px rgba(34, 211, 238, .22);
 }
 .logo-tile img { width: 24px; height: 20px; }
 .brand-name { font-size: 1.2rem; font-weight: 700; letter-spacing: -.03em; color: var(--cream-50); }
@@ -4524,8 +4579,8 @@ p a, li a, dd a {
   display: none; position: absolute; top: calc(100% + 12px); left: 50%; transform: translateX(-50%);
   width: min(560px, calc(100vw - 32px)); grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px; padding: 16px; border-radius: 16px;
-  border: 1px solid rgba(241, 218, 201, .18);
-  background: #15110e;
+  border: 1px solid rgba(148, 163, 184, .24);
+  background: #0c121c;
   backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
   box-shadow: 0 24px 60px rgba(0, 0, 0, .82); z-index: 65;
 }
@@ -4543,7 +4598,7 @@ p a, li a, dd a {
   transition: background .15s, border-color .15s;
 }
 .nav-mega-panel a:hover, .nav-mega-panel a[aria-current="page"] {
-  background: rgba(255, 150, 64, .1); border-color: rgba(255, 150, 64, .28);
+  background: rgba(34, 211, 238, .11); border-color: rgba(34, 211, 238, .35);
 }
 .nav-mega-panel a strong { color: var(--cream-50); font-size: .82rem; font-weight: 600; }
 .nav-mega-panel a span { color: var(--cream-500); font-size: .72rem; line-height: 1.38; }
@@ -4560,7 +4615,7 @@ p a, li a, dd a {
 }
 .live-dot, .pulse-dot {
   background: var(--ember-500);
-  box-shadow: 0 0 10px rgba(255, 150, 64, .82);
+  box-shadow: 0 0 10px rgba(52, 211, 153, .9);
 }
 .nav-cta { min-height: 38px; padding: 7px 16px; font-size: .82rem; }
 .nav-login { min-height: 38px; padding: 0 10px; font-size: .84rem; color: var(--cream-300); }
@@ -4585,14 +4640,14 @@ p a, li a, dd a {
   position: absolute; inset: 0; z-index: 1; pointer-events: none;
   background:
     linear-gradient(to bottom, transparent 70%, var(--char-950) 100%),
-    radial-gradient(ellipse 56% 68% at 50% 42%, rgba(18, 14, 11, .76) 0%, rgba(18, 14, 11, .34) 68%, transparent 100%);
+    radial-gradient(ellipse 56% 68% at 50% 42%, rgba(7, 10, 15, .74) 0%, rgba(7, 10, 15, .28) 68%, transparent 100%);
 }
 .hero-foreground {
   position: relative; z-index: 2; max-width: 1020px; margin: 0 auto; padding: 0 12px;
 }
 .hero-live-pill {
   display: inline-flex; align-items: center; gap: 9px; padding: 6px 14px;
-  border-radius: 999px; background: rgba(255, 150, 64, .1); border: 1px solid rgba(255, 150, 64, .34);
+  border-radius: 999px; background: rgba(34, 211, 238, .11); border: 1px solid rgba(34, 211, 238, .38);
   color: var(--ember-400); font-family: var(--mono); font-size: .7rem; font-weight: 600;
   letter-spacing: .06em; text-transform: uppercase; margin-bottom: 14px; max-width: 100%;
 }
@@ -4623,13 +4678,13 @@ p a, li a, dd a {
   background: var(--char-900); border: 1px solid var(--line-strong);
   box-shadow: 0 18px 48px -20px rgba(0,0,0,.85);
 }
-.hero-trace-bar:focus-within { border-color: var(--ember-500); box-shadow: 0 0 0 3px rgba(255,150,64,.16); }
+.hero-trace-bar:focus-within { border-color: var(--ember-500); box-shadow: 0 0 0 3px rgba(34,211,238,.18); }
 .hero-trace-bar select, .hero-trace-bar input {
   background: transparent; border: 0; outline: 0; color: var(--cream-50);
   font-family: var(--mono); font-size: .88rem; font-weight: 600; min-height: 40px;
 }
 .hero-trace-bar select { flex: 1 1 auto; min-width: 110px; cursor: pointer; }
-.hero-trace-bar select option { background: #1d1814; color: #f7f1e8; }
+.hero-trace-bar select option { background: #0f172a; color: #f4f7fb; }
 .hero-trace-bar input { width: 72px; text-align: right; }
 .bar-divider { width: 1px; height: 22px; background: var(--line-strong); flex-shrink: 0; }
 .bar-unit { font-size: .78rem; color: var(--cream-500); padding-right: 6px; }
@@ -4648,14 +4703,14 @@ p a, li a, dd a {
 .hero-zone > .verdict-card, .hero-proof-card {
   width: 100%; margin: 22px auto 0; position: relative; overflow: hidden;
   padding: 18px 22px; text-align: left; border-radius: 18px;
-  border: 1px solid rgba(255, 150, 64, .44);
-  background: linear-gradient(180deg, rgba(255, 150, 64, .085) 0%, rgba(18, 14, 11, .96) 52%);
+  border: 1px solid rgba(34, 211, 238, .38);
+  background: linear-gradient(180deg, rgba(34, 211, 238, .08) 0%, rgba(10, 15, 24, .96) 52%);
   box-shadow: 0 24px 60px -24px rgba(0, 0, 0, .88);
   display: grid; gap: 14px;
 }
 .hero-proof-scan {
   position: absolute; top: 0; left: 0; width: 42%; height: 2px; pointer-events: none;
-  background: linear-gradient(90deg, transparent 0%, rgba(255,150,64,.9) 50%, rgba(143,191,143,.75) 82%, transparent 100%);
+  background: linear-gradient(90deg, transparent 0%, rgba(34,211,238,.9) 50%, rgba(52,211,153,.8) 82%, transparent 100%);
   animation: heroProofScan 4.8s ease-in-out infinite;
 }
 @keyframes heroProofScan { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
@@ -4738,9 +4793,9 @@ p a, li a, dd a {
 .ticker-tape::before { background: linear-gradient(90deg, var(--bg-deep), transparent); }
 .ticker-tape::after { background: linear-gradient(-90deg, var(--bg-deep), transparent); }
 .data-table th { background: var(--char-850); color: var(--cream-500); }
-.data-table .winner-row { background: linear-gradient(90deg, rgba(255,150,64,.12), rgba(255,150,64,.02)); }
+.data-table .winner-row { background: linear-gradient(90deg, rgba(34,211,238,.12), rgba(34,211,238,.02)); }
 .data-table .winner-row td:first-child { box-shadow: 3px 0 0 var(--ember-500) inset; }
-.data-table .hash { background: rgba(184,168,224,.10); border-color: rgba(184,168,224,.26); color: #e6ddf8; }
+.data-table .hash { background: rgba(139,92,246,.12); border-color: rgba(167,139,250,.32); color: #e6ddf8; }
 .price-cell { color: var(--ember-400); }
 .evidence-price { color: var(--ember-400); }
 .mini-badge { color: var(--sage-500); background: var(--sage-soft); border-color: var(--sage-line); }
@@ -4748,37 +4803,50 @@ p a, li a, dd a {
 .delta-down { color: var(--sage-500); border-color: var(--sage-line); background: var(--sage-soft); }
 .freshness-fresh { color: var(--sage-500); border-color: var(--sage-line); background: var(--sage-soft); }
 .status-positive { color: var(--sage-500); border-color: var(--sage-line); background: var(--sage-soft); }
-.tx-chip { background: var(--sage-soft); border-color: var(--sage-line); color: #cce7cc; }
-.sparkline-svg { background: linear-gradient(180deg, rgba(255,150,64,.06), rgba(18,14,11,.9)); }
-.sparkline-svg polyline { filter: drop-shadow(0 0 8px rgba(255,150,64,.38)); }
+.tx-chip { background: var(--sage-soft); border-color: var(--sage-line); color: #a7f3d0; }
+.sparkline-svg { background: linear-gradient(180deg, rgba(34,211,238,.06), rgba(7,10,15,.94)); }
+.sparkline-svg polyline { filter: drop-shadow(0 0 8px rgba(34,211,238,.4)); }
 .why-monad-card {
   border-color: var(--lime-line);
   background:
-    radial-gradient(600px 320px at 0% 50%, rgba(255,150,64,.10), transparent 65%),
-    radial-gradient(560px 360px at 100% 50%, rgba(143,191,143,.07), transparent 70%),
+    radial-gradient(600px 320px at 0% 50%, rgba(34,211,238,.10), transparent 65%),
+    radial-gradient(560px 360px at 100% 50%, rgba(52,211,153,.07), transparent 70%),
     var(--char-900);
 }
 .why-point { background: var(--char-950); }
 .pricing-featured {
-  border-color: rgba(255,150,64,.52);
+  border-color: rgba(34,211,238,.48);
   background:
-    radial-gradient(420px 240px at 50% 0%, rgba(255,150,64,.16), transparent 72%),
+    radial-gradient(420px 240px at 50% 0%, rgba(34,211,238,.18), transparent 72%),
     var(--char-900);
-  box-shadow: 0 24px 70px -36px rgba(255,150,64,.42), var(--shadow-panel);
+  box-shadow: 0 24px 70px -36px rgba(34,211,238,.28), var(--shadow-panel);
 }
 .console-form, .preview-panel, .gpu-strip, .auth-panel, .docs-nav, .docs-search {
   background: var(--char-900); border-color: var(--line-strong);
 }
 .preview-panel {
-  border-color: rgba(255,150,64,.28);
-  background: radial-gradient(620px 260px at 4% 0%, rgba(255,150,64,.10), transparent 68%), var(--char-900);
+  border-color: rgba(34,211,238,.3);
+  background: radial-gradient(620px 260px at 4% 0%, rgba(34,211,238,.10), transparent 68%), var(--char-900);
 }
 .code-block, .canonical-pre { background: var(--bg-deep); }
 .field select, .field input { background: var(--char-950); border-color: var(--line-strong); }
-.field select:focus, .field input:focus { border-color: var(--ember-500); box-shadow: 0 0 0 3px rgba(255,150,64,.16); background: var(--bg-deep); }
+.field select:focus, .field input:focus { border-color: var(--ember-500); box-shadow: 0 0 0 3px rgba(34,211,238,.18); background: var(--bg-deep); }
 .site-footer { background: var(--bg-deep); border-top-color: var(--line); }
-.footer-logo-tile { background: var(--cream-50); border: 1px solid rgba(255,150,64,.28); }
-.dash-avatar { background: linear-gradient(135deg, var(--ember-500), var(--ember-300)); color: #160d06; }
+.footer-logo-tile { background: var(--cream-50); border: 1px solid rgba(34,211,238,.34); }
+.dash-avatar { background: linear-gradient(135deg, var(--ember-500), var(--ember-300)); color: #04131a; }
+.hero-gpu-leds {
+  display: inline-grid; grid-template-columns: repeat(2, 5px); gap: 2.5px;
+}
+.hero-gpu-leds i {
+  display: block; width: 5px; height: 5px; border-radius: 1.5px;
+  background: var(--ember-500); box-shadow: 0 0 6px rgba(34,211,238,.7);
+  animation: gpuLed 1.8s ease-in-out infinite;
+}
+.hero-gpu-leds i:nth-child(2) { background: var(--sage-500); box-shadow: 0 0 6px rgba(52,211,153,.7); animation-delay: .35s; }
+.hero-gpu-leds i:nth-child(3) { animation-delay: .7s; }
+.hero-gpu-leds i:nth-child(4) { background: var(--sage-500); animation-delay: 1.05s; }
+@keyframes gpuLed { 0%, 100% { opacity: 1; } 50% { opacity: .38; } }
+.live-dot, .pulse-dot { background: var(--sage-500); box-shadow: 0 0 10px rgba(52, 211, 153, .9); }
 .pw-toggle {
   display: inline-flex; align-items: center; justify-content: center;
   height: 38px; min-height: 38px; line-height: 1; padding: 0 12px;
@@ -4807,7 +4875,7 @@ p a, li a, dd a {
     display: grid; grid-template-columns: repeat(5, 1fr);
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
     padding: 8px 6px calc(8px + env(safe-area-inset-bottom, 0px));
-    background: rgba(15, 11, 8, .96); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    background: rgba(7, 10, 15, .96); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
     border-top: 1px solid var(--line-strong);
   }
   .mobile-bottom-item {
@@ -4816,7 +4884,7 @@ p a, li a, dd a {
     font-size: .68rem; font-weight: 600; text-decoration: none;
   }
   .mobile-bottom-item.active, .mobile-bottom-item:hover {
-    color: var(--ember-400); background: rgba(255, 150, 64, .1);
+    color: var(--ember-400); background: rgba(34, 211, 238, .11);
   }
   .chainlens-hero { padding-top: 16px; }
   .chainlens-hero h1 { font-size: clamp(2rem, 8.6vw, 2.75rem); }
@@ -5476,7 +5544,7 @@ document.documentElement.classList.add('js');
         svg.appendChild(t0);
       } else if (pts.length === 1) {
         var c1 = document.createElementNS(ns, 'circle');
-        c1.setAttribute('cx', '280'); c1.setAttribute('cy', '70'); c1.setAttribute('r', '5'); c1.setAttribute('fill', '#FF9640');
+        c1.setAttribute('cx', '280'); c1.setAttribute('cy', '70'); c1.setAttribute('r', '5'); c1.setAttribute('fill', '#22D3EE');
         var t1 = document.createElementNS(ns, 'text');
         t1.setAttribute('x', '292'); t1.setAttribute('y', '74'); t1.setAttribute('fill', '#D8DEE8'); t1.setAttribute('font-size', '12');
         t1.textContent = '$' + pts[0].pricePerHourUsd.toFixed(2) + '/h (1 point)';
@@ -5493,15 +5561,15 @@ document.documentElement.classList.add('js');
         var defs = document.createElementNS(ns, 'defs');
         var grad = document.createElementNS(ns, 'linearGradient');
         grad.setAttribute('id', 'sparkLiveGrad'); grad.setAttribute('x1', '0'); grad.setAttribute('y1', '0'); grad.setAttribute('x2', '0'); grad.setAttribute('y2', '1');
-        var s1 = document.createElementNS(ns, 'stop'); s1.setAttribute('offset', '0%'); s1.setAttribute('stop-color', '#FF9640'); s1.setAttribute('stop-opacity', '0.28');
-        var s2 = document.createElementNS(ns, 'stop'); s2.setAttribute('offset', '100%'); s2.setAttribute('stop-color', '#FF9640'); s2.setAttribute('stop-opacity', '0');
+        var s1 = document.createElementNS(ns, 'stop'); s1.setAttribute('offset', '0%'); s1.setAttribute('stop-color', '#22D3EE'); s1.setAttribute('stop-opacity', '0.26');
+        var s2 = document.createElementNS(ns, 'stop'); s2.setAttribute('offset', '100%'); s2.setAttribute('stop-color', '#22D3EE'); s2.setAttribute('stop-opacity', '0');
         grad.appendChild(s1); grad.appendChild(s2); defs.appendChild(grad); svg.appendChild(defs);
         var area = document.createElementNS(ns, 'polygon');
         area.setAttribute('points', '14,132 ' + coords.join(' ') + ' 546,132');
         area.setAttribute('fill', 'url(#sparkLiveGrad)');
         var poly = document.createElementNS(ns, 'polyline');
         poly.setAttribute('points', coords.join(' '));
-        poly.setAttribute('fill', 'none'); poly.setAttribute('stroke', '#FF9640'); poly.setAttribute('stroke-width', '2.5'); poly.setAttribute('stroke-linecap', 'round'); poly.setAttribute('stroke-linejoin', 'round');
+        poly.setAttribute('fill', 'none'); poly.setAttribute('stroke', '#22D3EE'); poly.setAttribute('stroke-width', '2.5'); poly.setAttribute('stroke-linecap', 'round'); poly.setAttribute('stroke-linejoin', 'round');
         svg.appendChild(area); svg.appendChild(poly);
       }
       wrap.replaceChildren(svg);
