@@ -21,25 +21,23 @@ pub(crate) const THREE_MODULE_JS: &[u8] = include_bytes!("../assets/three.module
 /// Landing hero WebGL scene (abstract GPU rack). Lazy dynamic import, static
 /// single frame under prefers-reduced-motion, CSS fallback on any failure.
 const HERO_JS: &str = r##"
-// Hero GPU rack scene: lazy-loaded, fallback-safe, and motion-aware.
+// Hero GPU Tensor-Die Lattice & NVLink Interconnect Pulses (distinct from spheres/racks).
 (() => {
   'use strict';
-  const LIME = 0xA3E635, VIOLET = 0x836EF9, GRAPHITE = 0x11151C;
+  const CYAN = 0x22D3EE, ICE = 0x38BDF8, EMERALD = 0x34D399, STEEL = 0x334155, DIE_BG = 0x0B1220;
   function boot() {
     try {
       const target = document.getElementById('hero-canvas');
-      const stage = target && target.closest('.hero-stage');
+      const stage = target && target.closest('.chainlens-hero');
       if (!target || !stage) return;
-      // Respect data-saver and low-memory devices; CSS fallback stays visible.
       const nav = window.navigator || {};
       const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
       if ((conn && conn.saveData) || (typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 2)) return;
       const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
       const fineQuery = window.matchMedia('(pointer: fine)');
-      const reduced = motionQuery.matches;
       const schedule = window.requestIdleCallback
-        ? (cb) => window.requestIdleCallback(cb, { timeout: 1800 })
-        : (cb) => window.setTimeout(cb, 120);
+        ? (cb) => window.requestIdleCallback(cb, { timeout: 1400 })
+        : (cb) => window.setTimeout(cb, 100);
       schedule(() => {
         import('/assets/three.module.min.js?v=0.170.0')
           .then((THREE) => initScene(THREE, target, stage, motionQuery, fineQuery, motionQuery.matches))
@@ -51,169 +49,152 @@ const HERO_JS: &str = r##"
     let renderer, rafId = 0, lastTime = 0, elapsed = 0, inView = true, contextLost = false;
     let onFinePointer = fineQuery.matches && !reducedMotion;
     try {
-      const hasCanvas = target.tagName === 'CANVAS';
-      renderer = new THREE.WebGLRenderer({
-        canvas: hasCanvas ? target : undefined,
-        antialias: true, alpha: true, powerPreference: 'high-performance'
-      });
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
       if (!renderer.getContext() || renderer.getContext().isContextLost()) return;
       renderer.setClearColor(0x000000, 0);
-      renderer.outputColorSpace = THREE.SRGBColorSpace;
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.15;
-      if (!hasCanvas) {
-        renderer.domElement.setAttribute('aria-hidden', 'true');
-        target.appendChild(renderer.domElement);
-      }
+      renderer.domElement.setAttribute('aria-hidden', 'true');
+      renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;';
+      target.appendChild(renderer.domElement);
     } catch (_) { return; }
+
     const scene = new THREE.Scene();
-    scene.fog = new THREE.Fog(GRAPHITE, 12, 26);
-    const camera = new THREE.PerspectiveCamera(36, 1.5, 0.1, 60);
-    camera.position.set(5.7, 3.5, 9.0);
-    camera.lookAt(0, 0.05, 0);
-    // Lighting tuned for dark anodized metal and neon accents.
-    scene.add(new THREE.HemisphereLight(0xd8e4ff, GRAPHITE, 1.35));
-    const keyLight = new THREE.DirectionalLight(0xffffff, 2.4);
-    keyLight.position.set(5, 9, 7);
-    const limeGlow = new THREE.PointLight(LIME, 14, 14);
-    limeGlow.position.set(-4.5, 1.8, 4);
-    const violetGlow = new THREE.PointLight(VIOLET, 16, 14);
-    violetGlow.position.set(4.5, -1.2, 3.5);
-    scene.add(keyLight, limeGlow, violetGlow);
-    const tiltGroup = new THREE.Group(), rig = new THREE.Group();
-    tiltGroup.add(rig);
-    scene.add(tiltGroup);
-    rig.rotation.set(0.08, -0.55, 0);
-    const metalMat = new THREE.MeshStandardMaterial({ color: 0x18202E, metalness: 0.72, roughness: 0.32 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x080b10, metalness: 0.5, roughness: 0.65 });
-    const edgeMat = new THREE.LineBasicMaterial({ color: 0x3b4658, transparent: true, opacity: 0.55 });
-    const limeMat = new THREE.MeshBasicMaterial({ color: LIME });
-    const violetMat = new THREE.MeshBasicMaterial({ color: VIOLET });
-    const bodyGeo = new THREE.BoxGeometry(3.2, 0.54, 2.1);
-    const bodyEdges = new THREE.EdgesGeometry(bodyGeo);
-    const stripGeo = new THREE.BoxGeometry(1.85, 0.026, 0.03);
-    const ledGeo = new THREE.BoxGeometry(0.055, 0.055, 0.03);
-    const ventGeo = new THREE.BoxGeometry(0.028, 0.28, 0.02);
-    // Six stacked server slabs with emissive strips, status LEDs, and vents.
-    for (let i = 0; i < 6; i++) {
-      const slab = new THREE.Group();
-      slab.position.y = (i - 2.5) * 0.7;
-      slab.add(new THREE.Mesh(bodyGeo, metalMat), new THREE.LineSegments(bodyEdges, edgeMat));
-      const strip = new THREE.Mesh(stripGeo, i % 2 === 0 ? limeMat : violetMat);
-      strip.position.set(-0.42, 0.14, 1.06);
-      slab.add(strip);
-      for (let j = 0; j < 4; j++) {
-        const led = new THREE.Mesh(ledGeo, j === 3 ? violetMat : limeMat);
-        led.position.set(0.95 + j * 0.14, 0.14, 1.06);
-        slab.add(led);
+    scene.fog = new THREE.FogExp2(0x070a0f, 0.042);
+    const camera = new THREE.PerspectiveCamera(42, 2, 0.1, 90);
+    camera.position.set(0, 6.4, 15.8);
+    camera.lookAt(0, -0.6, -1.5);
+
+    const root = new THREE.Group();
+    scene.add(root);
+
+    // Subtle perspective GPU wafer / SM tensor core floor grid
+    const floorGrid = new THREE.GridHelper(34, 34, CYAN, STEEL);
+    floorGrid.position.y = -3.1;
+    floorGrid.material.transparent = true;
+    floorGrid.material.opacity = 0.22;
+    floorGrid.material.depthWrite = false;
+    root.add(floorGrid);
+
+    // Two low-profile architectural wireframe HBM/GPU blade clusters flanking the sides
+    const dieGeo = new THREE.BoxGeometry(0.95, 0.14, 0.95);
+    const dieEdges = new THREE.EdgesGeometry(dieGeo);
+    const edgeMatCyan = new THREE.LineBasicMaterial({ color: CYAN, transparent: true, opacity: 0.42 });
+    const edgeMatSteel = new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.34 });
+    const capMat = new THREE.MeshBasicMaterial({ color: DIE_BG, transparent: true, opacity: 0.55 });
+    const coreMatCyan = new THREE.MeshBasicMaterial({ color: CYAN, transparent: true, opacity: 0.45 });
+    const coreMatEmerald = new THREE.MeshBasicMaterial({ color: EMERALD, transparent: true, opacity: 0.55 });
+
+    const dieTiles = [];
+    const buildCluster = (ox, oz) => {
+      const g = new THREE.Group();
+      for (let ix = -2; ix <= 2; ix++) {
+        for (let iz = -2; iz <= 2; iz++) {
+          const dist = Math.hypot(ix, iz);
+          if (dist > 2.65) continue;
+          const tile = new THREE.Group();
+          const mesh = new THREE.Mesh(dieGeo, capMat);
+          const wire = new THREE.LineSegments(dieEdges, (ix + iz) % 2 === 0 ? edgeMatCyan : edgeMatSteel);
+          tile.add(mesh, wire);
+          if ((ix === 0 && iz === 0) || (Math.abs(ix) === 1 && Math.abs(iz) === 1)) {
+            const led = new THREE.Mesh(
+              new THREE.BoxGeometry(0.24, 0.03, 0.24),
+              (ix + iz === 0) ? coreMatEmerald : coreMatCyan
+            );
+            led.position.y = 0.085;
+            tile.add(led);
+          }
+          const baseY = -2.85 + Math.max(0, 2.2 - dist) * 0.16;
+          tile.position.set(ox + ix * 1.12, baseY, oz + iz * 1.12);
+          g.add(tile);
+          dieTiles.push({ tile, baseY, phase: ix * 0.7 + iz * 0.9 + ox * 0.2, dist });
+        }
       }
-      for (let v = 0; v < 11; v++) {
-        const vent = new THREE.Mesh(ventGeo, darkMat);
-        vent.position.set(-1.28 + v * 0.1, -0.1, 1.058);
-        slab.add(vent);
-      }
-      rig.add(slab);
+      return g;
+    };
+
+    const leftCluster = buildCluster(-8.6, -1.6);
+    const rightCluster = buildCluster(8.6, -1.6);
+    root.add(leftCluster, rightCluster);
+
+    // Subtle horizontal fiber-optic / NVLink data traces with travelling packets
+    const busLines = [];
+    const packets = [];
+    const packetGeo = new THREE.BoxGeometry(0.55, 0.04, 0.06);
+    const trackYs = [-2.55, -2.15, -1.65, -2.8];
+    const trackZs = [-2.8, -0.9, -4.4, 0.8];
+    for (let i = 0; i < 4; i++) {
+      const pts = [new THREE.Vector3(-15, trackYs[i], trackZs[i]), new THREE.Vector3(15, trackYs[i], trackZs[i])];
+      const lGeo = new THREE.BufferGeometry().setFromPoints(pts);
+      const lMat = new THREE.LineBasicMaterial({ color: i % 2 === 0 ? ICE : STEEL, transparent: true, opacity: i % 2 === 0 ? 0.24 : 0.2 });
+      const line = new THREE.Line(lGeo, lMat);
+      root.add(line);
+      busLines.push(line);
+
+      const pMat = new THREE.MeshBasicMaterial({
+        color: i % 3 === 0 ? EMERALD : CYAN,
+        transparent: true, opacity: 0.85
+      });
+      const pkt = new THREE.Mesh(packetGeo, pMat);
+      pkt.position.set(-14 + i * 7, trackYs[i], trackZs[i]);
+      root.add(pkt);
+      packets.push({ mesh: pkt, speed: 3.4 + i * 0.85, dir: i % 2 === 0 ? 1 : -1 });
     }
-    // Wireframe rack cage and corner uprights.
-    const cageGeo = new THREE.BoxGeometry(3.72, 4.95, 2.62);
-    rig.add(new THREE.LineSegments(new THREE.EdgesGeometry(cageGeo),
-      new THREE.LineBasicMaterial({ color: VIOLET, transparent: true, opacity: 0.3 })));
-    const postGeo = new THREE.BoxGeometry(0.035, 4.95, 0.035);
-    const postMat = new THREE.MeshBasicMaterial({ color: 0x566275 });
-    for (const x of [-1.86, 1.86]) for (const z of [-1.31, 1.31]) {
-      const post = new THREE.Mesh(postGeo, postMat);
-      post.position.set(x, 0, z);
-      rig.add(post);
-    }
-    // Two thin orbital rings on tilted planes.
-    const ringGroup = new THREE.Group();
-    const ringA = new THREE.Mesh(new THREE.TorusGeometry(3.35, 0.011, 8, 180),
-      new THREE.MeshBasicMaterial({ color: LIME, transparent: true, opacity: 0.72 }));
-    ringA.rotation.set(1.18, 0.25, 0.2);
-    const ringB = new THREE.Mesh(new THREE.TorusGeometry(3.85, 0.011, 8, 200),
-      new THREE.MeshBasicMaterial({ color: VIOLET, transparent: true, opacity: 0.62 }));
-    ringB.rotation.set(0.95, -0.55, -0.35);
-    ringGroup.add(ringA, ringB);
-    tiltGroup.add(ringGroup);
-    // Ambient particle field, reduced on compact screens.
-    const small = Math.min(window.innerWidth || 1200, stage.clientWidth || 1200) < 760;
-    const count = small ? 220 : 560;
+
+    // Minimal ambient precision dust
+    const small = (window.innerWidth || 1200) < 760;
+    const count = small ? 60 : 120;
     const pos = new Float32Array(count * 3), col = new Float32Array(count * 3);
-    const cLime = new THREE.Color(LIME), cViolet = new THREE.Color(VIOLET);
+    const cC = new THREE.Color(CYAN), cE = new THREE.Color(EMERALD), cS = new THREE.Color(0x94a3b8);
     for (let i = 0; i < count; i++) {
-      const r = 3.4 + Math.random() * 5.5, theta = Math.random() * Math.PI * 2;
-      pos[i * 3] = Math.cos(theta) * r;
-      pos[i * 3 + 1] = (Math.random() - 0.5) * 8.5;
-      pos[i * 3 + 2] = Math.sin(theta) * r - 1.5;
-      const c = i % 3 === 0 ? cLime : cViolet;
+      pos[i * 3] = (Math.random() - 0.5) * 28;
+      pos[i * 3 + 1] = (Math.random() - 0.35) * 8;
+      pos[i * 3 + 2] = -1.5 - Math.random() * 9;
+      const c = i % 6 === 0 ? cE : (i % 2 === 0 ? cC : cS);
       col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
     }
     const pGeo = new THREE.BufferGeometry();
     pGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     pGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    const particles = new THREE.Points(pGeo, new THREE.PointsMaterial({
-      size: 0.045, vertexColors: true, transparent: true, opacity: 0.78, depthWrite: false
+    const stars = new THREE.Points(pGeo, new THREE.PointsMaterial({
+      size: 0.06, vertexColors: true, transparent: true, opacity: 0.45, depthWrite: false
     }));
-    scene.add(particles);
-    const grid = new THREE.GridHelper(24, 48, VIOLET, 0x232c3b);
-    grid.position.y = -2.75;
-    grid.material.transparent = true;
-    grid.material.opacity = 0.26;
-    grid.material.depthWrite = false;
-    scene.add(grid);
-    // Soft vertical scan beam sweeping across the front of the rack.
-    const beamMat = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-      uniforms: { uColor: { value: new THREE.Color(LIME) } },
-      vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
-      fragmentShader: 'uniform vec3 uColor; varying vec2 vUv; void main(){ float x=1.0-abs(vUv.x*2.0-1.0); float y=smoothstep(0.0,0.18,vUv.y)*smoothstep(1.0,0.82,vUv.y); gl_FragColor=vec4(uColor,pow(x,3.0)*y*0.38); }'
-    });
-    const beam = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 4.6), beamMat);
-    beam.position.set(0, 0, 1.38);
-    rig.add(beam);
+    root.add(stars);
+
     const sizeToStage = () => {
       try {
-        const w = Math.max(1, stage.clientWidth || target.clientWidth || 800);
-        const h = Math.max(1, stage.clientHeight || target.clientHeight || 600);
+        const w = Math.max(1, stage.clientWidth || 1200);
+        const h = Math.max(1, stage.clientHeight || 600);
         renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, w < 760 ? 1.5 : 2));
         renderer.setSize(w, h, false);
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
+        const wide = w >= 900;
+        leftCluster.position.x = wide ? 0 : 3.2;
+        rightCluster.position.x = wide ? 0 : -3.2;
       } catch (_) {}
     };
-    let curX = 0, curY = 0, tgtX = 0, tgtY = 0, pulseUntil = 0;
-    try {
-      window.addEventListener('rackcite:feed-tick', () => {
-        if (reducedMotion) return;
-        pulseUntil = performance.now() + 900;
-        try {
-          stage.classList.remove('tick-flash');
-          void stage.offsetWidth;
-          stage.classList.add('tick-flash');
-          window.setTimeout(() => stage.classList.remove('tick-flash'), 700);
-        } catch (_) {}
-      });
-    } catch (_) {}
+
+    let curX = 0, curY = 0, tgtX = 0, tgtY = 0;
     const draw = (t, dt) => {
       if (!reducedMotion && onFinePointer) {
-        const k = Math.min(1, dt * 4.5);
+        const k = Math.min(1, dt * 3.0);
         curX += (tgtX - curX) * k; curY += (tgtY - curY) * k;
-        tiltGroup.rotation.set(curY * 0.18, curX * 0.24, 0);
+        root.rotation.y = curX * 0.06;
+        camera.position.y = 6.4 - curY * 0.45;
+        camera.lookAt(0, -0.6, -1.5);
       }
-      const pulse = reducedMotion ? 0 : Math.max(0, (pulseUntil - performance.now()) / 900);
-      limeGlow.intensity = 14 + pulse * 26;
-      violetGlow.intensity = 16 + pulse * 10;
-      ringA.scale.setScalar(1 + pulse * 0.06);
-      ringB.scale.setScalar(1 + pulse * 0.06);
-      rig.position.y = Math.sin(t * 0.85) * 0.11;
-      rig.rotation.y = -0.55 + Math.sin(t * 0.32) * 0.3;
-      ringGroup.rotation.y = -t * 0.16;
-      ringGroup.rotation.z = Math.sin(t * 0.3) * 0.12;
-      particles.rotation.y = t * 0.025;
-      beam.position.x = Math.sin(t * 0.75) * 1.75;
-      beamMat.uniforms.uColor.value.lerpColors(cLime, cViolet, 0.5 + 0.5 * Math.cos(t * 0.75));
+      for (const item of dieTiles) {
+        const wave = Math.sin(t * 1.4 + item.phase) * 0.14;
+        item.tile.position.y = item.baseY + wave;
+      }
+      for (const p of packets) {
+        p.mesh.position.x += p.dir * p.speed * dt;
+        if (p.mesh.position.x > 15) p.mesh.position.x = -15;
+        if (p.mesh.position.x < -15) p.mesh.position.x = 15;
+      }
+      stars.rotation.y = t * 0.01;
       renderer.render(scene, camera);
     };
+
     function stopLoop() {
       if (rafId) window.cancelAnimationFrame(rafId);
       rafId = 0; lastTime = 0;
@@ -236,25 +217,14 @@ const HERO_JS: &str = r##"
     };
     sizeToStage();
     try { draw(0, 0); stage.classList.add('is-live'); } catch (_) { return; }
-    const canvasEl = renderer.domElement;
-    canvasEl.addEventListener('webglcontextlost', (e) => {
-      try {
-        e.preventDefault();
-        contextLost = true; stopLoop();
-        stage.classList.remove('is-live');
-      } catch (_) {}
+    renderer.domElement.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault(); contextLost = true; stopLoop(); stage.classList.remove('is-live');
     });
-    canvasEl.addEventListener('webglcontextrestored', () => {
-      try {
-        contextLost = false; sizeToStage(); draw(elapsed, 0);
-        stage.classList.add('is-live'); syncLoop();
-      } catch (_) {}
+    renderer.domElement.addEventListener('webglcontextrestored', () => {
+      contextLost = false; sizeToStage(); draw(elapsed, 0); stage.classList.add('is-live'); syncLoop();
     });
     try {
-      new ResizeObserver(() => {
-        sizeToStage();
-        if (reducedMotion) { try { renderer.render(scene, camera); } catch (_) {} }
-      }).observe(stage);
+      new ResizeObserver(() => { sizeToStage(); if (reducedMotion) renderer.render(scene, camera); }).observe(stage);
       if ('IntersectionObserver' in window) {
         new IntersectionObserver((entries) => {
           inView = !entries.length || entries[entries.length - 1].isIntersecting;
@@ -267,15 +237,8 @@ const HERO_JS: &str = r##"
         tgtX = Math.max(-1, Math.min(1, (e.clientX / window.innerWidth - 0.5) * 2));
         tgtY = Math.max(-1, Math.min(1, (e.clientY / window.innerHeight - 0.5) * 2));
       }, { passive: true });
-      window.addEventListener('blur', () => { tgtX = tgtY = 0; });
       if (motionQuery.addEventListener) motionQuery.addEventListener('change', (e) => {
-        reducedMotion = e.matches;
-        if (reducedMotion) { tiltGroup.rotation.set(0, 0, 0); draw(elapsed, 0); }
-        syncLoop();
-      });
-      if (fineQuery.addEventListener) fineQuery.addEventListener('change', (e) => {
-        onFinePointer = e.matches && !reducedMotion;
-        if (!onFinePointer) { tgtX = tgtY = 0; tiltGroup.rotation.set(0, 0, 0); }
+        reducedMotion = e.matches; if (reducedMotion) { root.rotation.set(0, 0, 0); draw(elapsed, 0); } syncLoop();
       });
     } catch (_) {}
     syncLoop();
@@ -469,44 +432,28 @@ fn layout_with_viewer(
     content: &str,
     viewer: Option<&PageViewer>,
 ) -> String {
-    let nav = [
-        ("/console", "Console"),
-        ("/pricing", "Pricing"),
-        ("/accuracy", "Accuracy"),
-        ("/dashboard", "Dashboard"),
-        ("/fixing", "Fixing"),
-        ("/receipts", "Receipts"),
-        ("/docs", "Docs"),
-    ]
-    .into_iter()
-    .map(|(href, label)| {
-        let current = if active == href {
-            " aria-current=\"page\""
-        } else {
-            ""
-        };
-        format!(
-            "<a href=\"{href}\"{current}>{label}</a>",
-            href = href,
-            current = current,
-            label = label
-        )
-    })
-    .collect::<String>();
+    let is_active = |href: &str| if active == href { " aria-current=\"page\"" } else { "" };
+    let docs_hub_active = matches!(active, "/docs" | "/receipts");
 
     let auth_actions = match viewer {
         Some(v) => format!(
-            "<a href=\"/dashboard\" class=\"nav-email\" title=\"{full}\">{email}</a><form method=\"post\" action=\"/logout\" class=\"nav-logout-form\"><input type=\"hidden\" name=\"_csrf\" value=\"{csrf}\"><button type=\"submit\" class=\"nav-logout-btn\">Logout</button></form>",
+            "<a href=\"/dashboard\" class=\"data-badge\" aria-current=\"{dc}\" title=\"{full}\"><span class=\"live-dot\" aria-hidden=\"true\"></span>Dashboard</a><a href=\"/dashboard\" class=\"nav-email\" title=\"{full}\">{email}</a><form method=\"post\" action=\"/logout\" class=\"nav-logout-form\"><input type=\"hidden\" name=\"_csrf\" value=\"{csrf}\"><button type=\"submit\" class=\"nav-logout-btn\">Logout</button></form>",
+            dc = if active == "/dashboard" { "page" } else { "false" },
             full = esc(&v.email),
             email = esc(&v.email),
             csrf = esc(&v.csrf_token),
         ),
-        None => "<a class=\"nav-login\" href=\"/login\">Login</a><a class=\"btn btn-primary nav-cta\" href=\"/signup\">Sign up</a>".to_string(),
+        None => format!(
+            "<a class=\"data-badge\" href=\"/dashboard\"{dc} title=\"API Keys &amp; account dashboard\"><span class=\"live-dot\" aria-hidden=\"true\"></span>Dashboard</a><a class=\"nav-login\" href=\"/login\">Login</a><a class=\"btn btn-primary nav-cta\" href=\"/signup\">Sign up</a>",
+            dc = if active == "/dashboard" { " aria-current=\"page\"" } else { "" },
+        ),
     };
+
+    let mobile_cls = |href: &str| if active == href { " active" } else { "" };
 
     format!(
         r##"<!doctype html>
-<html lang="en">
+<html lang="en" style="background-color:#070a0f;color:#f4f7fb;color-scheme:dark;">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -516,20 +463,51 @@ fn layout_with_viewer(
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rackcite.sieralabs.com/assets/banner.jpg">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#050608">
+<meta name="theme-color" content="#070a0f">
 <link rel="icon" type="image/png" href="/assets/logo-mark.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <title>{title}</title>
 <style>{css}</style>
 </head>
-<body class="{body_class}">
+<body class="{body_class}" style="background-color:#070a0f;color:#f4f7fb;">
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header">
-  <div class="container nav-inner">
+  <div class="nav-inner">
     <a class="brand" href="/" aria-label="RackCite home">
-      <span class="logo-tile"><img src="/assets/logo-mark.png" alt="" width="29" height="24"></span>
-      <span class="brand-name">RackCite</span>
+      <span class="logo-tile"><img src="/assets/logo-mark.png" alt="" width="24" height="20"></span>
+      <span class="brand-name">RackCite<span class="brand-dot">.</span></span>
     </a>
-    <nav class="nav-links" aria-label="Primary">{nav}</nav>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="/console"{c_console}>Console</a>
+      <a href="/fixing"{c_fixing}>Fixing</a>
+      <a href="/accuracy"{c_accuracy}>Accuracy</a>
+      <div class="nav-mega-wrap" data-mega-wrap>
+        <button type="button" class="nav-mega-trigger{docs_active_cls}" data-mega-trigger aria-expanded="false" aria-controls="docs-mega-panel">
+          <span>Docs</span>
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg>
+        </button>
+        <div id="docs-mega-panel" class="nav-mega-panel" aria-label="Documentation and developer surfaces">
+          <div class="nav-mega-col">
+            <div class="nav-mega-label">Documentation</div>
+            <a href="/docs"{c_docs}><strong>API &amp; Agent Guide</strong><span>x402 v2 exact flow, parameters, errors, and curl quick starts</span></a>
+            <a href="/docs#freshness"><strong>Methodology &amp; Freshness</strong><span>Comparable-only rules, SHA-256 hashes, and provider SLA</span></a>
+            <a href="/openapi.json"><strong>OpenAPI 3.1 JSON</strong><span>Machine-readable schema with x-payment-info metadata</span></a>
+            <a href="/llms.txt"><strong>llms.txt</strong><span>Compact discovery guide for autonomous agents</span></a>
+          </div>
+          <div class="nav-mega-col">
+            <div class="nav-mega-label">Developers &amp; Ledger</div>
+            <a href="/receipts"{c_receipts}><strong>Receipts Ledger</strong><span>Mainnet settlements and labelled testnet proof records</span></a>
+            <a href="/mcp"><strong>MCP Endpoint</strong><span>POST /mcp tools: catalog, preview, replay, fixing, live</span></a>
+            <a href="/api/live/feed"><strong>Live Feed JSON</strong><span>Ticker set, counters, fixing sparkline, and real events</span></a>
+            <a href="/status"><strong>Status JSON</strong><span>Provider freshness and runtime health snapshots</span></a>
+          </div>
+        </div>
+      </div>
+      <a href="/pricing"{c_pricing}>Pricing</a>
+      <a href="/receipts" class="nav-link-secondary"{c_receipts_s}>Receipts</a>
+    </nav>
     <div class="nav-actions">{auth_actions}</div>
   </div>
 </header>
@@ -540,24 +518,46 @@ fn layout_with_viewer(
   <div class="container">
     <div class="footer-inner">
       <div class="footer-brand">
-        <span class="footer-logo-tile"><img src="/assets/logo-mark.png" alt="RackCite logo" width="38" height="31"></span>
-        <div><strong>RackCite</strong><p class="muted">Sourced comparable GPU quotes across the full catalog. Every price cited, paid per query via x402 on Monad (primary) or Base (second rail).</p></div>
+        <span class="footer-logo-tile"><img src="/assets/logo-mark.png" alt="RackCite logo" width="32" height="26"></span>
+        <div><strong>RackCite<span class="brand-dot">.</span></strong><p class="muted">Sourced comparable GPU quotes across the full catalog. Every price cited, paid per query via x402 on Monad (primary) or Base (second rail).</p></div>
       </div>
       <div class="footer-links">
         <a href="/console">Console</a>
         <a href="/pricing">Pricing</a>
         <a href="/fixing">Fixing history</a>
+        <a href="/accuracy">Accuracy</a>
+        <a href="/receipts">Receipts</a>
         <a href="/docs">Docs</a>
         <a href="/api/live/feed">Live feed JSON</a>
         <a href="/status">Status JSON</a>
         <a href="/openapi.json">OpenAPI</a>
-        <a href="/api/receipts">Receipts JSON</a>
-        <a href="/api/accuracy">Accuracy JSON</a>
       </div>
     </div>
     <div class="footer-bottom mono"><span>Monad eip155:143 primary · Base eip155:8453 second</span><span>x402 v2 exact · 0.02 USDC per query</span></div>
   </div>
 </footer>
+<nav class="mobile-bottom-nav" aria-label="Mobile navigation">
+  <a class="mobile-bottom-item{m_home}" href="/">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+    <span>Home</span>
+  </a>
+  <a class="mobile-bottom-item{m_console}" href="/console">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+    <span>Console</span>
+  </a>
+  <a class="mobile-bottom-item{m_fixing}" href="/fixing">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V5M9 19v-6M14 19v-9M19 19v-4"/></svg>
+    <span>Fixing</span>
+  </a>
+  <a class="mobile-bottom-item{m_docs}" href="/docs">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+    <span>Docs</span>
+  </a>
+  <a class="mobile-bottom-item{m_pricing}" href="/pricing">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+    <span>Pricing</span>
+  </a>
+</nav>
 <script>{js}</script>
 </body>
 </html>"##,
@@ -567,8 +567,20 @@ fn layout_with_viewer(
         css = CSS,
         js = JS,
         content = content,
-        nav = nav,
         auth_actions = auth_actions,
+        c_console = is_active("/console"),
+        c_fixing = is_active("/fixing"),
+        c_accuracy = is_active("/accuracy"),
+        c_docs = is_active("/docs"),
+        c_receipts = is_active("/receipts"),
+        c_receipts_s = is_active("/receipts"),
+        c_pricing = is_active("/pricing"),
+        docs_active_cls = if docs_hub_active { " active" } else { "" },
+        m_home = mobile_cls("/"),
+        m_console = mobile_cls("/console"),
+        m_fixing = mobile_cls("/fixing"),
+        m_docs = mobile_cls("/docs"),
+        m_pricing = mobile_cls("/pricing"),
     )
 }
 
@@ -650,23 +662,38 @@ pub(crate) fn landing_page(
             let runner_name = str_at(runner, "provider");
             let savings = money(&replay["savingsVsMostExpensiveUsd"]);
             let body = format!(
-                r##"<article class="panel verdict-card" aria-labelledby="verdict-title">
-  <div class="verdict-top">
-    <div><span class="eyebrow eyebrow-lime">Cheapest comparable quote</span><h2 id="verdict-title">{winner} leads for {gpu} {variant} · {billing}</h2></div>
-    <span class="badge badge-lime">Verdict</span>
+                r##"<article class="hero-proof-card verdict-card" aria-labelledby="verdict-title">
+  <span class="hero-proof-scan" aria-hidden="true"></span>
+  <div class="hero-proof-head">
+    <span class="hero-proof-badge">
+      <span class="hero-gpu-leds" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      VERIFIED COMPARABLE QUOTE · {gpu} {variant} · {billing}
+    </span>
+    <a href="/api/replay" class="hero-proof-link">Inspect replay JSON ↗</a>
   </div>
-  <p class="snapshot-label">Example snapshot · checked {date} · not a live quote</p>
-  <div class="freshness-row">{freshness_badge}</div>
-  <div class="verdict-metrics">
-    <div class="metric"><span class="metric-label">Hourly rate</span><strong class="metric-value lime mono">{rate}<small>/h</small></strong><span class="metric-sub">{winner}</span></div>
-    <div class="metric"><span class="metric-label">Total for {hours} hours</span><strong class="metric-value mono">{total}</strong><span class="metric-sub">{variant} · {billing}</span></div>
-    <div class="metric"><span class="metric-label">Saves vs {runner}</span><strong class="metric-value lime mono">{savings}</strong><span class="metric-sub">vs {runner_total} ({runner})</span></div>
+  <div class="hero-proof-grid">
+    <div class="hero-proof-cell">
+      <span class="hero-proof-label">#01 Comparable Leader</span>
+      <strong class="hero-proof-value" id="verdict-title">{winner}</strong>
+      <span class="hero-proof-sub">{freshness_badge}</span>
+    </div>
+    <div class="hero-proof-cell">
+      <span class="hero-proof-label">Rate &amp; {hours}h Total</span>
+      <strong class="hero-proof-value mono ember-val">{rate}<small>/h</small></strong>
+      <span class="hero-proof-sub">{total} total · {variant} · {billing}</span>
+    </div>
+    <div class="hero-proof-cell">
+      <span class="hero-proof-label">Saves vs {runner}</span>
+      <strong class="hero-proof-value mono sage-val">{savings}</strong>
+      <span class="hero-proof-sub">vs {runner_total} ({runner})</span>
+    </div>
   </div>
-  <p class="verdict-verbatim">{verbatim}</p>
-  <div class="verdict-actions">
-    <a class="btn btn-primary" href="/console">Open preview console</a>
-    <a class="btn btn-secondary" href="/api/replay">Inspect replay JSON</a>
-    <a class="text-link" href="{quote_href}">Paid quote challenge (unpaid GET → 402)</a>
+  <div class="hero-proof-footer">
+    <p class="hero-proof-disclosure"><strong>Example snapshot · checked {date} · not a live quote.</strong> {verbatim} <a class="text-link-inline" href="{quote_href}">Paid quote challenge (HTTP 402)</a></p>
+    <div class="hero-proof-ctas">
+      <a class="btn btn-secondary btn-compact" href="/console">Open console</a>
+      <a class="btn btn-ghost btn-compact" href="/fixing">Fixing ledger</a>
+    </div>
   </div>
 </article>"##,
                 winner = esc(winner_name),
@@ -839,39 +866,97 @@ pub(crate) fn landing_page(
         })
         .collect();
 
+    let fixing_count = live_feed
+        .get("fixingSparkline")
+        .and_then(|s| s.get("points"))
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let hero_pill_text = if fixing_count == 1 {
+        format!(
+            "LIVE · {gpu_count} GPU models ({variant_count} variants) · 1 H100 fixing · Monad eip155:143"
+        )
+    } else if fixing_count > 1 {
+        format!(
+            "LIVE · {gpu_count} GPU models ({variant_count} variants) · {fixing_count} H100 fixings · Monad eip155:143"
+        )
+    } else {
+        format!(
+            "LIVE · {gpu_count} GPU models ({variant_count} variants) · Monad eip155:143"
+        )
+    };
+    let hero_gpu_options: String = catalog::gpu_list()
+        .into_iter()
+        .map(|g| {
+            format!(
+                "<option value=\"{g}\"{sel}>{g}</option>",
+                g = esc(g),
+                sel = if g == gpu { " selected" } else { "" },
+            )
+        })
+        .collect();
     let live_board = live_board_section(live_feed);
     let content = format!(
         r##"
 <div class="hero-zone">
-<section class="hero">
-  <div class="hero-copy">
-    <div class="eyebrow-row"><span class="eyebrow"><span class="pulse-dot" aria-hidden="true"></span>GPU rental intelligence for agents</span><span class="monad-badge mono">Monad · eip155:143</span></div>
-    <h1>Know the cheapest <span class="lime-text">comparable</span> GPU quote before you rent.</h1>
-    <p class="hero-wedge">Before an agent rents an H100, H200, B200, A100, RTX 4090, or any of the {gpu_count} GPU models ({variant_count} variants) in the RackCite catalog, RackCite finds the cheapest comparable quote — same variant, same billing mode, every row sourced and timestamped — for 0.02 USDC via x402 on Monad mainnet (eip155:143, primary rail) or Base mainnet (eip155:8453, second rail).</p>
-    <div class="hero-link-row"><a href="/api/catalog">Full catalog JSON ↗</a><a href="/console">Public preview console ↗</a><a href="/dashboard">Account dashboard ↗</a></div>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="/console">Open preview console <span aria-hidden="true">→</span></a>
-      <a class="btn btn-secondary" href="/dashboard">My dashboard</a>
-      <a class="btn btn-ghost mono" href="{quote_href_esc}">Paid quote · 0.02 USDC</a>
-    </div>
-    <div class="hero-stats" aria-label="Catalog and pricing summary">
-      <div class="hero-stat"><strong>0.02 USDC</strong><span>per paid query</span></div>
-      <div class="hero-stat"><strong>{gpu_count}</strong><span>GPU models</span></div>
-      <div class="hero-stat"><strong>{variant_count}</strong><span>catalog variants</span></div>
-    </div>
-    <p class="hero-microcopy">No wallet connection on this site. Paid access runs over HTTP <code>402</code> with x402 v2 <code>exact</code>; unpaid calls receive payment requirements only.</p>
-  </div>
-  <div class="hero-stage" aria-hidden="true">
-    <div class="stage-hud"><span class="mono">RACKCITE // COMPUTE FLOOR</span><span class="stage-live mono"><i></i>SOURCED DATA</span></div>
-    <div class="hero-canvas" id="hero-canvas"></div>
-    <div class="hero-fallback"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+<section class="chainlens-hero" id="overview" aria-label="Hero overview">
+  <div class="hero-three-stage hero-stage" aria-hidden="true">
     <div class="hero-chip hero-chip-a mono">H100 · SXM</div>
-    <div class="hero-chip hero-chip-b mono">every row cited</div>
-    <div class="hero-chip hero-chip-c mono">0.02 USDC / query</div>
-    <div class="stage-foot"><span>SHA-256 SNAPSHOTS</span><span>x402 v2 · eip155:143</span></div>
+    <div class="hero-canvas" id="hero-canvas"></div>
+    <svg class="hero-radar-fallback" viewBox="0 0 1280 560" preserveAspectRatio="xMidYMid slice" fill="none">
+      <path d="M0 440 L1280 440 M0 480 L1280 480 M0 390 L1280 390" stroke="rgba(34,211,238,0.09)"/>
+      <path d="M220 320 L380 390 L220 460 L60 390 Z" stroke="rgba(34,211,238,0.18)"/>
+      <path d="M1060 320 L1220 390 L1060 460 L900 390 Z" stroke="rgba(52,211,153,0.16)"/>
+      <rect x="170" y="370" width="24" height="24" rx="4" stroke="rgba(34,211,238,0.22)"/>
+      <rect x="1086" y="370" width="24" height="24" rx="4" stroke="rgba(52,211,153,0.22)"/>
+    </svg>
+  </div>
+  <div class="hero-vignette" aria-hidden="true"></div>
+  <div class="hero-foreground">
+    <div class="hero-live-pill">
+      <span class="live-dot" aria-hidden="true"></span>
+      <span data-hero-pill-text data-gpu-count="{gpu_count}" data-variant-count="{variant_count}">{hero_pill_text}</span>
+    </div>
+    <p class="eyebrow eyebrow-ember">GPU rental intelligence for agents</p>
+    <h1>
+      <span class="hero-static-line">Know the cheapest</span>
+      <span class="hero-cycle-wrap" data-hero-cycle>
+        <span class="hero-cycle-word hero-cycle-sizer" aria-hidden="true">GPU quote before you rent.</span>
+        <span class="hero-cycle-word hero-cycle-active" data-cycle-item>GPU quote before you rent.</span>
+        <span class="hero-cycle-word" data-cycle-item hidden>every row cited &amp; hashed.</span>
+        <span class="hero-cycle-word" data-cycle-item hidden>same variant, same billing.</span>
+      </span>
+    </h1>
+    <p class="hero-subtitle">Compare H100, H200, B200, A100, RTX 4090 and all {gpu_count} GPU models ({variant_count} variants) — same variant, same billing, every row sourced and settled at 0.02 USDC via x402 on Monad or Base.</p>
+
+    <form class="hero-trace-bar" method="get" action="/console" aria-label="Quick GPU quote check">
+      <label class="sr-only" for="hero-gpu">GPU model</label>
+      <select id="hero-gpu" name="gpu" aria-label="GPU model">{hero_gpu_options}</select>
+      <span class="bar-divider" aria-hidden="true"></span>
+      <label class="sr-only" for="hero-hours">Rental hours</label>
+      <input id="hero-hours" name="hours" type="number" min="1" max="8760" value="{hours}" aria-label="Hours" />
+      <span class="bar-unit mono">hrs</span>
+      <button type="submit" class="btn btn-primary hero-bar-btn">Check Quote →</button>
+    </form>
+
+    <div class="hero-subactions">
+      <span>Free preview · Zero wallet connect · HTTP 402 · x402 v2 exact</span>
+      <a class="text-action" href="#live-board-title">Explore live board ↓</a>
+      <a class="text-action" href="/dashboard">API dashboard →</a>
+      <a class="text-action" href="/api/catalog">Catalog JSON ↗</a>
+    </div>
+
+    {verdict_body}
+
+    <div class="sponsors-strip" aria-label="Settlement rails and verification">
+      <span class="sponsors-label">Built for agents</span>
+      <span class="sponsor-badge mono"><i class="sp-dot ember"></i>Monad · eip155:143</span>
+      <span class="sponsor-badge mono"><i class="sp-dot blue"></i>Base · eip155:8453</span>
+      <span class="sponsor-badge mono"><i class="sp-dot sage"></i>x402 v2 exact · 0.02 USDC</span>
+      <span class="sponsor-badge mono"><i class="sp-dot cream"></i>SHA-256 Fixings</span>
+    </div>
   </div>
 </section>
-{verdict_body}
 </div>
 <script type="module">{hero_js}</script>
 
@@ -975,10 +1060,18 @@ pub(crate) fn landing_page(
 </section>
 
 <section class="split-feature">
-  <figure class="panel banner-card">
-    <img src="/assets/banner.jpg" alt="Cheapest H100 Rentals, Every Price Cited — x402 0.02 USDC per query" width="1600" height="900">
-    <figcaption>One price per sourced query. Every accepted row cites its provider passage, source URL, timestamp, and recomputable SHA-256 hash.</figcaption>
-  </figure>
+  <div class="panel discovery-card">
+    <span class="eyebrow eyebrow-ember">Agent &amp; developer discovery</span>
+    <h2>One engine, callable everywhere.</h2>
+    <p class="muted">Plug RackCite straight into autonomous agents, CI checks, or Python/TypeScript backends with zero scraping.</p>
+    <div class="discovery-list">
+      <a class="discovery-row" href="/mcp"><div><strong>MCP Server</strong><span class="mono">/mcp</span></div><span class="badge badge-sage">live</span></a>
+      <a class="discovery-row" href="/llms.txt"><div><strong>Agent Index</strong><span class="mono">/llms.txt</span></div><span class="badge">text</span></a>
+      <a class="discovery-row" href="/openapi.json"><div><strong>OpenAPI 3.1 Spec</strong><span class="mono">/openapi.json</span></div><span class="badge">schema</span></a>
+      <a class="discovery-row" href="/.well-known/x402"><div><strong>x402 Discovery</strong><span class="mono">/.well-known/x402</span></div><span class="badge badge-violet">x402 v2</span></a>
+      <a class="discovery-row" href="/api/catalog"><div><strong>Full GPU Catalog</strong><span class="mono">{gpu_count} models · {variant_count} variants</span></div><span class="badge badge-sage">live</span></a>
+    </div>
+  </div>
   <div class="panel curl-card">
     <span class="eyebrow">Try it from your terminal</span>
     <h2>Free replay first. Paid data on 402.</h2>
@@ -1030,11 +1123,13 @@ pub(crate) fn landing_page(
         price_atomic = esc(price_atomic),
         mobile_verdict = mobile_verdict,
         live_board = live_board,
+        hero_pill_text = esc(&hero_pill_text),
+        hero_gpu_options = hero_gpu_options,
     );
 
     layout_with_viewer(
         "RackCite — Cheapest comparable GPU quotes, cited",
-        "",
+        "/",
         "Before an agent rents a GPU, RackCite compares only matching GPU variant and billing quotes — every row sourced, timestamped, and settled via x402 on Monad (eip155:143, primary) or Base (eip155:8453, second rail).",
         "landing-page",
         &content,
@@ -2485,7 +2580,7 @@ fn sparkline_svg(points: &[(String, f64)], label: &str) -> String {
         body.push_str("<text x=\"16\" y=\"74\" fill=\"#9CA5B3\" font-size=\"13\" font-family=\"monospace\">No fixing points yet — recorded on server schedule</text>");
     } else if points.len() == 1 {
         body.push_str(&format!(
-            "<circle cx=\"280\" cy=\"70\" r=\"5\" fill=\"#A3E635\" /><text x=\"292\" y=\"74\" fill=\"#D8DEE8\" font-size=\"12\" font-family=\"monospace\">${:.2}/h (1 point)</text>",
+            "<circle cx=\"280\" cy=\"70\" r=\"5\" fill=\"#22D3EE\" /><text x=\"292\" y=\"74\" fill=\"#C8D4E3\" font-size=\"12\" font-family=\"monospace\">${:.2}/h (1 point)</text>",
             points[0].1
         ));
     } else {
@@ -2519,7 +2614,7 @@ fn sparkline_svg(points: &[(String, f64)], label: &str) -> String {
         let gid = format!("sparkGrad{gid:x}");
         let area_pts = format!("14,126 {} 546,126", coords.join(" "));
         body.push_str(&format!(
-            "<defs><linearGradient id=\"{gid}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#A3E635\" stop-opacity=\".30\"/><stop offset=\"100%\" stop-color=\"#A3E635\" stop-opacity=\"0\"/></linearGradient></defs><line x1=\"14\" x2=\"546\" y1=\"70\" y2=\"70\" stroke=\"rgba(255,255,255,.07)\" stroke-dasharray=\"3 5\"/><polygon points=\"{area}\" fill=\"url(#{gid})\"/><polyline points=\"{pts}\" fill=\"none\" stroke=\"#A3E635\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><circle cx=\"{lx}\" cy=\"{ly}\" r=\"4.5\" fill=\"#A3E635\" /><text x=\"{lx2}\" y=\"14\" fill=\"#9CA5B3\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${max_p:.2}/h</text><text x=\"{lx2}\" y=\"134\" fill=\"#9CA5B3\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${min_p:.2}/h</text>",
+            "<defs><linearGradient id=\"{gid}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#22D3EE\" stop-opacity=\".26\"/><stop offset=\"100%\" stop-color=\"#22D3EE\" stop-opacity=\"0\"/></linearGradient></defs><line x1=\"14\" x2=\"546\" y1=\"70\" y2=\"70\" stroke=\"rgba(148,163,184,.12)\" stroke-dasharray=\"3 5\"/><polygon points=\"{area}\" fill=\"url(#{gid})\"/><polyline points=\"{pts}\" fill=\"none\" stroke=\"#22D3EE\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><circle cx=\"{lx}\" cy=\"{ly}\" r=\"4.5\" fill=\"#34D399\" /><text x=\"{lx2}\" y=\"14\" fill=\"#8C9CB0\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${max_p:.2}/h</text><text x=\"{lx2}\" y=\"134\" fill=\"#8C9CB0\" font-size=\"11\" font-family=\"monospace\" text-anchor=\"end\">${min_p:.2}/h</text>",
             gid = gid,
             area = area_pts,
             pts = coords.join(" "),
@@ -3368,31 +3463,53 @@ pub(crate) fn fixing_page(
 const CSS: &str = r#"
 :root {
   color-scheme: dark;
-  --bg: #050608;
-  --bg-deep: #030406;
-  --bg-raised: #0B0E14;
-  --panel: rgba(15, 18, 25, .84);
-  --panel-solid: #0E1117;
-  --panel-raised: #141922;
-  --glass: rgba(13, 16, 22, .74);
-  --line: rgba(255, 255, 255, .085);
-  --line-strong: rgba(255, 255, 255, .16);
-  --text: #F4F6FA;
-  --text-soft: #D5DCE7;
-  --muted: #A4AEBD;
-  --dim: #7E8898;
-  --lime: #A3E635;
-  --lime-bright: #BEF264;
-  --lime-soft: rgba(163, 230, 53, .10);
-  --lime-line: rgba(163, 230, 53, .32);
-  --violet: #836EF9;
-  --violet-soft: rgba(131, 110, 249, .14);
-  --violet-line: rgba(131, 110, 249, .38);
-  --danger: #FCA5A5;
-  --danger-soft: rgba(252, 165, 165, .09);
-  --amber: #FCD34D;
-  --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  /* RackCite Tier-1 GPU Compute Palette: Deep Carbon Titanium + Thermal Cyan + Emerald */
+  --char-950: #070a0f;
+  --char-900: #0c1119;
+  --char-850: #111824;
+  --char-800: #161f2e;
+  --char-750: #1c2738;
+  --cream-50: #f4f7fb;
+  --cream-300: #c8d4e3;
+  --cream-500: #8c9cb0;
+  --cream-700: #6b7d94;
+  --ember-500: #22d3ee;
+  --ember-400: #38bdf8;
+  --ember-300: #7dd3fc;
+  --ember-600: #0891b2;
+  --sage-500: #34d399;
+  --sage-soft: rgba(52, 211, 153, .13);
+  --sage-line: rgba(52, 211, 153, .38);
+  --clay-500: #f87171;
+  --blue: #60a5fa;
+
+  /* Mapped to existing RackCite semantic tokens */
+  --bg: #070a0f;
+  --bg-deep: #04070b;
+  --bg-raised: #0c1119;
+  --panel: rgba(12, 17, 25, .92);
+  --panel-solid: #0c1119;
+  --panel-raised: #111824;
+  --glass: rgba(8, 12, 19, .95);
+  --line: rgba(148, 163, 184, .13);
+  --line-strong: rgba(148, 163, 184, .24);
+  --text: #f4f7fb;
+  --text-soft: #c8d4e3;
+  --muted: #8c9cb0;
+  --dim: #6b7d94;
+  --lime: #22d3ee;
+  --lime-bright: #38bdf8;
+  --lime-soft: rgba(34, 211, 238, .12);
+  --lime-line: rgba(34, 211, 238, .42);
+  --violet: #a78bfa;
+  --violet-soft: rgba(139, 92, 246, .13);
+  --violet-line: rgba(167, 139, 250, .35);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, .12);
+  --amber: #fbbf24;
+  --disp: "Bricolage Grotesque", Inter, ui-sans-serif, system-ui, sans-serif;
+  --sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
   --r-xs: 8px;
   --r-sm: 12px;
   --r-md: 18px;
@@ -3969,6 +4086,8 @@ html.js .js-only { display: inline-flex !important; }
 .doc-steps { margin-top: 14px; }
 .canonical-pre { background: #06080C; border: 1px solid var(--line-strong); padding: 18px; border-radius: var(--r-sm); margin-bottom: 18px; }
 .curl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.docs-table td:nth-child(2) { min-width: 240px; white-space: nowrap; }
+.docs-table td:nth-child(2) code { white-space: nowrap; }
 .docs-table td:nth-child(5) { min-width: 260px; }
 .docs-main .table-panel { position: relative; }
 
@@ -4111,7 +4230,7 @@ html.js .js-only { display: inline-flex !important; }
 .footer-bottom { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--line); font-size: .76rem; color: var(--dim); }
 
 /* Motion */
-.reveal-init { opacity: 0; transform: translateY(18px); }
+.reveal-init { opacity: 1; transform: none; }
 .reveal-in { opacity: 1; transform: translateY(0); transition: opacity .68s cubic-bezier(.22,.8,.3,1), transform .68s cubic-bezier(.22,.8,.3,1); }
 @media (prefers-reduced-motion: no-preference) {
   .ticker-track { animation: ticker-scroll 52s linear infinite; }
@@ -4232,6 +4351,8 @@ html.js .js-only { display: inline-flex !important; }
   .reason-list { justify-content: flex-end; }
   .reasons-cell .reason-list { width: 100%; justify-content: flex-start; }
   .table-link { justify-content: flex-end; }
+  .docs-table td:nth-child(2) { min-width: 0; white-space: normal; }
+  .docs-table td:nth-child(2) code { white-space: normal; }
   .docs-table td:nth-child(5) { min-width: 0; }
   .verdict-metrics, .metric-strip, .proof-dl, .form-grid, .perk-grid, .curl-grid, .status-chip-grid { grid-template-columns: minmax(0, 1fr); }
   .metric-strip.receipt-stats, .metric-strip.account-counters { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
@@ -4338,6 +4459,440 @@ html.js .js-only { display: inline-flex !important; }
   .proof-item:last-child { border-bottom: 0; }
   .hero .cta-row .btn { width: 100%; }
   .brand-name { font-size: 1.08rem; }
+}
+
+/* ==================== TIER-1 (THE HOUSE) LAYER ==================== */
+body {
+  background-color: #070a0f;
+  background-image:
+    radial-gradient(1000px 520px at 50% -120px, rgba(34, 211, 238, .14), transparent 66%),
+    radial-gradient(700px 420px at 85% 240px, rgba(52, 211, 153, .05), transparent 64%);
+  color: var(--cream-50);
+  font-family: var(--sans);
+}
+body::before {
+  background-image:
+    radial-gradient(rgba(148, 163, 184, .09) 1px, transparent 1px),
+    none;
+  background-size: 28px 28px;
+}
+h1, h2, h3, .brand-name, .hero-proof-value, .metric-value {
+  font-family: var(--disp);
+}
+p a, li a, dd a {
+  color: var(--ember-400);
+  text-decoration-color: rgba(34, 211, 238, .45);
+}
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0;
+}
+.brand-dot { color: var(--ember-500); }
+.ember-val { color: var(--ember-400) !important; }
+.sage-val { color: var(--sage-500) !important; }
+.eyebrow-ember { display: block; color: var(--ember-400); }
+.badge-sage { color: var(--sage-500); border-color: var(--sage-line); background: var(--sage-soft); }
+.text-link-inline {
+  color: var(--cream-50); font-weight: 600; text-decoration: underline;
+  text-decoration-color: rgba(34,211,238,.48); text-underline-offset: 3px;
+}
+.text-link-inline:hover { color: var(--ember-300); }
+
+/* Primary button warm ember gradient + dark espresso ink */
+.btn-primary {
+  background: linear-gradient(180deg, var(--ember-500) 0%, var(--ember-600) 100%);
+  color: #04131a;
+  box-shadow: 0 8px 28px rgba(34, 211, 238, .28);
+}
+.btn-primary:hover {
+  background: linear-gradient(180deg, #67e8f9 0%, #22d3ee 100%);
+  color: #04131a;
+  box-shadow: 0 12px 32px rgba(34, 211, 238, .38);
+}
+.btn-secondary {
+  background: rgba(17, 24, 36, .92);
+  border-color: var(--line-strong);
+  color: var(--cream-50);
+}
+.btn-secondary:hover {
+  border-color: var(--ember-500);
+  background: rgba(34, 211, 238, .11);
+  color: var(--ember-300);
+}
+.btn-ghost {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--cream-300);
+}
+.btn-ghost:hover {
+  border-color: var(--line-strong);
+  background: rgba(148, 163, 184, .09);
+  color: var(--cream-50);
+}
+.skip-link { background: var(--ember-500); color: #04131a; }
+:focus-visible { outline-color: var(--ember-500); }
+::selection { background: rgba(34, 211, 238, .35); color: #fff; }
+
+/* Full-width sticky glass header (The House) */
+.site-header {
+  position: sticky; top: 0; z-index: 50; width: 100%;
+  background: rgba(7, 10, 15, .96);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--line);
+  pointer-events: auto;
+}
+.nav-inner {
+  max-width: 1280px; width: 100%; margin: 0 auto;
+  min-height: 68px; padding: 10px 24px;
+  border: 0; border-radius: 0; background: transparent; box-shadow: none;
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+}
+.logo-tile {
+  width: 34px; height: 34px; border-radius: 9px;
+  background: #f4f7fb; border: 1px solid rgba(34, 211, 238, .42);
+  box-shadow: 0 0 18px rgba(34, 211, 238, .22);
+}
+.logo-tile img { width: 24px; height: 20px; }
+.brand-name { font-size: 1.2rem; font-weight: 700; letter-spacing: -.03em; color: var(--cream-50); }
+.nav-links { display: flex; align-items: center; gap: 4px 16px; }
+.nav-links a {
+  min-height: 40px; padding: 0 4px; border-radius: 0; border: 0; background: transparent;
+  color: var(--cream-500); font-size: .85rem; font-weight: 500;
+}
+.nav-links a:hover, .nav-links a[aria-current="page"] {
+  color: var(--cream-50); background: transparent; border-color: transparent;
+}
+.nav-links a[aria-current="page"] {
+  color: var(--ember-400);
+}
+.nav-link-secondary { display: none !important; }
+
+/* Docs mega-dropdown */
+.nav-mega-wrap { position: relative; display: inline-flex; align-items: center; }
+.nav-mega-trigger {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 40px; padding: 0 4px;
+  border: 0; background: transparent; color: var(--cream-500); font: 500 .85rem var(--sans);
+  cursor: pointer; white-space: nowrap; transition: color .15s ease;
+}
+.nav-mega-trigger:hover, .nav-mega-trigger.active, .nav-mega-wrap.open .nav-mega-trigger { color: var(--cream-50); }
+.nav-mega-trigger svg { transition: transform .15s ease; }
+.nav-mega-wrap.open .nav-mega-trigger svg { transform: rotate(180deg); }
+.nav-mega-panel {
+  display: none; position: absolute; top: calc(100% + 12px); left: 50%; transform: translateX(-50%);
+  width: min(560px, calc(100vw - 32px)); grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px; padding: 16px; border-radius: 16px;
+  border: 1px solid rgba(148, 163, 184, .24);
+  background: #0c121c;
+  backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .82); z-index: 65;
+}
+.nav-mega-panel::before { content: ""; position: absolute; top: -14px; left: 0; right: 0; height: 14px; }
+.nav-mega-wrap.open .nav-mega-panel { display: grid; }
+.nav-mega-col { display: flex; flex-direction: column; gap: 4px; }
+.nav-mega-label {
+  font-family: var(--mono); font-size: .64rem; letter-spacing: .09em;
+  text-transform: uppercase; color: var(--ember-400); padding: 2px 10px 6px;
+}
+.nav-mega-panel a {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 9px 10px; border-radius: 10px; border: 1px solid transparent;
+  white-space: normal; min-height: 0; text-align: left;
+  transition: background .15s, border-color .15s;
+}
+.nav-mega-panel a:hover, .nav-mega-panel a[aria-current="page"] {
+  background: rgba(34, 211, 238, .11); border-color: rgba(34, 211, 238, .35);
+}
+.nav-mega-panel a strong { color: var(--cream-50); font-size: .82rem; font-weight: 600; }
+.nav-mega-panel a span { color: var(--cream-500); font-size: .72rem; line-height: 1.38; }
+
+.data-badge {
+  display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px;
+  border-radius: 999px; border: 1px solid var(--line); background: var(--char-900);
+  color: var(--cream-300); font-family: var(--mono); font-size: .68rem; font-weight: 600;
+  letter-spacing: .04em; text-transform: uppercase; white-space: nowrap;
+  transition: border-color .14s, color .14s, background .14s;
+}
+.data-badge:hover, .data-badge[aria-current="page"] {
+  border-color: var(--ember-500); background: var(--lime-soft); color: var(--cream-50);
+}
+.live-dot, .pulse-dot {
+  background: var(--ember-500);
+  box-shadow: 0 0 10px rgba(52, 211, 153, .9);
+}
+.nav-cta { min-height: 38px; padding: 7px 16px; font-size: .82rem; }
+.nav-login { min-height: 38px; padding: 0 10px; font-size: .84rem; color: var(--cream-300); }
+.nav-login:hover { color: var(--ember-300); background: transparent; }
+
+/* Centered Editorial Hero (The House) */
+.chainlens-hero {
+  position: relative; text-align: center;
+  padding: 28px 0 10px; overflow: hidden;
+  border-radius: 24px;
+}
+.hero-three-stage {
+  position: absolute; inset: -16px -40px 0 -40px; z-index: 0; pointer-events: none; overflow: hidden;
+  min-height: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none;
+}
+.hero-three-stage::before, .hero-three-stage::after, .hero-three-stage .hero-chip { display: none; }
+.hero-three-stage .hero-canvas { position: absolute; inset: 0; opacity: 0; transition: opacity .8s ease; }
+.chainlens-hero.is-live .hero-canvas { opacity: 1; }
+.hero-radar-fallback { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .9; transition: opacity .6s ease; }
+.chainlens-hero.is-live .hero-radar-fallback { opacity: .28; }
+.hero-vignette {
+  position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  background:
+    linear-gradient(to bottom, transparent 70%, var(--char-950) 100%),
+    radial-gradient(ellipse 56% 68% at 50% 42%, rgba(7, 10, 15, .74) 0%, rgba(7, 10, 15, .28) 68%, transparent 100%);
+}
+.hero-foreground {
+  position: relative; z-index: 2; max-width: 1020px; margin: 0 auto; padding: 0 12px;
+}
+.hero-live-pill {
+  display: inline-flex; align-items: center; gap: 9px; padding: 6px 14px;
+  border-radius: 999px; background: rgba(34, 211, 238, .11); border: 1px solid rgba(34, 211, 238, .38);
+  color: var(--ember-400); font-family: var(--mono); font-size: .7rem; font-weight: 600;
+  letter-spacing: .06em; text-transform: uppercase; margin-bottom: 14px; max-width: 100%;
+}
+.chainlens-hero h1 {
+  font-family: var(--disp); font-size: clamp(2.45rem, 5.1vw, 4.15rem);
+  font-weight: 800; letter-spacing: -.04em; line-height: 1.03;
+  max-width: 100%; margin: 0 auto 14px; color: var(--cream-50);
+}
+.hero-static-line { display: block; }
+.hero-cycle-wrap { display: grid; place-items: center; width: 100%; overflow: hidden; }
+.hero-cycle-word {
+  grid-area: 1 / 1; display: inline-block;
+  background: linear-gradient(90deg, var(--ember-500) 0%, var(--ember-300) 55%, var(--ember-400) 100%);
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: transparent;
+}
+.hero-cycle-sizer { visibility: hidden; pointer-events: none; user-select: none; }
+.hero-cycle-active { animation: heroWordIn .45s cubic-bezier(.22,1,.36,1); }
+@keyframes heroWordIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+.hero-subtitle {
+  max-width: 680px; margin: 0 auto 20px; color: var(--cream-300);
+  font-size: 1rem; line-height: 1.55;
+}
+
+/* Instant Quick-Quote Pill Bar */
+.hero-trace-bar {
+  display: flex; align-items: center; gap: 6px; max-width: 560px; margin: 0 auto;
+  padding: 6px 6px 6px 18px; border-radius: 999px;
+  background: var(--char-900); border: 1px solid var(--line-strong);
+  box-shadow: 0 18px 48px -20px rgba(0,0,0,.85);
+}
+.hero-trace-bar:focus-within { border-color: var(--ember-500); box-shadow: 0 0 0 3px rgba(34,211,238,.18); }
+.hero-trace-bar select, .hero-trace-bar input {
+  background: transparent; border: 0; outline: 0; color: var(--cream-50);
+  font-family: var(--mono); font-size: .88rem; font-weight: 600; min-height: 40px;
+}
+.hero-trace-bar select { flex: 1 1 auto; min-width: 110px; cursor: pointer; }
+.hero-trace-bar select option { background: #0f172a; color: #f4f7fb; }
+.hero-trace-bar input { width: 72px; text-align: right; }
+.bar-divider { width: 1px; height: 22px; background: var(--line-strong); flex-shrink: 0; }
+.bar-unit { font-size: .78rem; color: var(--cream-500); padding-right: 6px; }
+.hero-bar-btn { min-height: 42px; padding: 8px 18px; font-size: .84rem; flex-shrink: 0; }
+
+.hero-subactions {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 8px 16px; margin-top: 14px; font-size: .78rem; color: var(--cream-500);
+}
+.hero-subactions a.text-action {
+  color: var(--cream-50); font-weight: 600; border-bottom: 1px solid var(--lime-line); padding-bottom: 2px;
+}
+.hero-subactions a.text-action:hover { color: var(--ember-300); }
+
+/* Above-the-Fold Verified Evidence Proof Card */
+.hero-zone > .verdict-card, .hero-proof-card {
+  width: 100%; margin: 22px auto 0; position: relative; overflow: hidden;
+  padding: 18px 22px; text-align: left; border-radius: 18px;
+  border: 1px solid rgba(34, 211, 238, .38);
+  background: linear-gradient(180deg, rgba(34, 211, 238, .08) 0%, rgba(10, 15, 24, .96) 52%);
+  box-shadow: 0 24px 60px -24px rgba(0, 0, 0, .88);
+  display: grid; gap: 14px;
+}
+.hero-proof-scan {
+  position: absolute; top: 0; left: 0; width: 42%; height: 2px; pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, rgba(34,211,238,.9) 50%, rgba(52,211,153,.8) 82%, transparent 100%);
+  animation: heroProofScan 4.8s ease-in-out infinite;
+}
+@keyframes heroProofScan { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
+.hero-proof-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.hero-proof-badge {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-family: var(--mono); font-size: .68rem; font-weight: 700;
+  letter-spacing: .06em; color: var(--ember-300); text-transform: uppercase;
+}
+.hero-proof-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 12px; }
+.hero-proof-bars i { display: block; width: 2.5px; border-radius: 2px; background: var(--ember-400); animation: barPulse 1.6s ease-in-out infinite; }
+.hero-proof-bars i:nth-child(1) { height: 6px; }
+.hero-proof-bars i:nth-child(2) { height: 12px; background: var(--sage-500); animation-delay: .25s; }
+.hero-proof-bars i:nth-child(3) { height: 8px; animation-delay: .5s; }
+@keyframes barPulse { 0%, 100% { transform: scaleY(.65); opacity: .7; } 50% { transform: scaleY(1); opacity: 1; } }
+.hero-proof-link {
+  font-family: var(--mono); font-size: .74rem; font-weight: 600; color: var(--cream-50);
+  border-bottom: 1px solid var(--lime-line); padding-bottom: 1px;
+}
+.hero-proof-link:hover { color: var(--ember-300); }
+.hero-proof-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.hero-proof-cell {
+  padding: 13px 15px; border-radius: 12px; border: 1px solid var(--line);
+  background: var(--char-950); display: grid; gap: 4px; min-width: 0; align-content: start;
+}
+.hero-proof-label { font-size: .68rem; text-transform: uppercase; letter-spacing: .06em; color: var(--cream-500); }
+.hero-proof-value {
+  font-family: var(--disp); font-size: 1.55rem; font-weight: 800;
+  letter-spacing: -.025em; color: var(--cream-50); line-height: 1.15;
+}
+.hero-proof-value small { font-size: .58em; color: var(--cream-500); font-weight: 500; margin-left: 2px; }
+.hero-proof-sub { font-family: var(--mono); font-size: .71rem; color: var(--cream-300); line-height: 1.38; }
+.hero-proof-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px 18px; padding-top: 10px; border-top: 1px solid var(--line);
+}
+.hero-proof-disclosure { margin: 0; font-size: .76rem; line-height: 1.48; color: var(--cream-500); max-width: 68ch; }
+.hero-proof-disclosure strong { color: var(--cream-300); }
+.hero-proof-ctas { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* Sponsors / Rails strip */
+.sponsors-strip {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 8px 10px; margin-top: 18px;
+}
+.sponsors-label {
+  font-family: var(--mono); font-size: .66rem; font-weight: 600;
+  letter-spacing: .1em; color: var(--cream-700); text-transform: uppercase; margin-right: 4px;
+}
+.sponsor-badge {
+  display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+  border-radius: 999px; background: var(--char-900); border: 1px solid var(--line);
+  color: var(--cream-300); font-size: .74rem; font-weight: 600;
+}
+.sp-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.sp-dot.ember { background: var(--ember-500); }
+.sp-dot.blue { background: var(--blue); }
+.sp-dot.sage { background: var(--sage-500); }
+.sp-dot.cream { background: var(--cream-300); }
+
+/* Dark Agent & Discovery Card (replaces white neon-lime banner.jpg) */
+.discovery-card { display: flex; flex-direction: column; gap: 12px; }
+.discovery-card h2 { margin-bottom: 2px; font-size: clamp(1.45rem, 2.3vw, 1.95rem); }
+.discovery-list { display: grid; gap: 9px; margin-top: auto; }
+.discovery-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 13px 16px; border-radius: 12px; background: var(--char-950);
+  border: 1px solid var(--line); transition: border-color .16s ease, transform .16s ease;
+}
+.discovery-row:hover { border-color: var(--ember-500); transform: translateX(3px); }
+.discovery-row > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.discovery-row strong { font-size: .92rem; color: var(--cream-50); }
+.discovery-row span.mono { font-size: .74rem; color: var(--cream-500); }
+
+/* Harmonize warm obsidian across ALL tables, boards, cards, and secondary pages */
+.panel { background: var(--panel); border-color: var(--line); }
+.live-board { background: var(--char-900); border-color: var(--line-strong); }
+.live-subpanel { background: var(--char-950); }
+.ticker-tape { background: var(--bg-deep); }
+.ticker-tape::before { background: linear-gradient(90deg, var(--bg-deep), transparent); }
+.ticker-tape::after { background: linear-gradient(-90deg, var(--bg-deep), transparent); }
+.data-table th { background: var(--char-850); color: var(--cream-500); }
+.data-table .winner-row { background: linear-gradient(90deg, rgba(34,211,238,.12), rgba(34,211,238,.02)); }
+.data-table .winner-row td:first-child { box-shadow: 3px 0 0 var(--ember-500) inset; }
+.data-table .hash { background: rgba(139,92,246,.12); border-color: rgba(167,139,250,.32); color: #e6ddf8; }
+.price-cell { color: var(--ember-400); }
+.evidence-price { color: var(--ember-400); }
+.mini-badge { color: var(--sage-500); background: var(--sage-soft); border-color: var(--sage-line); }
+.delta-up { color: var(--ember-400); border-color: var(--lime-line); background: var(--lime-soft); }
+.delta-down { color: var(--sage-500); border-color: var(--sage-line); background: var(--sage-soft); }
+.freshness-fresh { color: var(--sage-500); border-color: var(--sage-line); background: var(--sage-soft); }
+.status-positive { color: var(--sage-500); border-color: var(--sage-line); background: var(--sage-soft); }
+.tx-chip { background: var(--sage-soft); border-color: var(--sage-line); color: #a7f3d0; }
+.sparkline-svg { background: linear-gradient(180deg, rgba(34,211,238,.06), rgba(7,10,15,.94)); }
+.sparkline-svg polyline { filter: drop-shadow(0 0 8px rgba(34,211,238,.4)); }
+.why-monad-card {
+  border-color: var(--lime-line);
+  background:
+    radial-gradient(600px 320px at 0% 50%, rgba(34,211,238,.10), transparent 65%),
+    radial-gradient(560px 360px at 100% 50%, rgba(52,211,153,.07), transparent 70%),
+    var(--char-900);
+}
+.why-point { background: var(--char-950); }
+.pricing-featured {
+  border-color: rgba(34,211,238,.48);
+  background:
+    radial-gradient(420px 240px at 50% 0%, rgba(34,211,238,.18), transparent 72%),
+    var(--char-900);
+  box-shadow: 0 24px 70px -36px rgba(34,211,238,.28), var(--shadow-panel);
+}
+.console-form, .preview-panel, .gpu-strip, .auth-panel, .docs-nav, .docs-search {
+  background: var(--char-900); border-color: var(--line-strong);
+}
+.preview-panel {
+  border-color: rgba(34,211,238,.3);
+  background: radial-gradient(620px 260px at 4% 0%, rgba(34,211,238,.10), transparent 68%), var(--char-900);
+}
+.code-block, .canonical-pre { background: var(--bg-deep); }
+.field select, .field input { background: var(--char-950); border-color: var(--line-strong); }
+.field select:focus, .field input:focus { border-color: var(--ember-500); box-shadow: 0 0 0 3px rgba(34,211,238,.18); background: var(--bg-deep); }
+.site-footer { background: var(--bg-deep); border-top-color: var(--line); }
+.footer-logo-tile { background: var(--cream-50); border: 1px solid rgba(34,211,238,.34); }
+.dash-avatar { background: linear-gradient(135deg, var(--ember-500), var(--ember-300)); color: #04131a; }
+.hero-gpu-leds {
+  display: inline-grid; grid-template-columns: repeat(2, 5px); gap: 2.5px;
+}
+.hero-gpu-leds i {
+  display: block; width: 5px; height: 5px; border-radius: 1.5px;
+  background: var(--ember-500); box-shadow: 0 0 6px rgba(34,211,238,.7);
+  animation: gpuLed 1.8s ease-in-out infinite;
+}
+.hero-gpu-leds i:nth-child(2) { background: var(--sage-500); box-shadow: 0 0 6px rgba(52,211,153,.7); animation-delay: .35s; }
+.hero-gpu-leds i:nth-child(3) { animation-delay: .7s; }
+.hero-gpu-leds i:nth-child(4) { background: var(--sage-500); animation-delay: 1.05s; }
+@keyframes gpuLed { 0%, 100% { opacity: 1; } 50% { opacity: .38; } }
+.live-dot, .pulse-dot { background: var(--sage-500); box-shadow: 0 0 10px rgba(52, 211, 153, .9); }
+.pw-toggle {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 38px; min-height: 38px; line-height: 1; padding: 0 12px;
+  border-radius: 8px; right: 6px;
+}
+
+/* Mobile Fixed Bottom Navigation Dock (The House — zero horizontal tab clipping!) */
+.mobile-bottom-nav { display: none; }
+@media (max-width: 860px) {
+  .site-header { top: 0; }
+  .nav-inner { padding: 10px 16px; min-height: 60px; flex-wrap: nowrap; }
+  .nav-links { display: none !important; }
+  .nav-actions { gap: 6px; margin-left: auto; }
+  .nav-actions .data-badge { display: inline-flex; padding: 6px 10px; font-size: .64rem; }
+  .nav-actions .data-badge .live-dot { display: none; }
+  .nav-login { padding: 0 6px; font-size: .8rem; }
+  .nav-cta { padding: 7px 12px; font-size: .78rem; }
+  .hero-proof-grid { grid-template-columns: minmax(0, 1fr); }
+  .hero-trace-bar { flex-wrap: wrap; border-radius: 18px; padding: 10px 12px; }
+  .hero-trace-bar select { flex: 1 1 55%; }
+  .hero-trace-bar input { width: 64px; }
+  .bar-divider { display: none; }
+  .hero-bar-btn { width: 100%; justify-content: center; }
+  .mobile-verdict { display: none !important; }
+  body { padding-bottom: calc(74px + env(safe-area-inset-bottom, 0px)); }
+  .mobile-bottom-nav {
+    display: grid; grid-template-columns: repeat(5, 1fr);
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
+    padding: 8px 6px calc(8px + env(safe-area-inset-bottom, 0px));
+    background: rgba(7, 10, 15, .96); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border-top: 1px solid var(--line-strong);
+  }
+  .mobile-bottom-item {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    padding: 6px 2px; border-radius: 10px; color: var(--cream-500);
+    font-size: .68rem; font-weight: 600; text-decoration: none;
+  }
+  .mobile-bottom-item.active, .mobile-bottom-item:hover {
+    color: var(--ember-400); background: rgba(34, 211, 238, .11);
+  }
+  .chainlens-hero { padding-top: 16px; }
+  .chainlens-hero h1 { font-size: clamp(2rem, 8.6vw, 2.75rem); }
 }
 "#;
 
@@ -4527,6 +5082,55 @@ document.documentElement.classList.add('js');
       });
     });
   });
+
+  (function initMegaMenu() {
+    var wrap = document.querySelector('[data-mega-wrap]');
+    if (!wrap) return;
+    var btn = wrap.querySelector('[data-mega-trigger]');
+    if (!btn) return;
+    var pinned = false;
+    function setOpen(open) {
+      wrap.classList.toggle('open', open);
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      pinned = !pinned;
+      setOpen(pinned);
+    });
+    wrap.addEventListener('mouseenter', function () { setOpen(true); });
+    wrap.addEventListener('mouseleave', function () {
+      if (!pinned && !wrap.contains(document.activeElement)) setOpen(false);
+    });
+    wrap.addEventListener('focusout', function (e) {
+      if (!pinned && (!e.relatedTarget || !wrap.contains(e.relatedTarget))) setOpen(false);
+    });
+    document.addEventListener('pointerdown', function (e) {
+      if (!wrap.contains(e.target)) { pinned = false; setOpen(false); }
+    });
+    window.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && wrap.classList.contains('open')) {
+        pinned = false; setOpen(false); btn.focus();
+      }
+    });
+  })();
+
+  (function initHeroCycle() {
+    var wrap = document.querySelector('[data-hero-cycle]');
+    if (!wrap) return;
+    var items = Array.prototype.slice.call(wrap.querySelectorAll('[data-cycle-item]'));
+    if (items.length < 2) return;
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    var idx = 0;
+    window.setInterval(function () {
+      items[idx].hidden = true;
+      items[idx].classList.remove('hero-cycle-active');
+      idx = (idx + 1) % items.length;
+      items[idx].hidden = false;
+      void items[idx].offsetWidth;
+      items[idx].classList.add('hero-cycle-active');
+    }, 2800);
+  })();
 
   (function initDocsSearch() {
     var q = document.getElementById('docs-search');
@@ -4950,7 +5554,7 @@ document.documentElement.classList.add('js');
         svg.appendChild(t0);
       } else if (pts.length === 1) {
         var c1 = document.createElementNS(ns, 'circle');
-        c1.setAttribute('cx', '280'); c1.setAttribute('cy', '70'); c1.setAttribute('r', '5'); c1.setAttribute('fill', '#A3E635');
+        c1.setAttribute('cx', '280'); c1.setAttribute('cy', '70'); c1.setAttribute('r', '5'); c1.setAttribute('fill', '#22D3EE');
         var t1 = document.createElementNS(ns, 'text');
         t1.setAttribute('x', '292'); t1.setAttribute('y', '74'); t1.setAttribute('fill', '#D8DEE8'); t1.setAttribute('font-size', '12');
         t1.textContent = '$' + pts[0].pricePerHourUsd.toFixed(2) + '/h (1 point)';
@@ -4967,15 +5571,15 @@ document.documentElement.classList.add('js');
         var defs = document.createElementNS(ns, 'defs');
         var grad = document.createElementNS(ns, 'linearGradient');
         grad.setAttribute('id', 'sparkLiveGrad'); grad.setAttribute('x1', '0'); grad.setAttribute('y1', '0'); grad.setAttribute('x2', '0'); grad.setAttribute('y2', '1');
-        var s1 = document.createElementNS(ns, 'stop'); s1.setAttribute('offset', '0%'); s1.setAttribute('stop-color', '#A3E635'); s1.setAttribute('stop-opacity', '0.28');
-        var s2 = document.createElementNS(ns, 'stop'); s2.setAttribute('offset', '100%'); s2.setAttribute('stop-color', '#A3E635'); s2.setAttribute('stop-opacity', '0');
+        var s1 = document.createElementNS(ns, 'stop'); s1.setAttribute('offset', '0%'); s1.setAttribute('stop-color', '#22D3EE'); s1.setAttribute('stop-opacity', '0.26');
+        var s2 = document.createElementNS(ns, 'stop'); s2.setAttribute('offset', '100%'); s2.setAttribute('stop-color', '#22D3EE'); s2.setAttribute('stop-opacity', '0');
         grad.appendChild(s1); grad.appendChild(s2); defs.appendChild(grad); svg.appendChild(defs);
         var area = document.createElementNS(ns, 'polygon');
         area.setAttribute('points', '14,132 ' + coords.join(' ') + ' 546,132');
         area.setAttribute('fill', 'url(#sparkLiveGrad)');
         var poly = document.createElementNS(ns, 'polyline');
         poly.setAttribute('points', coords.join(' '));
-        poly.setAttribute('fill', 'none'); poly.setAttribute('stroke', '#A3E635'); poly.setAttribute('stroke-width', '2.5'); poly.setAttribute('stroke-linecap', 'round'); poly.setAttribute('stroke-linejoin', 'round');
+        poly.setAttribute('fill', 'none'); poly.setAttribute('stroke', '#22D3EE'); poly.setAttribute('stroke-width', '2.5'); poly.setAttribute('stroke-linecap', 'round'); poly.setAttribute('stroke-linejoin', 'round');
         svg.appendChild(area); svg.appendChild(poly);
       }
       wrap.replaceChildren(svg);
@@ -5050,6 +5654,21 @@ document.documentElement.classList.add('js');
         }
         rebuildActivity(b.querySelector('[data-activity-list]'), feed.activity);
       });
+      var heroPill = document.querySelector('[data-hero-pill-text]');
+      if (heroPill) {
+        var gc = heroPill.getAttribute('data-gpu-count') || '39';
+        var vc = heroPill.getAttribute('data-variant-count') || '50';
+        var hPts = (feed.fixingSparkline && Array.isArray(feed.fixingSparkline.points)) ? feed.fixingSparkline.points.length : 0;
+        if (feed.fixingAvailable === false) {
+          heroPill.textContent = 'LIVE · ' + gc + ' GPU models (' + vc + ' variants) · fixings unavailable · Monad eip155:143';
+        } else if (hPts === 1) {
+          heroPill.textContent = 'LIVE · ' + gc + ' GPU models (' + vc + ' variants) · 1 H100 fixing · Monad eip155:143';
+        } else if (hPts > 1) {
+          heroPill.textContent = 'LIVE · ' + gc + ' GPU models (' + vc + ' variants) · ' + hPts + ' H100 fixings · Monad eip155:143';
+        } else {
+          heroPill.textContent = 'LIVE · ' + gc + ' GPU models (' + vc + ' variants) · Monad eip155:143';
+        }
+      }
       try { window.dispatchEvent(new CustomEvent('rackcite:feed-tick', { detail: { generatedAt: feed.generatedAt || '' } })); } catch (_) {}
     }
 
