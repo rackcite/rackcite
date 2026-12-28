@@ -4228,7 +4228,7 @@ html.js .js-only { display: inline-flex !important; }
 .footer-bottom { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--line); font-size: .76rem; color: var(--dim); }
 
 /* Motion */
-.reveal-init { opacity: 0; transform: translateY(18px); }
+.reveal-init { opacity: 1; transform: none; }
 .reveal-in { opacity: 1; transform: translateY(0); transition: opacity .68s cubic-bezier(.22,.8,.3,1), transform .68s cubic-bezier(.22,.8,.3,1); }
 @media (prefers-reduced-motion: no-preference) {
   .ticker-track { animation: ticker-scroll 52s linear infinite; }
@@ -4506,7 +4506,7 @@ p a, li a, dd a {
   box-shadow: 0 12px 32px rgba(34, 211, 238, .38);
 }
 .btn-secondary {
-  background: rgba(29, 24, 20, .9);
+  background: rgba(17, 24, 36, .92);
   border-color: var(--line-strong);
   color: var(--cream-50);
 }
@@ -4522,7 +4522,7 @@ p a, li a, dd a {
 }
 .btn-ghost:hover {
   border-color: var(--line-strong);
-  background: rgba(247, 241, 232, .04);
+  background: rgba(148, 163, 184, .09);
   color: var(--cream-50);
 }
 .skip-link { background: var(--ember-500); color: #04131a; }
